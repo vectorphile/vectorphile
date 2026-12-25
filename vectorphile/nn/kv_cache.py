@@ -295,8 +295,9 @@ class KVCacheQuantized:
                 sidx = h * self.max_seq_len + s
                 self._k_scale[layer_idx][sidx] = ks
                 self._v_scale[layer_idx][sidx]  = vs
-            # Update seq_len on every layer call (each layer appends independently)
-            self._seq_len = s + 1
+            # Only advance seq_len on the last layer to avoid double-counting
+            if layer_idx == self.num_layers - 1:
+                self._seq_len = s + 1
         seq_len = self._seq_len
         # Reconstruct FP32
         k_out = []

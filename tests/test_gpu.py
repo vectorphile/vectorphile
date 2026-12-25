@@ -91,4 +91,5 @@ def test_training_and_lora_on_gpu():
     with vp.no_grad():
         assert np.allclose(vp.gpu.to_cpu(m(x)._data), before, atol=1e-3)
     sd = m.cpu().state_dict()
-    assert all(isinstance(v, np.ndarray) for v in sd.values())
+    from vectorphile._core.ndarray import NDArray
+    assert all(isinstance(v, NDArray) for v in sd.values())

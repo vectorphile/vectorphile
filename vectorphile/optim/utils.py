@@ -1,50 +1,37 @@
-"""Gradient utility functions."""
-from __future__ import annotations
+"""Limits for gradients."""
 import math
 
+from vectorphile._core import ops as _O
+from vectorphile.core.engine import no_grad
+from vectorphile.core.tensor import Tensor
+from vectorphile.optim.optimizer import total
 
-def clip_grad_norm_(parameters, max_norm: float, norm_type: float = 2.0) -> float:
-    """Clip gradient norms of parameters in-place. Returns total norm before clipping."""
-    params = [p for p in parameters if p.grad is not None]
-    if not params:
-        return 0.0
 
-    max_norm = float(max_norm)
-    norm_type = float(norm_type)
+def _with_grad(parameters): return [p for p in ([parameters] if isinstance(parameters, Tensor) else parameters) if p.grad is not None]
 
-    if norm_type == math.inf:
-        total_norm = max(
-            abs(g) for p in params
-            for g in p.grad._data._buf
-        )
-    else:
-        total_norm = 0.0
-        for p in params:
-            grad_data = p.grad._data
-            for v in grad_data._buf:
-                total_norm += abs(v) ** norm_type
-        total_norm = total_norm ** (1.0 / norm_type)
 
-    clip_coef = max_norm / (total_norm + 1e-6)
-    if clip_coef < 1.0:
-        for p in params:
-            grad_buf = p.grad._data._buf
-            for i in range(len(grad_buf)):
-                grad_buf[i] *= clip_coef
+def get_total_norm(parameters, norm_type: float = 2.0) -> float:
+    """The norm of all gradients together, as if they were one vector"""
+    gs = [p.grad._data for p in _with_grad(parameters)]; k = float(norm_type)
+    if not gs: return 0.0
+    if k == 2: return math.sqrt(sum(total(g) for g in gs))
+    if k == math.inf: return max(float(abs(g).max()) for g in gs if g.size)
+    return sum(float((abs(g.astype('float64')) ** k).sum()) for g in gs) ** (1 / k)
 
-    return float(total_norm)
+
+def clip_grad_norm_(parameters, max_norm: float, norm_type: float = 2.0, error_if_nonfinite: bool = False) -> float:
+    """Scales the gradients down so that their total norm is at most max_norm. Returns the norm they had."""
+    ps = _with_grad(parameters); n = get_total_norm(ps, norm_type)
+    if error_if_nonfinite and not math.isfinite(n): raise RuntimeError(f"the norm of the gradients is {n}")
+    k = float(max_norm) / (n + 1e-6)
+    if not k >= 1:
+        with no_grad():
+            for p in ps: p.grad = Tensor(p.grad._data * k)
+    return n
 
 
 def clip_grad_value_(parameters, clip_value: float) -> None:
-    """Clip gradient values of parameters in-place to [-clip_value, clip_value]."""
-    clip_value = float(clip_value)
-    for p in parameters:
-        if p.grad is None:
-            continue
-        grad_buf = p.grad._data._buf
-        for i in range(len(grad_buf)):
-            v = grad_buf[i]
-            if v > clip_value:
-                grad_buf[i] = clip_value
-            elif v < -clip_value:
-                grad_buf[i] = -clip_value
+    """Limits every element of the gradients to [-clip_value, clip_value]"""
+    c = float(clip_value)
+    with no_grad():
+        for p in _with_grad(parameters): p.grad = Tensor(_O.clip(p.grad._data, -c, c))

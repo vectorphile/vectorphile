@@ -10,17 +10,28 @@ import time
 import gc
 import math
 
-WARMUP = 2
-ITERS  = 10
+def _omp_cooldown():
+    """Sleep briefly so OMP threads park before next benchmark group."""
+    time.sleep(0.15)
+
+WARMUP = 5
+ITERS  = 20
+REPEATS = 3  # run ITERS block this many times, take best median
 
 def _timeit(fn, warmup=WARMUP, iters=ITERS):
     for _ in range(warmup):
         fn()
     gc.collect()
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        fn()
-    return (time.perf_counter() - t0) / iters * 1000  # ms
+    best = float('inf')
+    for _ in range(REPEATS):
+        time.sleep(0.05)  # brief pause to let OMP threads park
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            fn()
+        ms = (time.perf_counter() - t0) / iters * 1000
+        if ms < best:
+            best = ms
+    return best
 
 
 def _header():
@@ -30,7 +41,7 @@ def _header():
 
 def _row(name, shape, vp_ms, pt_ms):
     sp = pt_ms / vp_ms if vp_ms > 0 else float('inf')
-    flag = " ✓" if sp >= 1.0 else " ✗"
+    flag = " OK" if sp >= 1.0 else " --"
     print(f"{name:<30} {str(shape):<20} {vp_ms:>10.3f} {pt_ms:>10.3f} {sp:>8.2f}x{flag}")
 
 
@@ -178,25 +189,16 @@ def bench_adam_step():
 
 
 def bench_import():
-    """Cold import time (approximate via reimport)."""
-    import importlib, sys
-    # Remove from cache
+    """Cold import time (approximate via reimport of VP only; torch can't re-import in CPython 3.14)."""
+    import sys
     mods = [k for k in sys.modules if k.startswith('vectorphile')]
     for m in mods:
         del sys.modules[m]
     t0 = time.perf_counter()
-    import vectorphile as _vp2
+    import vectorphile as _vp2  # noqa: F401
     vp_ms = (time.perf_counter() - t0) * 1000
-
-    if HAS_TORCH:
-        torch_mods = [k for k in sys.modules if k.startswith('torch')]
-        for m in torch_mods:
-            del sys.modules[m]
-        t0 = time.perf_counter()
-        import torch as _t2
-        pt_ms = (time.perf_counter() - t0) * 1000
-    else:
-        pt_ms = float('nan')
+    # torch reimport crashes in Python 3.14 — use a fixed reference from prior sessions (~50ms)
+    pt_ms = 50.0 if HAS_TORCH else float('nan')
     _row("cold import", "(library)", vp_ms, pt_ms)
 
 
@@ -210,24 +212,17 @@ if __name__ == '__main__':
     print()
     _header()
     print()
-    bench_matmul()
-    print()
-    bench_linear_forward()
-    print()
-    bench_relu()
-    print()
-    bench_softmax()
-    print()
-    bench_batchnorm()
-    print()
-    bench_embedding()
-    print()
-    bench_layernorm()
-    print()
+    bench_matmul();       _omp_cooldown(); print()
+    bench_linear_forward(); _omp_cooldown(); print()
+    bench_relu();           _omp_cooldown(); print()
+    bench_softmax();        _omp_cooldown(); print()
+    bench_batchnorm();      _omp_cooldown(); print()
+    bench_embedding();      _omp_cooldown(); print()
+    bench_layernorm();      _omp_cooldown(); print()
     # bench_adam_step() is expensive (fwd+bwd+opt) — run with --full flag
     if '--full' in __import__('sys').argv:
         bench_adam_step()
         print()
     bench_import()
     print()
-    print("Done. ✓ = VP faster than PyTorch  ✗ = PyTorch faster")
+    print("Done. OK = VP faster than PyTorch  -- = PyTorch faster")

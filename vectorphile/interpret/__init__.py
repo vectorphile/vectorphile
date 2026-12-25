@@ -13,10 +13,14 @@ def _is_numpy(x):
 
 def _make_nd(flat, shape, dtype='float32'):
     buf = _arr.array('f', [float(v) for v in flat])
+    shape = tuple(shape)
     return NDArray(buf, shape, _c_strides(shape), _DType(dtype))
 
 
 def _to_flat(x) -> list:
+    # Tensor wrapper — unwrap to NDArray first
+    if hasattr(x, '_data') and hasattr(x._data, 'to_flat_list'):
+        return [float(v) for v in x._data.to_flat_list()]
     if hasattr(x, 'to_flat_list'):
         return [float(v) for v in x.to_flat_list()]
     try:
@@ -126,9 +130,10 @@ class PermutationImportance:
 class LIME:
     """Local Interpretable Model-agnostic Explanations (tabular)."""
 
-    def __init__(self, model, n_samples: int = 100, sigma: float = 0.1):
+    def __init__(self, model, n_samples: int = 100, sigma: float = 0.1, task: str = 'classification'):
         self.model = model
         self.n_samples = n_samples
+        self.task = task
         self.sigma = sigma
 
     def explain_tabular(self, x, class_idx: int = 0) -> dict:
@@ -173,7 +178,16 @@ class LIME:
                     f = aug[r][col]
                     aug[r] = [aug[r][j] - f * aug[col][j] for j in range(n + 1)]
         coef = [aug[i][n] for i in range(n)]
-        return {'weights': coef, 'feature_importances': [abs(c) for c in coef]}
+        result = {'weights': coef, 'feature_importances': [abs(c) for c in coef]}
+        return result
+
+    def explain(self, x, num_features: int = None, class_idx: int = 0) -> list:
+        """Alias for explain_tabular; returns feature importances as a list."""
+        result = self.explain_tabular(x, class_idx=class_idx)
+        importances = result['feature_importances']
+        if num_features is not None:
+            importances = importances[:num_features]
+        return importances
 
 
 class IntegratedGradients:
@@ -197,8 +211,6 @@ class IntegratedGradients:
             interp_nd = _make_nd(interp_flat, inputs.shape if hasattr(inputs, 'shape') else [n])
             interp_t = Tensor(interp_nd)
             interp_t.requires_grad = True
-            if hasattr(interp_t, '_data'):
-                interp_t._data.requires_grad = True
             try:
                 out = self.model(interp_t)
                 out_flat = _to_flat(out)
@@ -236,6 +248,9 @@ class GradCAM:
         self.target_layer = target_layer
         self._activations = None
         self._gradients = None
+
+    def __call__(self, inputs: Tensor, target: int = 0):
+        return self.attribute(inputs, target=target)
 
     def attribute(self, inputs: Tensor, target: int = 0):
         inp_flat = _to_flat(inputs)
@@ -304,6 +319,10 @@ class KernelSHAP:
         shap_vals = [ZtWy[i] / (ZtWZ[i][i] + 1e-10) for i in range(n)]
         shape = inputs.shape if hasattr(inputs, 'shape') else [n]
         return Tensor(_make_nd(shap_vals, shape))
+
+    def shap_values(self, inputs: Tensor, target: int = 0):
+        """Alias for attribute(); returns SHAP values as a Tensor."""
+        return self.attribute(inputs, target=target)
 
 
 __all__ = ['SaliencyMap', 'PermutationImportance', 'LIME',

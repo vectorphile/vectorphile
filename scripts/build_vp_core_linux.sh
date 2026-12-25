@@ -40,7 +40,7 @@ if [ "$OS" = "Darwin" ]; then
     if [ "$MACHINE" = "arm64" ]; then
         ARCH_FLAGS="-mcpu=apple-m1 -DVECTORPHILE_APPLE_SILICON"
     else
-        ARCH_FLAGS="-mavx2 -mfma"
+        ARCH_FLAGS="-mavx2 -mfma -mf16c -fwrapv"
     fi
     SHARED_FLAG="-dynamiclib"
     EXT_SUFFIX=$("$PYTHON" -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
@@ -49,7 +49,7 @@ else
     # Linux: GCC with AVX2 + OpenMP
     CC="gcc"
     OMP_FLAGS="-fopenmp"
-    ARCH_FLAGS="-mavx2 -mfma"
+    ARCH_FLAGS="-mavx2 -mfma -mf16c -fwrapv"
     SHARED_FLAG="-shared"
     EXT_SUFFIX=$("$PYTHON" -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
     OUTPUT="${OUTDIR}/_vp_core${EXT_SUFFIX}"
@@ -61,7 +61,7 @@ ISPC_DEFS=""
 if command -v "$ISPC" &>/dev/null 2>&1; then
     echo "Compiling ISPC kernels..."
     if "$ISPC" "${ISPCDIR}/vp_kernels.ispc" \
-        --target=avx2-i32x8 --arch=x86-64 --opt=fast-math \
+        --target=avx2-i32x8 --arch=x86-64 \
         -o "${ISPCDIR}/vp_kernels.o" -h "${ISPCDIR}/vp_kernels_ispc.h" 2>/dev/null; then
         ISPC_OBJ="${ISPCDIR}/vp_kernels.o"
         ISPC_DEFS="-DVP_HAVE_ISPC -I${ISPCDIR}"
@@ -77,7 +77,7 @@ fi
 echo "Compiling ${SRCDIR}/vp_core.c -> ${OUTPUT}"
 # shellcheck disable=SC2086
 "$CC" \
-    -O3 -ffast-math \
+    -O3 \
     $ARCH_FLAGS \
     $OMP_FLAGS \
     $ISPC_DEFS \

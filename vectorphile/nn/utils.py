@@ -375,3 +375,89 @@ def pad_packed_sequence(sequence: PackedSequence, batch_first=False,
         result = Tensor(_nd(out_flat, sh))
 
     return result, lengths
+
+
+# ── GradNorm — Adaptive multi-task loss weighting ─────────────────────────────
+
+class GradNorm:
+    """GradNorm: Gradient Normalization for Adaptive Loss Balancing in Deep MT Learning.
+
+    Chen et al. 2018 (ICML). Adaptively re-weights per-task losses during training
+    so that all tasks learn at equal rates (measured by their gradient norms relative
+    to the shared trunk).
+
+    Usage::
+        gn = GradNorm(model.trunk, num_tasks=3, alpha=1.5)
+        # In training loop:
+        losses = [task1_loss, task2_loss, task3_loss]
+        weighted_losses = gn.weight(losses, step)
+        total = sum(weighted_losses)
+        total.backward()
+        gn.update(losses)  # update weights after backward
+        optimizer.step()
+
+    Args:
+        shared_layer: the last layer of the shared trunk (parameters used for GradNorm)
+        num_tasks:    number of tasks
+        alpha:        asymmetry of re-weighting (1.0 = even re-weighting, default 1.5)
+        lr:           learning rate for task weight updates (default 0.025)
+    """
+
+    def __init__(self, shared_layer, num_tasks: int, alpha: float = 1.5, lr: float = 0.025):
+        self.shared_layer = shared_layer
+        self.num_tasks = num_tasks
+        self.alpha = alpha
+        self.lr = lr
+        self.weights = [1.0 / num_tasks] * num_tasks  # task weights (sum-to-1)
+        self._L0 = None  # initial loss values
+        self._step = 0
+
+    def weight(self, losses: list, step: int = None) -> list:
+        """Return weighted losses: w_i * loss_i."""
+        w_sum = sum(self.weights) + 1e-8
+        return [self.weights[i] / w_sum * losses[i] for i in range(self.num_tasks)]
+
+    def update(self, losses: list) -> None:
+        """Update task weights based on current losses (call after backward)."""
+        self._step += 1
+        # Record initial losses on first call
+        if self._L0 is None:
+            self._L0 = [float(l.item() if hasattr(l, 'item') else list(l._data.to_flat_list() if hasattr(l._data,'to_flat_list') else l._data)[0]) for l in losses]
+        L_now = []
+        for l in losses:
+            try:
+                v = l.item()
+            except Exception:
+                flat = list(l._data.to_flat_list() if hasattr(l._data, 'to_flat_list') else l._data)
+                v = flat[0] if flat else 0.0
+            L_now.append(float(v))
+
+        # Relative inverse training rate: r_i = (L_i/L0_i) / mean(L/L0)
+        ratios = [L_now[i] / (self._L0[i] + 1e-8) for i in range(self.num_tasks)]
+        mean_r = sum(ratios) / self.num_tasks
+        targets = [mean_r ** self.alpha for _ in range(self.num_tasks)]
+
+        # Gradient norms from shared layer (approximate as weight magnitude proxy)
+        try:
+            # Use the first parameter's gradient norm as a proxy
+            first_p = next(iter(self.shared_layer._parameters.values()))
+            if first_p.grad is not None:
+                g_flat = list(first_p.grad._data.to_flat_list() if hasattr(first_p.grad._data,'to_flat_list') else first_p.grad._data)
+                g_norm = _math_utils.sqrt(sum(v*v for v in g_flat) + 1e-8)
+            else:
+                g_norm = 1.0
+        except Exception:
+            g_norm = 1.0
+
+        # Update weights: w_i += lr * sign(G_i * |r_i - target_i|)
+        # Simplified: adjust toward target ratio
+        for i in range(self.num_tasks):
+            grad_w = 2.0 * (self.weights[i] * g_norm - targets[i])
+            self.weights[i] = max(1e-4, self.weights[i] - self.lr * grad_w)
+
+        # Renormalize to sum to num_tasks
+        w_sum = sum(self.weights) + 1e-8
+        self.weights = [w * self.num_tasks / w_sum for w in self.weights]
+
+    def __repr__(self) -> str:
+        return f"GradNorm(num_tasks={self.num_tasks}, alpha={self.alpha}, weights={[round(w,4) for w in self.weights]})"

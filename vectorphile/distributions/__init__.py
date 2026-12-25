@@ -79,18 +79,66 @@ class Normal(Distribution):
         n = 1
         for s in sample_shape:
             n *= s
-        loc_v = _flat(self.loc)[0]
-        scale_v = _flat(self.scale)[0]
-        vals = [_random.gauss(loc_v, scale_v) for _ in range(max(1, n))]
-        return _make(vals, sample_shape if sample_shape else None)
+        n = max(1, n)
+        loc_v = float(_flat(self.loc)[0])
+        scale_v = float(_flat(self.scale)[0])
+        try:
+            import vectorphile as _vp
+            z = _vp.randn(*((n,) if isinstance(n, int) else n))
+            nd = z._data if isinstance(z, Tensor) else z
+            out_nd = nd * scale_v + loc_v
+            return Tensor(out_nd)
+        except Exception:
+            vals = [_random.gauss(loc_v, scale_v) for _ in range(n)]
+            return _make(vals, sample_shape if sample_shape else None)
 
     def rsample(self, sample_shape=()):
         return self.sample(sample_shape)
 
     def log_prob(self, value):
+        import array as _a
+        from vectorphile._core.ndarray import NDArray as _NDA, _c_strides, _DType
+        loc_v = float(_flat(self.loc)[0])
+        scale_v = float(_flat(self.scale)[0])
+        # C ext fast path
+        try:
+            from vectorphile._core import _vp_core as _ce
+            if hasattr(_ce, 'log_prob_normal_f32'):
+                if isinstance(value, (list, tuple)):
+                    raw = _a.array('f', [float(v) for v in value])
+                elif isinstance(value, Tensor):
+                    nd = value._data
+                    if nd._buf is None: nd._get_buf()
+                    raw = nd._buf
+                elif isinstance(value, _NDA):
+                    if value._buf is None: value._get_buf()
+                    raw = value._buf
+                else:
+                    raw = _a.array('f', [float(v) for v in value])
+                n = len(raw)
+                dst = _a.array('f', bytes(4 * n))
+                _ce.log_prob_normal_f32(raw, dst, loc_v, scale_v)
+                nd = _NDA(dst, (n,), _c_strides((n,)), _DType('float32'))
+                return Tensor(nd)
+        except Exception:
+            pass
+        # NDArray fallback
+        try:
+            from vectorphile._core.ndarray import array as _nd_arr
+            if isinstance(value, (list, tuple)):
+                raw = _a.array('f', [float(v) for v in value])
+                nd = _NDA(raw, (len(raw),), _c_strides((len(raw),)), _DType('float32'))
+            elif isinstance(value, Tensor):
+                nd = value._data
+            else:
+                nd = _nd_arr([float(v) for v in value], dtype='float32')
+            log2pi = math.log(2 * math.pi)
+            diff = (nd - loc_v) * (1.0 / scale_v)
+            const = -math.log(scale_v) - 0.5 * log2pi
+            return Tensor(diff * diff * (-0.5) + const)
+        except Exception:
+            pass
         vals = _flat(value)
-        loc_v = _flat(self.loc)[0]
-        scale_v = _flat(self.scale)[0]
         log2pi = math.log(2 * math.pi)
         result = [
             -0.5 * (((v - loc_v) / scale_v) ** 2) - math.log(scale_v) - 0.5 * log2pi
@@ -408,13 +456,27 @@ class Gamma(Distribution):
         self.rate = rate if isinstance(rate, _T) else _T(_nd([float(rate)]))
 
     def sample(self, sample_shape=()):
-        import random as _rnd
+        import random as _rnd, array as _ar
         from vectorphile.core.tensor import Tensor as _T
-        from vectorphile._core.ndarray import array as _nd
+        from vectorphile._core.ndarray import NDArray as _NDA, _c_strides, _DType
         alpha = float(self.concentration._data.to_flat_list()[0])
         beta = float(self.rate._data.to_flat_list()[0])
         n = int(1) if not sample_shape else int(sample_shape[0])
+        # C fast path: Marsaglia-Tsang + 8-stream LCG, fully in C
+        try:
+            from vectorphile._core import _vp_core as _ce
+            if hasattr(_ce, 'gamma_sample_f32'):
+                import time as _t
+                seed = int(_t.time() * 1e9) ^ id(self)
+                ba = _ce.gamma_sample_f32(n, alpha, beta, seed & 0xFFFFFFFFFFFFFFFF)
+                buf = _ar.array('f')
+                buf.frombytes(bytes(ba))
+                nd = _NDA(buf, (n,), _c_strides((n,)), _DType('float32'))
+                return _T(nd)
+        except Exception:
+            pass
         vals = [_rnd.gammavariate(alpha, 1.0 / beta) for _ in range(n)]
+        from vectorphile._core.ndarray import array as _nd
         return _T(_nd(vals, dtype='float32'))
 
     def log_prob(self, x):
@@ -423,10 +485,21 @@ class Gamma(Distribution):
         from vectorphile._core.ndarray import array as _nd
         alpha = float(self.concentration._data.to_flat_list()[0])
         beta = float(self.rate._data.to_flat_list()[0])
-        flat_x = [float(v) for v in (x._data.to_flat_list() if hasattr(x._data, 'to_flat_list') else list(x._data))]
-        lps = [(alpha - 1) * _m.log(max(v, 1e-30)) - beta * v + alpha * _m.log(beta) - _m.lgamma(alpha)
-               for v in flat_x]
-        return _T(_nd(lps))
+        # vectorized: (alpha-1)*log(x) - beta*x + alpha*log(beta) - lgamma(alpha)
+        try:
+            import vectorphile as _vp
+            xnd = x._data if isinstance(x, _T) else x
+            const = alpha * _m.log(beta) - _m.lgamma(alpha)
+            log_x = _vp.log(x)   # C-level log
+            log_x_nd = log_x._data if isinstance(log_x, _T) else log_x
+            # (alpha-1)*log(x) - beta*x + const
+            out_nd = log_x_nd * (alpha - 1.0) - (xnd * beta) + const
+            return _T(out_nd)
+        except Exception:
+            flat_x = [float(v) for v in (x._data.to_flat_list() if hasattr(x._data, 'to_flat_list') else list(x._data))]
+            lps = [(alpha - 1) * _m.log(max(v, 1e-30)) - beta * v + alpha * _m.log(beta) - _m.lgamma(alpha)
+                   for v in flat_x]
+            return _T(_nd(lps))
 
     @property
     def mean(self):
@@ -638,7 +711,12 @@ class Geometric(Distribution):
 class Binomial(Distribution):
     """Binomial distribution."""
 
-    def __init__(self, total_count, probs=None, logits=None):
+    def __init__(self, total_count=None, probs=None, logits=None, *, n=None, p=None):
+        # accept n/p aliases for compatibility
+        if total_count is None and n is not None:
+            total_count = n
+        if probs is None and p is not None:
+            probs = p
         self.total_count = int(total_count)
         if probs is not None:
             self.probs = float(probs)
@@ -662,6 +740,17 @@ class Binomial(Distribution):
             log_binom = _m.lgamma(n + 1) - _m.lgamma(k + 1) - _m.lgamma(n - k + 1)
             lp.append(log_binom + k * _m.log(p + 1e-10) + (n - k) * _m.log(1 - p + 1e-10))
         return _make(lp)
+
+    def pmf(self, value):
+        import math as _m
+        n, p = self.total_count, self.probs
+        flat = _flat(value) if not isinstance(value, (list, range)) else list(value)
+        pm = []
+        for v in flat:
+            k = int(v)
+            log_binom = _m.lgamma(n + 1) - _m.lgamma(k + 1) - _m.lgamma(n - k + 1)
+            pm.append(_m.exp(log_binom + k * _m.log(p + 1e-10) + (n - k) * _m.log(1 - p + 1e-10)))
+        return _make(pm)
 
     @property
     def mean(self): return _make([self.total_count * self.probs])

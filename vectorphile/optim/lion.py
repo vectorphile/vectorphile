@@ -1,54 +1,27 @@
-"""Lion optimizer — Chen et al. 2023 (Symbolic Discovery of Optimization Algorithms).
+"""Lion: steps of equal size in the direction of the sign of the momentum (Chen et al. 2023)."""
+from vectorphile._core import ops as _O
+from vectorphile.optim.optimizer import Optimizer, add, average, shrink, slot
 
-Memory-efficient: stores only momentum (not second moment like Adam).
-Performs a sign update: p -= lr * (sign(beta1*m + (1-beta1)*g) + wd*p)
-"""
-import math
-from vectorphile.optim.optimizer import Optimizer
-from vectorphile._core.ndarray import zeros as _nd_zeros
+
+def _direction(x, g, s, o):
+    b1, b2 = o['betas']; m = slot(s, 'exp_avg', x); u = _O.sign(m * b1 + g * (1 - b1)); average(m, g, b2); return u
 
 
 class Lion(Optimizer):
-    """Lion optimizer.
+    """Keeps one array per parameter, half of what Adam needs. Rates are 3 to 10 times smaller than Adam's."""
 
-    Args:
-        params     : model parameters
-        lr         : learning rate (default 1e-4; use ~3-10x smaller than Adam)
-        betas      : (beta1, beta2) momentum coefficients  (default (0.9, 0.99))
-        weight_decay: L2 regularisation coefficient
-    """
+    def __init__(self, params, lr: float = 1e-4, betas=(0.9, 0.99), weight_decay: float = 0.0):
+        super().__init__(params, dict(lr=lr, betas=betas, weight_decay=weight_decay))
 
-    def __init__(self, params, lr: float = 1e-4,
-                 betas=(0.9, 0.99), weight_decay: float = 0.0):
-        defaults = dict(lr=lr, betas=betas, weight_decay=weight_decay)
-        super().__init__(params, defaults)
-        self.state: dict = {}
+    def update(self, x, g, s, o): shrink(x, o); add(x, _direction(x, g, s, o), -o['lr'])
 
-    def step(self):
-        for group in self.param_groups:
-            lr = group['lr']
-            beta1, beta2 = group['betas']
-            wd = group['weight_decay']
-            for p in group['params']:
-                if p.grad is None:
-                    continue
-                g = p.grad._data
-                state = self.state.setdefault(id(p), {})
-                if 'm' not in state:
-                    state['m'] = _nd_zeros(p._data.shape, dtype='float32')
-                m = state['m']
-                # update direction: sign(beta1 * m + (1 - beta1) * g)
-                c = beta1 * m + (1.0 - beta1) * g
-                # sign
-                import array as _a
-                buf = _a.array('f', [
-                    1.0 if v > 0 else (-1.0 if v < 0 else 0.0)
-                    for v in c._buf
-                ])
-                from vectorphile._core.ndarray import NDArray
-                sign_c = NDArray(buf, c.shape, c.strides, 'float32')
-                # weight decay + update
-                update = sign_c + wd * p._data
-                p._data = p._data - lr * update
-                # update momentum
-                state['m'] = beta2 * m + (1.0 - beta2) * g
+
+class CautiousLion(Optimizer):
+    """Lion that leaves out the elements whose update goes against the gradient (Liang et al. 2024)."""
+
+    def __init__(self, params, lr=1e-4, betas=(0.9, 0.99), weight_decay=0.0, normalize=True):
+        super().__init__(params, dict(lr=lr, betas=betas, weight_decay=weight_decay, normalize=normalize))
+
+    def update(self, x, g, s, o):
+        from vectorphile.optim.adam import cautious
+        shrink(x, o); cautious(x, g, _direction(x, g, s, o), o)

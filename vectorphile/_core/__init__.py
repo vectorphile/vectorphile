@@ -1,56 +1,27 @@
-"""
-vectorphile._core — Pure-Python N-dimensional array engine.
+"""vectorphile._core: the arrays everything else is built on, and the functions on them. The work is done by the compiled core."""
+from vectorphile._core.ndarray import NDArray, array, zeros, ones, full, empty, eye, arange, linspace
 
-No NumPy dependency. Uses Python's built-in `array` module for flat storage
-and implements strides, broadcasting, and basic BLAS manually.
 
-When NumPy is available it is used as a fast-path accelerator, but all
-operations have a correct pure-Python fallback so vectorphile runs with
-zero external dependencies.
-"""
-from vectorphile._core.ndarray import NDArray, array, zeros, ones, full, eye, arange, linspace
-
-# CPU feature detection — cached at import time
 def _detect_cpu_features() -> dict:
-    """Detect CPU SIMD capabilities using cpuid via ctypes (Windows/Linux)."""
-    features = {'avx2': False, 'avx512f': False, 'fma': False}
+    """Which SIMD instruction sets this CPU supports."""
+    import sys
     try:
-        import subprocess, platform
-        if platform.system() == 'Windows':
-            # Use PowerShell to check CPU flags
-            r = subprocess.run(
-                ['powershell', '-Command',
-                 '(Get-WmiObject -Class Win32_Processor).Description'],
-                capture_output=True, text=True, timeout=2
-            )
-            desc = r.stdout.strip().lower()
-            # Heuristic: modern Intel/AMD CPUs with AVX2
-            features['avx2'] = True  # _vp_core.pyd was compiled with /arch:AVX2
-            features['fma'] = True
-        else:
-            with open('/proc/cpuinfo') as f:
-                flags = f.read().lower()
-            features['avx2'] = 'avx2' in flags
-            features['avx512f'] = 'avx512f' in flags
-            features['fma'] = 'fma' in flags
+        if sys.platform == 'win32':
+            import ctypes
+            has = ctypes.windll.kernel32.IsProcessorFeaturePresent
+            avx2 = bool(has(40))                               # PF_AVX2_INSTRUCTIONS_AVAILABLE
+            return {'avx2': avx2, 'avx512f': bool(has(41)), 'fma': avx2}     # Windows has no flag for FMA; every x86-64 CPU with AVX2 has it
+        with open('/proc/cpuinfo') as f: flags = set(f.read().lower().split())
+        return {k: k in flags for k in ('avx2', 'avx512f', 'fma')}
     except Exception:
-        pass
-    return features
+        return {'avx2': False, 'avx512f': False, 'fma': False}
+
 
 CPU_FEATURES = _detect_cpu_features()
-from vectorphile._core.ops import (
-    add, subtract, multiply, divide, matmul, dot,
-    maximum, minimum, where, abs as vp_abs, sqrt, exp, log,
-    sin, cos, tan, sinh, cosh, tanh,
-    sum as vp_sum, mean as vp_mean, max as vp_max, min as vp_min,
-    clip, reshape, transpose, concatenate, stack,
-)
+from vectorphile._core.ops import (  # noqa: E402
+    add, subtract, multiply, divide, matmul, dot, maximum, minimum, where, abs as vp_abs, sqrt, exp, log, sin, cos, tan, sinh, cosh, tanh,
+    sum as vp_sum, mean as vp_mean, max as vp_max, min as vp_min, clip, reshape, transpose, concatenate, stack)
 
 __all__ = [
-    'NDArray', 'array', 'zeros', 'ones', 'full', 'eye', 'arange', 'linspace',
-    'add', 'subtract', 'multiply', 'divide', 'matmul', 'dot',
-    'maximum', 'minimum', 'where', 'vp_abs', 'sqrt', 'exp', 'log',
-    'sin', 'cos', 'tan', 'sinh', 'cosh', 'tanh',
-    'vp_sum', 'vp_mean', 'vp_max', 'vp_min',
-    'clip', 'reshape', 'transpose', 'concatenate', 'stack',
-]
+    'NDArray', 'array', 'zeros', 'ones', 'full', 'empty', 'eye', 'arange', 'linspace', 'add', 'subtract', 'multiply', 'divide', 'matmul', 'dot', 'maximum', 'minimum', 'where', 'vp_abs',
+    'sqrt', 'exp', 'log', 'sin', 'cos', 'tan', 'sinh', 'cosh', 'tanh', 'vp_sum', 'vp_mean', 'vp_max', 'vp_min', 'clip', 'reshape', 'transpose', 'concatenate', 'stack']

@@ -1,179 +1,88 @@
-"""Container modules — ModuleList, ModuleDict, ParameterList, ParameterDict."""
+"""Containers: ModuleList, ModuleDict, ParameterList, ParameterDict. What they hold is registered under its index or key."""
 from __future__ import annotations
-from collections import OrderedDict
 from vectorphile.nn.module import Module
 from vectorphile.core.tensor import Tensor
 
 
-class ModuleList(Module):
-    def __init__(self, modules=None):
-        super().__init__()
-        self._modules_list = []
-        if modules:
-            for i, m in enumerate(modules):
-                self.append(m)
+class _Held(Module):
+    """Common to all containers: _held is the name of the table (_modules or _parameters) with the contents."""
+    _held = '_modules'
 
-    def append(self, module: Module) -> 'ModuleList':
-        idx = len(self._modules_list)
-        self._modules_list.append(module)
-        self._modules[str(idx)] = module
-        self._parameters.update({f'_m{idx}_{k}': v
-                                   for k, v in module._parameters.items()})
-        return self
+    @property
+    def _items(self): return getattr(self, self._held)
 
-    def extend(self, modules) -> 'ModuleList':
-        for m in modules:
-            self.append(m)
-        return self
-
-    def insert(self, index: int, module: Module) -> None:
-        self._modules_list.insert(index, module)
-        # Rebuild param and module keys
-        self._parameters = {}
-        self._modules = __import__('collections').OrderedDict()
-        for i, m in enumerate(self._modules_list):
-            self._modules[str(i)] = m
-            self._parameters.update({f'_m{i}_{k}': v for k, v in m._parameters.items()})
-
-    def __getitem__(self, idx):
-        if isinstance(idx, slice):
-            return ModuleList(self._modules_list[idx])
-        return self._modules_list[idx]
-
-    def __setitem__(self, idx, module):
-        self._modules_list[idx] = module
-        self._modules[str(idx)] = module
-
-    def __len__(self):
-        return len(self._modules_list)
-
-    def __iter__(self):
-        return iter(self._modules_list)
+    def __len__(self): return len(self._items)
 
     def forward(self, *args, **kwargs):
-        raise NotImplementedError("ModuleList does not define forward — iterate and call each module manually.")
+        raise NotImplementedError(f'{type(self).__name__} has no forward: call what it holds')
 
     def __repr__(self):
-        lines = [f'  ({i}): {m}' for i, m in enumerate(self._modules_list)]
-        return 'ModuleList(\n' + '\n'.join(lines) + '\n)'
+        show = (lambda v: f'Tensor{tuple(v.shape)}') if self._held == '_parameters' else repr
+        return f'{type(self).__name__}(\n' + '\n'.join(f'  ({k}): {show(v)}' for k, v in self._items.items()) + '\n)'
 
 
-class ModuleDict(Module):
-    def __init__(self, modules=None):
-        super().__init__()
-        self._modules_dict: OrderedDict = OrderedDict()
-        if modules:
-            for k, v in (modules.items() if isinstance(modules, dict) else modules):
-                self[k] = v
+class _List(_Held):
+    def __init__(self, items=None):
+        super().__init__(); self.extend(items or ())
 
-    def __setitem__(self, key: str, module: Module):
-        self._modules_dict[key] = module
-        self._parameters.update({f'_{key}_{k}': v for k, v in module._parameters.items()})
+    def _put(self, items):
+        table = self._items; table.clear(); table.update((str(i), v) for i, v in enumerate(items))
 
-    def __getitem__(self, key: str) -> Module:
-        return self._modules_dict[key]
+    def append(self, item):
+        self._items[str(len(self))] = item; return self
 
-    def __delitem__(self, key: str):
-        del self._modules_dict[key]
-
-    def __len__(self):
-        return len(self._modules_dict)
-
-    def __iter__(self):
-        return iter(self._modules_dict)
-
-    def __contains__(self, key):
-        return key in self._modules_dict
-
-    def keys(self):
-        return self._modules_dict.keys()
-
-    def values(self):
-        return self._modules_dict.values()
-
-    def items(self):
-        return self._modules_dict.items()
-
-    def update(self, modules):
-        for k, v in (modules.items() if isinstance(modules, dict) else modules):
-            self[k] = v
-
-    def forward(self, *args, **kwargs):
-        raise NotImplementedError("ModuleDict does not define forward.")
-
-    def __repr__(self):
-        lines = [f'  ({k}): {v}' for k, v in self._modules_dict.items()]
-        return 'ModuleDict(\n' + '\n'.join(lines) + '\n)'
-
-
-class ParameterList(Module):
-    def __init__(self, parameters=None):
-        super().__init__()
-        self._params_list = []
-        if parameters:
-            for p in parameters:
-                self.append(p)
-
-    def append(self, param: Tensor) -> 'ParameterList':
-        idx = len(self._params_list)
-        self._params_list.append(param)
-        self._parameters[f'_p{idx}'] = param
+    def extend(self, items):
+        for v in items: self.append(v)
         return self
 
-    def __getitem__(self, idx):
-        return self._params_list[idx]
+    def insert(self, index: int, item):
+        v = list(self); v.insert(index, item); self._put(v)
 
-    def __setitem__(self, idx, param):
-        self._params_list[idx] = param
-        self._parameters[f'_p{idx}'] = param
+    def __getitem__(self, i):
+        v = list(self._items.values()); return type(self)(v[i]) if isinstance(i, slice) else v[i]
 
-    def __len__(self):
-        return len(self._params_list)
+    def __setitem__(self, i, item):
+        v = list(self); v[i] = item; self._put(v)
 
-    def __iter__(self):
-        return iter(self._params_list)
+    def __delitem__(self, i):
+        v = list(self); del v[i]; self._put(v)
 
-    def forward(self, *args, **kwargs):
-        raise NotImplementedError
+    def __iter__(self): return iter(list(self._items.values()))
 
 
-class ParameterDict(Module):
-    def __init__(self, parameters=None):
-        super().__init__()
-        if parameters:
-            for k, v in (parameters.items() if isinstance(parameters, dict) else parameters):
-                self[k] = v
+class _Dict(_Held):
+    def __init__(self, items=None):
+        super().__init__(); self.update(items or {})
 
-    def __setitem__(self, key: str, param: Tensor):
-        self._parameters[key] = param
+    def update(self, items):
+        for k, v in items.items() if hasattr(items, 'items') else items: self[k] = v
 
-    def __getitem__(self, key: str) -> Tensor:
-        return self._parameters[key]
+    def __setitem__(self, key: str, item): self._items[key] = item
 
-    def __delitem__(self, key: str):
-        del self._parameters[key]
+    def __getitem__(self, key: str): return self._items[key]
 
-    def __contains__(self, key):
-        return key in self._parameters
+    def __delitem__(self, key: str): del self._items[key]
 
-    def __len__(self):
-        return len(self._parameters)
+    def __contains__(self, key): return key in self._items
 
-    def __iter__(self):
-        return iter(self._parameters)
+    def __iter__(self): return iter(self._items)
 
-    def keys(self):
-        return self._parameters.keys()
+    def pop(self, key: str): return self._items.pop(key)
 
-    def values(self):
-        return self._parameters.values()
+    def keys(self): return self._items.keys()
 
-    def items(self):
-        return self._parameters.items()
+    def values(self): return self._items.values()
 
-    def update(self, params):
-        for k, v in (params.items() if isinstance(params, dict) else params):
-            self[k] = v
+    def items(self): return self._items.items()
 
-    def forward(self, *args, **kwargs):
-        raise NotImplementedError
+
+class ModuleList(_List): pass
+
+
+class ModuleDict(_Dict): pass
+
+
+class ParameterList(_List): _held = '_parameters'
+
+
+class ParameterDict(_Dict): _held = '_parameters'

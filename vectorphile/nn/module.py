@@ -3,6 +3,9 @@ from __future__ import annotations
 from typing import Dict, Iterator, List, Optional, Tuple, Any
 from collections import OrderedDict
 
+from vectorphile._core.ndarray import NDArray, array
+from vectorphile.core.tensor import Tensor
+
 
 class Module:
     def __init__(self):
@@ -12,31 +15,34 @@ class Module:
         self.training: bool = True
 
     def __setattr__(self, name: str, value):
-        from vectorphile.core.tensor import Tensor
-        if isinstance(value, Tensor) and value.requires_grad:
+        if isinstance(value, Tensor) and (value.requires_grad or name in self.__dict__.get('_parameters', ())):
             self._parameters[name] = value
         elif isinstance(value, Module):
             self._modules[name] = value
+        elif 'training' in self.__dict__:                       # the name no longer stands for what was registered
+            self._parameters.pop(name, None); self._modules.pop(name, None)
+            if name in self._buffers: self._buffers[name] = value
         super().__setattr__(name, value)
 
     def parameters(self) -> Iterator:
-        for p in self._parameters.values():
-            yield p
-        for module in self._modules.values():
-            yield from module.parameters()
+        for _, p in self.named_parameters(): yield p
+
+    def _named(self, table, prefix, seen):
+        """The entries of the table of this module and of all modules in it, each object once."""
+        for name, p in getattr(self, table).items():
+            if p is not None and id(p) not in seen:
+                seen.add(id(p)); yield (f'{prefix}.{name}' if prefix else name), p
+        for name, m in self._modules.items():
+            if m is not None: yield from m._named(table, f'{prefix}.{name}' if prefix else name, seen)
 
     def named_parameters(self, prefix='') -> Iterator[Tuple[str, Any]]:
-        for name, p in self._parameters.items():
-            yield (f'{prefix}.{name}' if prefix else name), p
-        for mname, module in self._modules.items():
-            full = f'{prefix}.{mname}' if prefix else mname
-            yield from module.named_parameters(prefix=full)
+        yield from self._named('_parameters', prefix, set())
 
     def buffers(self) -> Iterator:
-        yield from []
+        for _, b in self.named_buffers(): yield b
 
     def named_buffers(self, prefix='') -> Iterator[Tuple[str, Any]]:
-        yield from []
+        yield from self._named('_buffers', prefix, set())
 
     def children(self) -> Iterator['Module']:
         yield from self._modules.values()
@@ -55,53 +61,35 @@ class Module:
             full = f'{prefix}.{name}' if prefix else name
             yield from m.named_modules(prefix=full)
 
+    def _entries(self, prefix=''):
+        """Every parameter and buffer under every name it has, so shared ones appear more than once."""
+        for name, v in [*self._parameters.items(), *self._buffers.items()]:
+            if v is not None: yield prefix + name, v
+        for name, m in self._modules.items():
+            if m is not None: yield from m._entries(f'{prefix}{name}.')
+
     def state_dict(self) -> OrderedDict:
-        sd = OrderedDict()
-        for name, p in self.named_parameters():
-            v = p._data.copy()
-            try:
-                import numpy as _np_sd
-                flat = v.to_flat_list() if hasattr(v, 'to_flat_list') else list(v)
-                sh = v.shape if hasattr(v, 'shape') else (len(flat),)
-                v = _np_sd.array(flat, dtype='float32').reshape(sh)
-            except Exception:
-                pass
-            sd[name] = v
-        return sd
+        """Copies of all parameters and buffers."""
+        return OrderedDict((k, (v._data if isinstance(v, Tensor) else v).copy()) for k, v in self._entries())
 
     def load_state_dict(self, state_dict: dict, strict=True):
-        from vectorphile.core.tensor import Tensor
-        from vectorphile._core.ndarray import array as _nd_lsd
-        own = dict(self.named_parameters())
-        missing_keys = []
-        unexpected_keys = []
-        for key, val in state_dict.items():
-            if key in own:
-                p = own[key]
-                # Rebuild _data from val (which may be list, NDArray, or Tensor)
-                if isinstance(val, Tensor):
-                    flat = val._data.to_flat_list() if hasattr(val._data, 'to_flat_list') else list(val._data)
-                    sh = val.shape
-                elif hasattr(val, 'to_flat_list'):
-                    flat = val.to_flat_list(); sh = val.shape
-                elif hasattr(val, 'tolist'):
-                    flat = val.flatten().tolist(); sh = val.shape
-                else:
-                    flat = list(val); sh = p.shape
-                new_nd = _nd_lsd(flat, 'float32')
-                if len(sh) > 1:
-                    new_nd = new_nd.reshape(sh)
-                p._data = new_nd
-            else:
-                unexpected_keys.append(key)
-                if strict:
-                    raise KeyError(f'Unexpected key "{key}" in state_dict')
-        for key in own:
-            if key not in state_dict:
-                missing_keys.append(key)
-                if strict:
-                    raise KeyError(f'Missing key "{key}" in state_dict')
-        return {'missing_keys': missing_keys, 'unexpected_keys': unexpected_keys}
+        """Copy the values into the parameters and buffers. Arrays, tensors and nested lists are accepted."""
+        own = dict(self._entries()); missing = [k for k in own if k not in state_dict]; unexpected = [k for k in state_dict if k not in own]
+        if strict and unexpected: raise KeyError(f'Unexpected key "{unexpected[0]}" in state_dict')
+        if strict and missing: raise KeyError(f'Missing key "{missing[0]}" in state_dict')
+        new = {}
+        for k, v in state_dict.items():
+            if k not in own: continue
+            d = own[k]._data if isinstance(own[k], Tensor) else own[k]; v = v._data if isinstance(v, Tensor) else v
+            if hasattr(v, '_ensure_cpu'): v = v._ensure_cpu()
+            if not isinstance(v, NDArray): v = array(v.tolist() if hasattr(v, 'tolist') else v, dtype=str(d.dtype))
+            if v.size != d.size or (v.ndim == d.ndim and v.shape != d.shape): raise ValueError(f'"{k}" has the shape {v.shape}, the model expects {tuple(d.shape)}')
+            new[k] = v.astype(str(d.dtype)).reshape(tuple(d.shape)).copy()
+        for k, v in new.items():                                # only after every value has been checked
+            if isinstance(own[k], Tensor):
+                d = own[k]._data; own[k]._data = type(d).from_nd(v, d.device) if type(d).__name__ == 'GArray' else v
+            else: own[k][...] = v
+        return {'missing_keys': missing, 'unexpected_keys': unexpected}
 
     def train(self, mode=True) -> 'Module':
         self.training = mode
@@ -149,12 +137,8 @@ class Module:
         result = self.forward(*args, **kwargs)
         if hasattr(self, '_forward_hooks') and self._forward_hooks:
             for hook in list(self._forward_hooks.values()):
-                try:
-                    hook_out = hook(self, args, result)
-                    if hook_out is not None:
-                        result = hook_out
-                except Exception:
-                    pass
+                hook_out = hook(self, args, result)
+                if hook_out is not None: result = hook_out
         return result
 
     def __repr__(self):
@@ -176,12 +160,11 @@ class Module:
         return self
 
     def _cast_params(self, dtype: str) -> 'Module':
-        """Cast all parameters and buffers to `dtype` in-place."""
-        for p in self.parameters():
-            try:
-                p._data = p._data.astype(dtype)
-            except Exception:
-                pass
+        """Cast the floating-point parameters (with their gradients) and buffers in place."""
+        for t in [*self.parameters(), *self.buffers()]:
+            for u in (t, getattr(t, 'grad', None)):
+                d = getattr(u, '_data', None)
+                if d is not None and 'float' in str(d.dtype): u._data = d.astype(dtype)
         return self
 
     def half(self) -> 'Module':

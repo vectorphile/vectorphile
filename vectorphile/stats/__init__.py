@@ -1,7 +1,41 @@
 """Statistical functions — pure Python, no external dependencies."""
 import math
+import array as _array_mod
 from typing import Optional, Tuple, List
 from vectorphile.core.tensor import Tensor
+from vectorphile._core.ndarray import NDArray as _NDArray
+
+try:
+    import vectorphile._core._vp_core as _C
+    _zscore_f32 = getattr(_C, 'zscore_f32', None)
+    _moments_f32 = getattr(_C, 'moments_f32', None)
+    _pearsonr_f32 = getattr(_C, 'pearsonr_f32', None)
+    _rank_f32_c = getattr(_C, 'rank_f32', None)
+except Exception:
+    _zscore_f32 = None
+    _moments_f32 = None
+    _pearsonr_f32 = None
+    _rank_f32_c = None
+
+
+def _get_buf_bytes(nd):
+    """Get buffer from NDArray — returns any buffer-protocol object (no copy)."""
+    buf = nd._get_buf() if hasattr(nd, '_get_buf') else nd._buf
+    return buf  # array.array/bytearray/memoryview all support buffer protocol
+
+
+def _make_from_buf(ba, shape):
+    """Create Tensor from bytearray of float32."""
+    n = 1
+    for s in shape: n *= s
+    arr = _array_mod.array('f')
+    arr.frombytes(ba[:n*4])
+    from vectorphile._core.ndarray import NDArray as _ND
+    strides = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        strides[i] = strides[i+1] * shape[i+1]
+    nd = _ND(arr, tuple(shape), tuple(strides), 'float32', 0, True)
+    return Tensor(nd)
 
 
 def _flat(x: Tensor) -> List[float]:
@@ -61,6 +95,18 @@ def _from_list(vals) -> Tensor:
     return Tensor(nd_array(vals))
 
 
+def _vp_mean_float(x) -> float:
+    import vectorphile as vp
+    m = vp.mean(x)
+    return float(m) if isinstance(m, (float, int)) else float(_flat(m)[0])
+
+
+def _vp_std_float(x) -> float:
+    import vectorphile as vp
+    s = vp.std(x)
+    return float(s) if isinstance(s, (float, int)) else float(_flat(s)[0])
+
+
 def mean(x: Tensor, dim=None, keepdim=False) -> Tensor:
     vals = _flat(x)
     if dim is None:
@@ -99,17 +145,30 @@ def var(x: Tensor, dim=None, keepdim=False, ddof=1) -> Tensor:
 
 
 def corr(x: Tensor, y: Tensor) -> float:
-    xv = _flat(x)
-    yv = _flat(y)
-    n = min(len(xv), len(yv))
+    xnd = x._data if isinstance(x, Tensor) else x
+    ynd = y._data if isinstance(y, Tensor) else y
+    nx = 1
+    for s in xnd.shape: nx *= s
+    n = nx
     if n == 0:
         return 0.0
-    xv, yv = xv[:n], yv[:n]
-    mx, my = _mean_val(xv), _mean_val(yv)
-    cov = sum((xv[i] - mx) * (yv[i] - my) for i in range(n)) / max(n - 1, 1)
-    sx = _std_val(xv)
-    sy = _std_val(yv)
-    return float(cov / (sx * sy)) if sx * sy > 0 else 0.0
+    if _pearsonr_f32 is not None:
+        try:
+            xbuf = _get_buf_bytes(xnd)
+            ybuf = _get_buf_bytes(ynd)
+            if xbuf is not None and ybuf is not None:
+                r, cov, sx, sy = _pearsonr_f32(xbuf, ybuf, n)
+                return float(r)
+        except Exception:
+            pass
+    mx = _vp_mean_float(x)
+    my = _vp_mean_float(y)
+    dx = xnd - mx
+    dy = ynd - my
+    cov_v = _vp_mean_float(Tensor(dx * dy)) * n / max(n - 1, 1)
+    sx = _vp_std_float(x)
+    sy = _vp_std_float(y)
+    return float(cov_v / (sx * sy)) if sx * sy > 0 else 0.0
 
 
 def cov(x: Tensor, rowvar=True, ddof=1) -> Tensor:
@@ -136,10 +195,23 @@ def cov(x: Tensor, rowvar=True, ddof=1) -> Tensor:
 
 
 def zscore(x: Tensor, dim=None) -> Tensor:
-    vals = _flat(x)
-    mu = _mean_val(vals)
-    sigma = _std_val(vals, ddof=0) + 1e-12
-    return _from_list([(v - mu) / sigma for v in vals])
+    nd = x._data if isinstance(x, Tensor) else x
+    if _zscore_f32 is not None:
+        try:
+            src_buf = _get_buf_bytes(nd)
+            if src_buf is not None:
+                import array as _ar2
+                n_elem = 1
+                for s in nd.shape: n_elem *= s
+                dst_buf = bytearray(n_elem * 4)
+                _zscore_f32(src_buf, dst_buf, 1e-12)
+                return _make_from_buf(dst_buf, nd.shape)
+        except Exception:
+            pass
+    mu_v = _vp_mean_float(x)
+    sigma_v = _vp_std_float(x) + 1e-12
+    out_nd = (nd - mu_v) * (1.0 / sigma_v)
+    return Tensor(out_nd)
 
 
 def percentile(x: Tensor, q, dim=None) -> Tensor:
@@ -149,35 +221,71 @@ def percentile(x: Tensor, q, dim=None) -> Tensor:
     return _from_list([_percentile_val(vals, float(q))])
 
 
+
+def _vp_std_float(x) -> float:
+    import vectorphile as vp
+    s = vp.std(x)
+    return float(s) if isinstance(s, float) else float(_flat(s)[0])
+
+
 def kurtosis(x: Tensor) -> float:
-    vals = _flat(x)
-    n = len(vals)
+    nd = x._data if isinstance(x, Tensor) else x
+    n = 1
+    for s in nd.shape: n *= s
     if n < 4:
         return 0.0
-    mu = _mean_val(vals)
-    s = _std_val(vals, ddof=0)
-    if s == 0:
+    mu_v = _vp_mean_float(x)
+    if _moments_f32 is not None:
+        try:
+            src_buf = _get_buf_bytes(nd)
+            if src_buf is not None:
+                m2, m3, m4 = _moments_f32(src_buf, n, mu_v)
+                s_v = math.sqrt(m2) if m2 > 0 else 0.0
+                return float(m4 / (s_v ** 4) - 3.0) if s_v > 0 else 0.0
+        except Exception:
+            pass
+    s_v = _vp_std_float(x)
+    if s_v == 0:
         return 0.0
-    m4 = sum((v - mu) ** 4 for v in vals) / n
-    return float(m4 / s ** 4 - 3.0)
+    diff = nd - mu_v
+    diff2 = diff * diff
+    m4_v = _vp_mean_float(Tensor(diff2 * diff2))
+    return float(m4_v / (s_v ** 4) - 3.0)
 
 
 def skewness(x: Tensor) -> float:
-    vals = _flat(x)
-    n = len(vals)
+    nd = x._data if isinstance(x, Tensor) else x
+    n = 1
+    for s in nd.shape: n *= s
     if n < 3:
         return 0.0
-    mu = _mean_val(vals)
-    s = _std_val(vals, ddof=0)
-    if s == 0:
+    mu_v = _vp_mean_float(x)
+    if _moments_f32 is not None:
+        try:
+            src_buf = _get_buf_bytes(nd)
+            if src_buf is not None:
+                m2, m3, m4 = _moments_f32(src_buf, n, mu_v)
+                s_v = math.sqrt(m2) if m2 > 0 else 0.0
+                return float(m3 / (s_v ** 3)) if s_v > 0 else 0.0
+        except Exception:
+            pass
+    s_v = _vp_std_float(x)
+    if s_v == 0:
         return 0.0
-    m3 = sum((v - mu) ** 3 for v in vals) / n
-    return float(m3 / s ** 3)
+    diff = nd - mu_v
+    diff2 = diff * diff
+    m3_v = _vp_mean_float(Tensor(diff2 * diff))
+    return float(m3_v / (s_v ** 3))
 
 
 def pearsonr(x: Tensor, y: Tensor) -> Tuple[float, float]:
     r = corr(x, y)
-    n = len(_flat(x))
+    xnd = x._data if isinstance(x, Tensor) else x
+    if hasattr(xnd, 'shape'):
+        n = 1
+        for s in xnd.shape: n *= s
+    else:
+        n = len(_flat(x))
     if abs(r) >= 1.0 or n < 3:
         return r, 0.0
     t = r * math.sqrt(n - 2) / math.sqrt(1 - r ** 2 + 1e-12)
@@ -191,36 +299,64 @@ def _normal_cdf(z: float) -> float:
     return 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
-def _rank(vals: List[float]) -> List[float]:
-    n = len(vals)
-    order = sorted(range(n), key=lambda i: vals[i])
-    ranks = [0.0] * n
+def _rank_fast(nd) -> bytearray:
+    """Rank an NDArray's values, returns float32 ranks as bytearray."""
+    import array as _ar
+    buf = _get_buf_bytes(nd)
+    if buf is not None:
+        n = len(buf) // 4
+    else:
+        vals_list = nd.to_flat_list() if hasattr(nd, 'to_flat_list') else list(nd)
+        buf = bytearray(_ar.array('f', vals_list).tobytes())
+        n = len(buf) // 4
+    # C fast path: qsort-based rank
+    if _rank_f32_c is not None:
+        try:
+            return bytearray(_rank_f32_c(buf, n))
+        except Exception:
+            pass
+    # Python fallback
+    vals_arr = _ar.array('f')
+    vals_arr.frombytes(bytes(buf[:n*4]))
+    order = sorted(range(n), key=lambda i: vals_arr[i])
+    ranks = _ar.array('f', bytes(n * 4))
     i = 0
     while i < n:
-        j = i
-        while j < n and vals[order[j]] == vals[order[i]]:
+        j = i + 1
+        while j < n and vals_arr[order[j]] == vals_arr[order[i]]:
             j += 1
-        avg_rank = (i + j - 1) / 2.0 + 1.0
+        avg_rank = (i + j - 1) * 0.5 + 1.0
         for k in range(i, j):
             ranks[order[k]] = avg_rank
         i = j
-    return ranks
+    return bytearray(ranks.tobytes())
 
 
 def spearmanr(x: Tensor, y: Tensor) -> Tuple[float, float]:
-    xv = _flat(x)
-    yv = _flat(y)
-    xr = _rank(xv)
-    yr = _rank(yv)
-    # Compute Pearson on ranks
-    n = min(len(xr), len(yr))
+    xnd = x._data if isinstance(x, Tensor) else x
+    ynd = y._data if isinstance(y, Tensor) else y
+    n = 1
+    for s in xnd.shape: n *= s
     if n == 0:
         return 0.0, 1.0
-    xr, yr = xr[:n], yr[:n]
-    mx, my = _mean_val(xr), _mean_val(yr)
-    num = sum((xr[i] - mx) * (yr[i] - my) for i in range(n))
-    den = math.sqrt(sum((v - mx) ** 2 for v in xr) * sum((v - my) ** 2 for v in yr))
-    r = float(num / den) if den > 0 else 0.0
+    # Rank both arrays, get bytearray buffers
+    xr_buf = _rank_fast(xnd)
+    yr_buf = _rank_fast(ynd)
+    # Use C pearsonr on rank buffers
+    if _pearsonr_f32 is not None:
+        try:
+            r, cov, sx, sy = _pearsonr_f32(xr_buf, yr_buf, n)
+            r = float(r)
+            p = 2 * (1 - _normal_cdf(abs(r * math.sqrt(n - 2) / math.sqrt(1 - r ** 2 + 1e-12))))
+            return r, p
+        except Exception:
+            pass
+    # Fallback: build Tensors from rank buffers
+    import array as _ar2
+    xr_arr = _ar2.array('f'); xr_arr.frombytes(bytes(xr_buf))
+    yr_arr = _ar2.array('f'); yr_arr.frombytes(bytes(yr_buf))
+    xrt = _from_list(list(xr_arr)); yrt = _from_list(list(yr_arr))
+    r = corr(xrt, yrt)
     p = 2 * (1 - _normal_cdf(abs(r * math.sqrt(n - 2) / math.sqrt(1 - r ** 2 + 1e-12))))
     return r, p
 

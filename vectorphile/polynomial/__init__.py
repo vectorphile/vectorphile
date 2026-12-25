@@ -138,8 +138,9 @@ def polyroots(p) -> List[float]:
     return [r.real for r in roots if abs(r.imag) < 1e-6]
 
 
-def polyfit(x, y, deg: int) -> List[float]:
+def polyfit(x, y, deg: int = None, order: int = None, degree: int = None) -> List[float]:
     """Least-squares polynomial fit (ascending-order coefficients)."""
+    if deg is None: deg = order if order is not None else degree
     xv = _to_list(x)
     yv = _to_list(y)
     n = len(xv)
@@ -511,3 +512,26 @@ class Hermite(Polynomial):
 
 class HermiteE(Polynomial):
     pass
+
+
+# Add order=/degree= aliases to all *fit and *vander functions
+import functools as _ft
+
+def _with_deg_aliases(fn):
+    @_ft.wraps(fn)
+    def _wrapper(*args, **kwargs):
+        if 'order' in kwargs and 'deg' not in kwargs:
+            kwargs['deg'] = kwargs.pop('order')
+        elif 'degree' in kwargs and 'deg' not in kwargs:
+            kwargs['deg'] = kwargs.pop('degree')
+        return fn(*args, **kwargs)
+    return _wrapper
+
+for _name in ['polyvander', 'legfit', 'legvander', 'chebfit', 'chebvander',
+              'lagfit', 'lagvander', 'hermfit', 'hermvander',
+              'hermefit', 'hermevander']:
+    _fn = globals().get(_name)
+    if _fn is not None:
+        globals()[_name] = _with_deg_aliases(_fn)
+
+del _ft, _name, _fn, _with_deg_aliases

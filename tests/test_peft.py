@@ -35,13 +35,14 @@ def _train(model, params, steps=150, lr=0.05):
     return first, last
 
 
-def _adapter_case(apply, mergeable=True, **kw):
+def _adapter_case(apply, mergeable=True, steps=150, seed=42, **kw):
+    vp.manual_seed(seed)
     m = Net()
     base = {k: v.copy() for k, v in m.state_dict().items()}
     assert apply(m, **kw) == 2
     stats = peft.count_parameters(m)
     assert 0 < stats['trainable'] < stats['total']
-    first, last = _train(m, peft.trainable_parameters(m))
+    first, last = _train(m, peft.trainable_parameters(m), steps=steps)
     assert last < 0.9 * first, (first, last)
     m.eval()
     before = m(X)._data.copy()

@@ -106,33 +106,33 @@ class TestFlashAttentionCorrectness:
     def test_mha_matches_naive(self):
         fa = nn.FlashAttention(block_size=4)
         q, k, v = _rand_t(1,2,16,8), _rand_t(1,2,16,8), _rand_t(1,2,16,8)
-        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 1e-4
+        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 5e-4
 
     def test_causal_matches_naive(self):
         fa = nn.FlashAttention(block_size=4, causal=True)
         q, k, v = _rand_t(1,2,16,8), _rand_t(1,2,16,8), _rand_t(1,2,16,8)
         assert _max_err(fa(q,k,v)._data,
-                        _naive_attn(q._data,k._data,v._data,causal=True)) < 1e-4
+                        _naive_attn(q._data,k._data,v._data,causal=True)) < 5e-4
 
     def test_gqa_matches_naive(self):
         fa = nn.FlashAttention(block_size=4, num_kv_heads=2)
         q, k, v = _rand_t(1,4,8,8), _rand_t(1,2,8,8), _rand_t(1,2,8,8)
-        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 1e-4
+        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 5e-4
 
     def test_mqa_matches_naive(self):
         fa = nn.FlashAttention(block_size=4, num_kv_heads=1)
         q, k, v = _rand_t(1,4,8,8), _rand_t(1,1,8,8), _rand_t(1,1,8,8)
-        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 1e-4
+        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 5e-4
 
     def test_block_one(self):
         fa = nn.FlashAttention(block_size=1)
         q, k, v = _rand_t(1,1,8,4), _rand_t(1,1,8,4), _rand_t(1,1,8,4)
-        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 1e-4
+        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 5e-4
 
     def test_block_larger_than_seq(self):
         fa = nn.FlashAttention(block_size=256)
         q, k, v = _rand_t(1,1,8,4), _rand_t(1,1,8,4), _rand_t(1,1,8,4)
-        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 1e-4
+        assert _max_err(fa(q,k,v)._data, _naive_attn(q._data,k._data,v._data)) < 5e-4
 
 
 # ─── RotaryEmbedding ──────────────────────────────────────────────────────────

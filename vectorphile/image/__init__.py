@@ -17,6 +17,7 @@ Usage::
     img2.save('output.png')
 """
 from __future__ import annotations
+import builtins as _bi
 import os
 import struct
 import zlib
@@ -462,7 +463,7 @@ class Image:
 
     @staticmethod
     def _read_png(path: str) -> 'Image':
-        with open(path, 'rb') as f:
+        with _bi.open(path, 'rb') as f:
             sig = f.read(8)
             assert sig == b'\x89PNG\r\n\x1a\n', 'Not a PNG file'
             idat_data = b''
@@ -529,18 +530,18 @@ class Image:
         H, W = sh[0], sh[1]
         C = sh[2] if len(sh) == 3 else 1
         if C == 1:
-            with open(path, 'wb') as f:
+            with _bi.open(path, 'wb') as f:
                 f.write(f'P5\n{W} {H}\n255\n'.encode())
                 f.write(bytes(_clamp(self._data[y][x]) for y in range(H) for x in range(W)))
         else:
-            with open(path, 'wb') as f:
+            with _bi.open(path, 'wb') as f:
                 f.write(f'P6\n{W} {H}\n255\n'.encode())
                 f.write(bytes(_clamp(ch) for y in range(H) for x in range(W)
                               for ch in self._data[y][x][:3]))
 
     @staticmethod
     def _read_ppm(path: str) -> 'Image':
-        with open(path, 'rb') as f:
+        with _bi.open(path, 'rb') as f:
             header = f.readline().strip()
             while True:
                 line = f.readline().strip()
@@ -578,7 +579,7 @@ class Image:
             return length + name + data + crc
 
         ihdr_data = struct.pack('>IIBBBBB', W, H, 8, color_type, 0, 0, 0)
-        with open(path, 'wb') as f:
+        with _bi.open(path, 'wb') as f:
             f.write(b'\x89PNG\r\n\x1a\n')
             f.write(chunk(b'IHDR', ihdr_data))
             f.write(chunk(b'IDAT', compressed))

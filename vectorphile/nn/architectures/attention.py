@@ -8,6 +8,12 @@ from vectorphile.core.tensor import Tensor
 from vectorphile._core.ndarray import array as _nd_arr, NDArray
 import vectorphile.backend as _backend
 
+try:
+    from vectorphile._core import _vp_core as _CE_attn
+    _vp_rope_fn = getattr(_CE_attn, 'vp_rope', None)
+except Exception:
+    _vp_rope_fn = None
+
 
 def _nd_randn(shape, scale=1.0):
     n = 1
@@ -470,3 +476,74 @@ class LinearAttention(Module):
         t_out = Tensor(NDArray(_a2.array('f', [float(v) for v in out]),
                                sh, _c_strides(sh), _DType('float32')))
         return self.w_o(t_out)
+
+
+class DifferentialAttention(Module):
+    """Differential Attention (Ye et al., Microsoft Research 2024).
+
+    Two parallel softmax heads cancel noise via their difference:
+        DiffAttn(X) = (softmax(Q1 K1^T / √d) - λ * softmax(Q2 K2^T / √d)) V
+
+    λ is a learnable per-head scalar, sigmoid-parameterized for stability.
+    Outperforms standard MHA on long-context tasks with the same parameter count.
+
+    Paper: https://arxiv.org/abs/2410.05258
+    """
+
+    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.0,
+                 lambda_init: float = 0.8):
+        super().__init__()
+        assert embed_dim % num_heads == 0
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        self.dropout_p = dropout
+
+        from vectorphile.nn.layers import Linear
+        import array as _ar
+        # Doubled projection for Q and K to get Q1, Q2 and K1, K2
+        self.w_q = Linear(embed_dim, embed_dim * 2, bias=False)
+        self.w_k = Linear(embed_dim, embed_dim * 2, bias=False)
+        self.w_v = Linear(embed_dim, embed_dim, bias=False)
+        self.w_o = Linear(embed_dim, embed_dim, bias=False)
+        # Per-head λ in logit space (sigmoid output = λ)
+        init_logit = _math.log(lambda_init / (1.0 - lambda_init + 1e-6))
+        self._lambda_logit = Tensor(
+            NDArray(_ar.array('f', [init_logit] * num_heads),
+                    (num_heads,), (4,), _DType('float32')),
+            requires_grad=True)
+        self._parameters['lambda_logit'] = self._lambda_logit
+        from vectorphile.nn import LayerNorm
+        self.sub_norm = LayerNorm(self.head_dim)
+
+    @staticmethod
+    def _split_proj(t: Tensor, B: int, N: int, D: int) -> Tuple['Tensor', 'Tensor']:
+        import array as _ar3
+        sh = (B, N, D)
+        flat = list(t._data.to_flat_list() if hasattr(t._data, 'to_flat_list') else t._data)
+        total = B * N * D
+        nd1 = NDArray(_ar3.array('f', [float(v) for v in flat[:total]]),
+                      sh, _c_strides(sh), _DType('float32'))
+        nd2 = NDArray(_ar3.array('f', [float(v) for v in flat[total:]]),
+                      sh, _c_strides(sh), _DType('float32'))
+        return Tensor(nd1), Tensor(nd2)
+
+    def forward(self, x: Tensor, mask=None) -> Tensor:
+        import vectorphile.nn.functional as _F
+        sh = x._data.shape; B, N, D = sh
+
+        q_all = self.w_q(x); k_all = self.w_k(x); v = self.w_v(x)
+        q1, q2 = self._split_proj(q_all, B, N, D)
+        k1, k2 = self._split_proj(k_all, B, N, D)
+
+        lam_t = _F.sigmoid(self._lambda_logit)
+        lam_vals = list(lam_t._data.to_flat_list() if hasattr(lam_t._data, 'to_flat_list') else lam_t._data)
+        lam = sum(float(v) for v in lam_vals) / max(len(lam_vals), 1)
+
+        a1 = _F.scaled_dot_product_attention(q1, k1, v, attn_mask=mask,
+                                             dropout_p=self.dropout_p if self.training else 0.0)
+        a2 = _F.scaled_dot_product_attention(q2, k2, v, attn_mask=mask,
+                                             dropout_p=self.dropout_p if self.training else 0.0)
+        return self.w_o(a1 - a2 * lam)
+
+    def extra_repr(self) -> str:
+        return f"num_heads={self.num_heads}, head_dim={self.head_dim}"

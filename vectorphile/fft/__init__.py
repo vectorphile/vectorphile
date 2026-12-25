@@ -1,253 +1,169 @@
-"""FFT operations — Cooley-Tukey DFT backed by vectorphile's own ComplexNDArray.
-
-Returns Tensor objects whose _data is a ComplexNDArray for complex outputs,
-or a plain NDArray for real outputs (rfft magnitudes, fftfreq, etc.).
-"""
-import math
+"""Fourier transforms of tensors, with the names and arguments of torch.fft. All of them have gradients."""
+from vectorphile._core import fft as _f
+from vectorphile._core.complex import ComplexNDArray
+from vectorphile._core.ndarray import NDArray, array as _array, full as _full
+from vectorphile.core.engine import record, wrap
 from vectorphile.core.tensor import Tensor
-from vectorphile._core.ndarray import (
-    array as _nd_array, zeros as _nd_zeros,
-    ComplexNDArray, fft as _nd_fft, ifft as _nd_ifft, fft2 as _nd_fft2,
-)
+
+_SWAPPED = _f._SWAPPED
 
 
-def _to_complex_nd(inp: Tensor):
-    """Extract or promote the input to ComplexNDArray."""
-    d = inp._data
-    if isinstance(d, ComplexNDArray):
-        return d
-    return ComplexNDArray.from_real(d)
+def _data(x):
+    x = getattr(x, '_data', x)
+    if hasattr(x, '_ensure_cpu'): x = x._ensure_cpu()
+    return x if isinstance(x, (NDArray, ComplexNDArray)) else _array(x)
 
 
-def fft(inp: Tensor, n=None, dim: int = -1, norm=None) -> Tensor:
-    """1-D FFT. Returns Tensor backed by ComplexNDArray."""
-    cnd = _to_complex_nd(inp)
-    if n is not None:
-        # Pad or truncate
-        sz = cnd.shape[-1] if cnd.ndim > 0 else 1
-        if n > sz:
-            pad_re = _nd_zeros(cnd.real.shape[:-1] + (n - sz,) if cnd.ndim > 1 else (n - sz,), dtype='float32')
-            from vectorphile._core.ndarray import concatenate as _cat
-            new_re = _cat([cnd.real, pad_re], axis=-1)
-            pad_im = _nd_zeros(pad_re.shape, dtype='float32')
-            new_im = _cat([cnd.imag, pad_im], axis=-1)
-            cnd = ComplexNDArray(new_re, new_im, cnd.dtype)
-        elif n < sz:
-            cnd = ComplexNDArray(cnd.real[..., :n], cnd.imag[..., :n], cnd.dtype)
-    result = _nd_fft(cnd, axis=dim)
-    t = Tensor.__new__(Tensor)
-    t._data = result
-    t.device = inp.device
-    t.requires_grad = False
-    t.grad = None; t.grad_fn = None; t._is_leaf = True
-    return t
+# ── transforms along one axis ─────────────────────────────────────────────────
+# The gradient of a transform is the transform the other way with the other scale. It has as many points as the transform; the
+# gradient of cutting the input is filling with zeros, and the other way round.
+
+def _apply(name, vjp, input, n, dim, norm):
+    d = _data(input); y = getattr(_f, name)(d, n, dim, norm)
+    return record(y, (input,), vjp, (n or (y.shape[dim] if name != 'rfft' else d.shape[dim]), d.shape[dim], dim, norm)) if isinstance(input, Tensor) else wrap(y)
 
 
-def ifft(inp: Tensor, n=None, dim: int = -1, norm=None) -> Tensor:
-    """1-D inverse FFT."""
-    cnd = _to_complex_nd(inp)
-    result = _nd_ifft(cnd, axis=dim)
-    t = Tensor.__new__(Tensor)
-    t._data = result
-    t.device = inp.device
-    t.requires_grad = False
-    t.grad = None; t.grad_fn = None; t._is_leaf = True
-    return t
+def _go(name, g, n, dim, norm): return globals()[name](g, n, dim, norm) if isinstance(g, Tensor) else getattr(_f, name)(g, n, dim, norm)
 
 
-def rfft(inp: Tensor, n=None, dim: int = -1, norm=None) -> Tensor:
-    """FFT of a real input, returning only the non-redundant half."""
-    result_t = fft(inp, n=n, dim=dim, norm=norm)
-    cnd = result_t._data  # ComplexNDArray
-    if isinstance(cnd, ComplexNDArray):
-        sz = cnd.shape[-1] if cnd.ndim > 0 else 1
-        half = sz // 2 + 1
-        new_re = cnd.real[..., :half] if cnd.ndim > 1 else cnd.real[:half]
-        new_im = cnd.imag[..., :half] if cnd.ndim > 1 else cnd.imag[:half]
-        result_t._data = ComplexNDArray(new_re, new_im, cnd.dtype)
-    return result_t
+def _length(x, m, dim):
+    """x cut or filled with zeros to m elements"""
+    have = x.shape[dim]
+    if have == m: return x
+    if isinstance(x, Tensor):
+        if m < have: return x.narrow(dim, 0, m)
+        sh = list(x.shape); sh[dim] = m - have; d = _data(x); z = _full(tuple(sh), 0, (d.real if isinstance(d, ComplexNDArray) else d).dtype)
+        from vectorphile.core.ops import cat
+        return cat([x, wrap(ComplexNDArray.from_real(z) if isinstance(d, ComplexNDArray) else z)], dim)
+    if isinstance(x, ComplexNDArray): return ComplexNDArray(_length(x.real, m, dim), _length(x.imag, m, dim))
+    return _f._resize(x, m, dim % x.ndim)
 
 
-def irfft(inp: Tensor, n=None, dim: int = -1, norm=None) -> Tensor:
-    """Inverse of rfft: reconstructs the real signal."""
-    cnd = _to_complex_nd(inp)
-    # Mirror the spectrum (Hermitian symmetry)
-    sz = cnd.shape[-1] if cnd.ndim > 0 else 1
-    n_out = (sz - 1) * 2 if n is None else n
-
-    re_flat = list(cnd.real.to_flat_list())
-    im_flat = list(cnd.imag.to_flat_list())
-    # Build full symmetric spectrum
-    full_re = re_flat + [re_flat[i] for i in range(len(re_flat) - 2, 0, -1)]
-    full_im = im_flat + [-im_flat[i] for i in range(len(im_flat) - 2, 0, -1)]
-    full_re = full_re[:n_out]
-    full_im = full_im[:n_out]
-    full_cnd = ComplexNDArray(_nd_array(full_re, dtype='float32'), _nd_array(full_im, dtype='float32'))
-    result = _nd_ifft(full_cnd)
-    # Return only the real part
-    t = Tensor(result.real)
-    return t
+def _middle(g, n, dim, k):
+    """The spectrum g (n // 2 + 1 points) with the points that stand for two of the full spectrum multiplied by k"""
+    m = n // 2 + 1; w = _full((m,), k, (_data(g).real).dtype); w[0] = 1.0
+    if n % 2 == 0: w[m - 1] = 1.0
+    return g * w.reshape((m,) + (1,) * (g.ndim - 1 - dim % g.ndim))
 
 
-def fft2(inp: Tensor, s=None, dim=(-2, -1), norm=None) -> Tensor:
-    """2-D FFT."""
-    cnd = _to_complex_nd(inp)
-    result = _nd_fft2(cnd)
-    t = Tensor.__new__(Tensor)
-    t._data = result
-    t.device = inp.device
-    t.requires_grad = False
-    t.grad = None; t.grad_fn = None; t._is_leaf = True
-    return t
+def _v_fft(g, n, m, dim, norm): return _length(_go('ifft', g, None, dim, _SWAPPED[norm]), m, dim)
+def _v_ifft(g, n, m, dim, norm): return _length(_go('fft', g, None, dim, _SWAPPED[norm]), m, dim)
+def _v_rfft(g, n, m, dim, norm): return _length(_go('irfft', _middle(g, n, dim, 0.5), n, dim, _SWAPPED[norm]), m, dim)
+def _v_irfft(g, n, m, dim, norm): return _length(_middle(_go('rfft', g, None, dim, _SWAPPED[norm]), n, dim, 2.0), m, dim)
 
 
-def ifft2(inp: Tensor, s=None, dim=(-2, -1), norm=None) -> Tensor:
-    """2-D inverse FFT via conjugation trick: ifft2 = conj(fft2(conj(x))) / N."""
-    cnd = _to_complex_nd(inp)
-    conj_in = cnd.conj()
-    out = _nd_fft2(conj_in).conj()
-    n = out.size
-    result = ComplexNDArray(out.real / float(n), out.imag / float(n), out.dtype)
-    t = Tensor.__new__(Tensor)
-    t._data = result
-    t.device = inp.device
-    t.requires_grad = False
-    t.grad = None; t.grad_fn = None; t._is_leaf = True
-    return t
+def fft(input, n=None, dim=-1, norm=None):
+    """Transform along one axis; the input is cut or filled with zeros to n points."""
+    return _apply('fft', _v_fft, input, n, dim, norm)
 
 
-def fftshift(inp: Tensor, dim=None) -> Tensor:
-    """Shift the zero-frequency component to the center."""
-    d = inp._data
-    if isinstance(d, ComplexNDArray):
-        n = d.shape[-1]
-        half = n // 2
-        new_re = _nd_array(list(d.real.to_flat_list())[half:] + list(d.real.to_flat_list())[:half], dtype='float32')
-        new_im = _nd_array(list(d.imag.to_flat_list())[half:] + list(d.imag.to_flat_list())[:half], dtype='float32')
-        t = Tensor.__new__(Tensor)
-        t._data = ComplexNDArray(new_re, new_im, d.dtype)
-        t.device = inp.device
-        t.requires_grad = False
-        t.grad = None; t.grad_fn = None; t._is_leaf = True
-        return t
-    vals = list(d.to_flat_list())
-    half = len(vals) // 2
-    return Tensor(_nd_array(vals[half:] + vals[:half]))
+def ifft(input, n=None, dim=-1, norm=None):
+    """The inverse of fft."""
+    return _apply('ifft', _v_ifft, input, n, dim, norm)
 
 
-def ifftshift(inp: Tensor, dim=None) -> Tensor:
-    """Inverse of fftshift."""
-    d = inp._data
-    if isinstance(d, ComplexNDArray):
-        n = d.shape[-1]
-        half = (n + 1) // 2
-        new_re = _nd_array(list(d.real.to_flat_list())[half:] + list(d.real.to_flat_list())[:half], dtype='float32')
-        new_im = _nd_array(list(d.imag.to_flat_list())[half:] + list(d.imag.to_flat_list())[:half], dtype='float32')
-        t = Tensor.__new__(Tensor)
-        t._data = ComplexNDArray(new_re, new_im, d.dtype)
-        t.device = inp.device
-        t.requires_grad = False
-        t.grad = None; t.grad_fn = None; t._is_leaf = True
-        return t
-    vals = list(d.to_flat_list())
-    n = len(vals); half = (n + 1) // 2
-    return Tensor(_nd_array(vals[half:] + vals[:half]))
+def rfft(input, n=None, dim=-1, norm=None):
+    """Transform of real numbers: the first n // 2 + 1 of the spectrum, the rest mirrors it."""
+    return _apply('rfft', _v_rfft, input, n, dim, norm)
 
 
-def fftfreq(n: int, d: float = 1.0) -> Tensor:
-    """DFT sample frequencies."""
-    freqs = []
-    for i in range(n):
-        freqs.append(i / (n * d) if i < (n + 1) // 2 else (i - n) / (n * d))
-    return Tensor(_nd_array(freqs))
+def irfft(input, n=None, dim=-1, norm=None):
+    """The inverse of rfft; n is the length of the result (needed when it is odd)."""
+    return _apply('irfft', _v_irfft, input, n, dim, norm)
 
 
-def rfftfreq(n: int, d: float = 1.0) -> Tensor:
-    """DFT sample frequencies for rfft output."""
-    half = n // 2 + 1
-    return Tensor(_nd_array([i / (n * d) for i in range(half)]))
+def _tensor(x): return x if isinstance(x, Tensor) else wrap(_data(x))
 
 
-def fftn(inp: Tensor, s=None, dim=None, norm=None) -> Tensor:
-    """N-D FFT — applied repeatedly along each specified dim."""
-    # Apply 1-D fft along each dim in sequence
-    result = inp
-    ndim = len(inp._data.shape) if hasattr(inp._data, 'shape') else 1
-    dims = dim if dim is not None else list(range(ndim))
-    sizes = s if s is not None else [None] * len(dims)
-    for d, n in zip(dims, sizes):
-        result = fft(result, n=n, dim=d, norm=norm)
-    return result
+def hfft(input, n=None, dim=-1, norm=None):
+    """Transform of a signal with Hermitian symmetry, given by its first half; the result is real."""
+    return irfft(_tensor(input).conj(), n, dim, _SWAPPED[norm])
 
 
-def ifftn(inp: Tensor, s=None, dim=None, norm=None) -> Tensor:
-    """N-D inverse FFT."""
-    result = inp
-    ndim = len(inp._data.shape) if hasattr(inp._data, 'shape') else 1
-    dims = dim if dim is not None else list(range(ndim))
-    sizes = s if s is not None else [None] * len(dims)
-    for d, n in zip(dims, sizes):
-        result = ifft(result, n=n, dim=d, norm=norm)
-    return result
+def ihfft(input, n=None, dim=-1, norm=None):
+    """The inverse of hfft."""
+    return rfft(input, n, dim, _SWAPPED[norm]).conj()
 
 
-def rfftn(inp: Tensor, s=None, dim=None, norm=None) -> Tensor:
-    """N-D real FFT — rfft on last dim, fft on the rest."""
-    ndim = len(inp._data.shape) if hasattr(inp._data, 'shape') else 1
-    dims = dim if dim is not None else list(range(ndim))
-    sizes = s if s is not None else [None] * len(dims)
-    result = inp
-    for i, (d, n) in enumerate(zip(dims, sizes)):
-        if i == len(dims) - 1:
-            result = rfft(result, n=n, dim=d, norm=norm)
-        else:
-            result = fft(result, n=n, dim=d, norm=norm)
-    return result
+# ── transforms along several axes ─────────────────────────────────────────────
+
+def fftn(input, s=None, dim=None, norm=None):
+    """Transform over several axes, all of them by default."""
+    x = _tensor(input)
+    for a, n in reversed(_f._axes(x, s, dim)): x = fft(x, n, a, norm)
+    return x if isinstance(x._data, ComplexNDArray) else wrap(ComplexNDArray.from_real(_f._float(_data(x))))
 
 
-def irfftn(inp: Tensor, s=None, dim=None, norm=None) -> Tensor:
-    """N-D inverse real FFT."""
-    ndim = len(inp._data.shape) if hasattr(inp._data, 'shape') else 1
-    dims = dim if dim is not None else list(range(ndim))
-    sizes = s if s is not None else [None] * len(dims)
-    result = inp
-    for i, (d, n) in enumerate(zip(dims, sizes)):
-        if i == len(dims) - 1:
-            result = irfft(result, n=n, dim=d, norm=norm)
-        else:
-            result = ifft(result, n=n, dim=d, norm=norm)
-    return result
+def ifftn(input, s=None, dim=None, norm=None):
+    """The inverse of fftn."""
+    x = _tensor(input)
+    for a, n in reversed(_f._axes(x, s, dim)): x = ifft(x, n, a, norm)
+    return x
 
 
-def hfft(inp: Tensor, n=None, dim: int = -1, norm=None) -> Tensor:
-    """FFT of a Hermitian signal — input is complex, output is real-valued."""
-    cnd = _to_complex_nd(inp)
-    # hfft(x) = real(fft(conj(x)))
-    conj_in = cnd.conj()
-    raw = _nd_fft(conj_in)
-    real_part = raw.real if hasattr(raw, 'real') else raw
-    flat = list(real_part.to_flat_list() if hasattr(real_part, 'to_flat_list') else real_part)
-    return Tensor(_nd_array(flat))
+def rfftn(input, s=None, dim=None, norm=None):
+    """Transform of real numbers over several axes; the last of them keeps n // 2 + 1 points."""
+    x = _tensor(input); todo = _f._axes(x, s, dim); x = rfft(x, todo[-1][1], todo[-1][0], norm)
+    for a, n in reversed(todo[:-1]): x = fft(x, n, a, norm)
+    return x
 
 
-def ihfft(inp: Tensor, n=None, dim: int = -1, norm=None) -> Tensor:
-    """Inverse FFT of a real-valued spectrum — returns conjugate-symmetric output."""
-    # ihfft(x) = conj(rfft(x)) / N
-    r = rfft(inp, n=n, dim=dim, norm=norm)
-    cnd = r._data
-    if isinstance(cnd, ComplexNDArray):
-        n_pts = cnd.size
-        result = ComplexNDArray(cnd.real / float(n_pts), (-1.0) * cnd.imag / float(n_pts), cnd.dtype)
-        t = Tensor.__new__(Tensor)
-        t._data = result; t.device = inp.device
-        t.requires_grad = False; t.grad = None; t.grad_fn = None; t._is_leaf = True
-        return t
-    return r
+def irfftn(input, s=None, dim=None, norm=None):
+    """The inverse of rfftn."""
+    x = _tensor(input); todo = _f._axes(x, s, dim)
+    for a, n in todo[:-1]: x = ifft(x, n, a, norm)
+    return irfft(x, todo[-1][1], todo[-1][0], norm)
 
 
-__all__ = [
-    'fft', 'ifft', 'rfft', 'irfft', 'fft2', 'ifft2',
-    'fftn', 'ifftn', 'rfftn', 'irfftn',
-    'hfft', 'ihfft',
-    'fftshift', 'ifftshift', 'fftfreq', 'rfftfreq',
-]
+def fft2(input, s=None, dim=(-2, -1), norm=None):
+    """Transform over two axes."""
+    return fftn(input, s, dim, norm)
+
+
+def ifft2(input, s=None, dim=(-2, -1), norm=None):
+    """The inverse of fft2."""
+    return ifftn(input, s, dim, norm)
+
+
+def rfft2(input, s=None, dim=(-2, -1), norm=None):
+    """Transform of real numbers over two axes."""
+    return rfftn(input, s, dim, norm)
+
+
+def irfft2(input, s=None, dim=(-2, -1), norm=None):
+    """The inverse of rfft2."""
+    return irfftn(input, s, dim, norm)
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _shifted(input, dim, inverse):
+    r = _f._shift(_data(input), dim, inverse)
+    return record(r, (input,), _v_shift, (dim, not inverse)) if isinstance(input, Tensor) else wrap(r)
+
+
+def _v_shift(g, dim, inverse): return _shifted(g, dim, inverse) if isinstance(g, Tensor) else _f._shift(g, dim, inverse)
+
+
+def fftshift(input, dim=None):
+    """Move the zero frequency to the middle."""
+    return _shifted(input, dim, False)
+
+
+def ifftshift(input, dim=None):
+    """The inverse of fftshift."""
+    return _shifted(input, dim, True)
+
+
+def fftfreq(n, d=1.0, dtype='float32'):
+    """The frequencies of the points of fft, for samples d apart."""
+    return wrap(_f.fftfreq(n, d, dtype))
+
+
+def rfftfreq(n, d=1.0, dtype='float32'):
+    """The frequencies of the points of rfft."""
+    return wrap(_f.rfftfreq(n, d, dtype))
+
+
+__all__ = ['fft', 'ifft', 'rfft', 'irfft', 'hfft', 'ihfft', 'fft2', 'ifft2', 'rfft2', 'irfft2', 'fftn', 'ifftn', 'rfftn', 'irfftn',
+           'fftshift', 'ifftshift', 'fftfreq', 'rfftfreq']

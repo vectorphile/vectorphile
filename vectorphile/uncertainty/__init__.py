@@ -62,6 +62,9 @@ class MCDropout:
             return mean, var, samples
         return mean, var
 
+    def __call__(self, x, return_samples: bool = False):
+        return self.predict(x, return_samples=return_samples)
+
 
 # ---------------------------------------------------------------------------
 # Deep Ensembles
@@ -85,6 +88,9 @@ class DeepEnsemble:
         mean = [_mean_list([s[i] for s in preds]) for i in range(n_out)]
         var = [_var_list([s[i] for s in preds]) for i in range(n_out)]
         return mean, var
+
+    def __call__(self, x):
+        return self.predict(x)
 
     def predict_proba(self, x):
         mean, _ = self.predict(x)

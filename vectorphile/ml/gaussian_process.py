@@ -52,14 +52,15 @@ def _cho_solve(L, b):
 # ─── Kernels ─────────────────────────────────────────────────────────────────
 
 class RBF:
-    def __init__(self, length_scale=1.0):
+    def __init__(self, length_scale=1.0, variance=1.0):
         self.length_scale = length_scale
+        self.variance = variance
 
     def __call__(self, X1, X2=None):
         if X2 is None:
             X2 = X1
         n1, n2 = len(X1), len(X2)
-        K = [[math.exp(-_dist_sq(X1[i], X2[j]) / (2 * self.length_scale ** 2))
+        K = [[self.variance * math.exp(-_dist_sq(X1[i], X2[j]) / (2 * self.length_scale ** 2))
                for j in range(n2)] for i in range(n1)]
         return K
 
@@ -126,10 +127,10 @@ class WhiteKernel:
 # ─── GP Regressor ─────────────────────────────────────────────────────────────
 
 class GaussianProcessRegressor:
-    def __init__(self, kernel=None, alpha=1e-10, n_restarts_optimizer=0,
+    def __init__(self, kernel=None, alpha=1e-10, noise=None, n_restarts_optimizer=0,
                  normalize_y=False, random_state=None):
         self.kernel = kernel or RBF(1.0)
-        self.alpha = alpha
+        self.alpha = noise if noise is not None else alpha
         self.normalize_y = normalize_y
         self.random_state = random_state
 
@@ -297,9 +298,10 @@ LinearKernel = DotProduct
 
 class PeriodicKernel:
     """Periodic (Exp-Sine-Squared) kernel: k(x,y) = exp(-2 sin^2(pi |x-y| / p) / l^2)."""
-    def __init__(self, length_scale=1.0, periodicity=1.0):
+    def __init__(self, length_scale=1.0, periodicity=1.0, period=None, variance=1.0):
         self.length_scale = length_scale
-        self.periodicity = periodicity
+        self.periodicity = period if period is not None else periodicity
+        self.variance = variance
 
     def __call__(self, X, Y=None):
         import math
@@ -311,7 +313,7 @@ class PeriodicKernel:
             row = []
             for j in range(m):
                 dist = math.sqrt(sum((X[i][k] - Y[j][k]) ** 2 for k in range(len(X[i]))))
-                val = math.exp(-2.0 * math.sin(math.pi * dist / self.periodicity) ** 2
+                val = self.variance * math.exp(-2.0 * math.sin(math.pi * dist / self.periodicity) ** 2
                                / self.length_scale ** 2)
                 row.append(val)
             K.append(row)

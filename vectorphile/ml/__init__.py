@@ -44,6 +44,9 @@ from vectorphile.ml.gaussian_process import (
     GaussianProcessRegressor, GaussianProcessClassifier, BayesianOptimization,
     RBFKernel, MaternKernel, PeriodicKernel, LinearKernel, PolynomialKernel,
 )
+from vectorphile.ml.semi_supervised import (
+    LabelPropagation, LabelSpreading, SelfTrainingClassifier, CoTraining,
+)
 
 __all__ = [
     # Linear
@@ -90,4 +93,9 @@ __all__ = [
     # Model selection
     'train_test_split', 'KFold', 'StratifiedKFold', 'cross_val_score',
     'GridSearchCV', 'RandomizedSearchCV',
+    # Gaussian Processes
+    'GaussianProcessRegressor', 'GaussianProcessClassifier', 'BayesianOptimization',
+    'RBFKernel', 'MaternKernel', 'PeriodicKernel', 'LinearKernel', 'PolynomialKernel',
+    # Semi-supervised
+    'LabelPropagation', 'LabelSpreading', 'SelfTrainingClassifier', 'CoTraining',
 ]

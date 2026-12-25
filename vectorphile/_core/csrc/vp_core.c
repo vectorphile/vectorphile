@@ -11,9 +11,10 @@
  *      softmax, log_softmax.
  *
  * Compile flags:
- *   MSVC  : /O2 /arch:AVX2
- *   GCC   : -O3 -mavx2 -mfma -ffast-math
- *   Clang : -O3 -mavx2 -mfma -ffast-math
+ *   MSVC  : /O2 /arch:AVX2 /fp:precise
+ *   GCC   : -O3 -mavx2 -mfma
+ *   Clang : -O3 -mavx2 -mfma
+ * No fast-math: it breaks NaN, infinity and signed-zero handling.
  */
 
 #define PY_SSIZE_T_CLEAN
@@ -41,167 +42,32 @@
 #  endif
 #endif
 
-/* ── Persistent thread pool (Windows) ───────────────────────────────────────
- * Keeps worker threads spinning so fork/join is ~1-2μs instead of VCOMP's ~60μs.
- * Used for lightweight ops (relu, abs, neg, sqrt) where VCOMP overhead dominates.
- * Automatically sized to physical P-cores (max 8 on i5-13450HX = 6P+4E).
- */
-#ifdef _WIN32
-#  define VP_HAVE_TPOOL 1
-#  include <windows.h>
+#include "vp_pool.h"
+#define VP_HAVE_TPOOL 1
+#define VP_TPOOL_THRESHOLD_MEMORY 65536         /* elements from which cheap kernels use more than one thread */
+#define g_nthreads vp_pool_size()
 
-#  define VP_TPOOL_MAX  8
-#  define VP_TPOOL_SPIN 50000  /* spin cycles before sleeping */
-
+/* Run fn(src, dst, start, end) over [0, n) on the pool. Each part starts at a multiple of 64, so threads never share a
+ * cache line and block-based generators stay aligned. */
 typedef void (*vp_tpool_fn)(const float*, float*, Py_ssize_t, Py_ssize_t);
-
-typedef struct {
-    volatile LONG      ready;    /* 0=idle, 1=work_pending, 2=done */
-    volatile LONG      running;  /* worker alive flag */
-    const float*       src;
-    float*             dst;
-    Py_ssize_t         start;
-    Py_ssize_t         end;
-    vp_tpool_fn        fn;
-} vp_worker_t;
-
-static vp_worker_t g_workers[VP_TPOOL_MAX];
-static HANDLE      g_threads[VP_TPOOL_MAX];
-static int         g_nthreads = 0;
-
-static DWORD WINAPI vp_worker_thread(LPVOID arg) {
-    vp_worker_t* w = (vp_worker_t*)arg;
-    while (w->running) {
-        /* Spin-wait for work */
-        int spin = 0;
-        while (InterlockedCompareExchange(&w->ready, 1, 1) != 1) {
-            if (!w->running) return 0;
-            if (++spin > VP_TPOOL_SPIN) { Sleep(0); spin = 0; }
-        }
-        /* Execute work slice */
-        w->fn(w->src, w->dst, w->start, w->end);
-        InterlockedExchange(&w->ready, 2);  /* signal done */
-    }
-    return 0;
+static struct { vp_tpool_fn fn; const float *src; float *dst; Py_ssize_t n, part; } vp_slices;
+static void vp_slice_task(Py_ssize_t t) {
+    const Py_ssize_t s = t * vp_slices.part, e = s + vp_slices.part;
+    vp_slices.fn(vp_slices.src, vp_slices.dst, s, e < vp_slices.n ? e : vp_slices.n);
 }
-
-static void vp_tpool_init(void) {
-    if (g_nthreads > 0) return;
-    SYSTEM_INFO si; GetSystemInfo(&si);
-    int ncores = (int)si.dwNumberOfProcessors;
-    if (ncores > VP_TPOOL_MAX) ncores = VP_TPOOL_MAX;
-    g_nthreads = ncores > 1 ? ncores : 1;
-    for (int i = 0; i < g_nthreads; i++) {
-        g_workers[i].ready   = 0;
-        g_workers[i].running = 1;
-        g_threads[i] = CreateThread(NULL, 0, vp_worker_thread,
-                                     &g_workers[i], 0, NULL);
-        SetThreadPriority(g_threads[i], THREAD_PRIORITY_ABOVE_NORMAL);
-    }
+static void vp_tpool_run_t(vp_tpool_fn fn, const float* src, float* dst, Py_ssize_t n, Py_ssize_t threshold) {
+    Py_ssize_t nt = n / (threshold / 2 + 1), part;
+    if (n < threshold || vp_in_worker || g_nthreads < 2) { fn(src, dst, 0, n); return; }
+    if (nt > g_nthreads) nt = g_nthreads;
+    part = (n / (3 * nt) + 64) & ~(Py_ssize_t)63;
+    vp_slices.fn = fn; vp_slices.src = src; vp_slices.dst = dst; vp_slices.n = n; vp_slices.part = part;
+    vp_run(vp_slice_task, (n + part - 1) / part, (int)nt);
 }
-
-/* Dispatch a parallel op across the pool.
- * fn(src, dst, start, end) processes elements [start, end). */
-static void vp_tpool_run(vp_tpool_fn fn,
-                          const float* VP_RESTRICT src,
-                          float*       VP_RESTRICT dst,
-                          Py_ssize_t n) {
-    if (g_nthreads <= 1 || n < 262144) {  /* < 256K: single thread */
-        fn(src, dst, 0, n);
-        return;
-    }
-    int nt = g_nthreads;
-    Py_ssize_t chunk = (n + nt - 1) / nt;
-    /* Submit work to each worker */
-    for (int t = 0; t < nt; t++) {
-        vp_worker_t* w = &g_workers[t];
-        w->src   = src;
-        w->dst   = dst;
-        w->fn    = fn;
-        w->start = (Py_ssize_t)t * chunk;
-        w->end   = w->start + chunk < n ? w->start + chunk : n;
-        InterlockedExchange(&w->ready, 1);  /* post work */
-    }
-    /* Spin-wait for all to finish */
-    for (int t = 0; t < nt; t++) {
-        while (InterlockedCompareExchange(&g_workers[t].ready, 2, 2) != 2)
-            _mm_pause();
-        InterlockedExchange(&g_workers[t].ready, 0);
-    }
+static void vp_tpool_run(vp_tpool_fn fn, const float* src, float* dst, Py_ssize_t n) {
+    vp_tpool_run_t(fn, src, dst, n, VP_TPOOL_THRESHOLD_MEMORY);
 }
-
-/* Per-thread relu slice — called by both tpool and single-thread paths */
-static void vp_relu_slice(const float* VP_RESTRICT src,
-                            float*       VP_RESTRICT dst,
-                            Py_ssize_t start, Py_ssize_t end) {
-    const __m256 zero = _mm256_setzero_ps();
-    Py_ssize_t i = start;
-    for (; i <= end - 32; i += 32) {
-        _mm_prefetch((const char*)(src + i + 256), _MM_HINT_T0);
-        _mm256_storeu_ps(dst + i,      _mm256_max_ps(_mm256_loadu_ps(src + i),      zero));
-        _mm256_storeu_ps(dst + i +  8, _mm256_max_ps(_mm256_loadu_ps(src + i +  8), zero));
-        _mm256_storeu_ps(dst + i + 16, _mm256_max_ps(_mm256_loadu_ps(src + i + 16), zero));
-        _mm256_storeu_ps(dst + i + 24, _mm256_max_ps(_mm256_loadu_ps(src + i + 24), zero));
-    }
-    for (; i < end; i++) dst[i] = src[i] > 0.0f ? src[i] : 0.0f;
-}
-
-static void vp_abs_slice(const float* VP_RESTRICT src,
-                           float*       VP_RESTRICT dst,
-                           Py_ssize_t start, Py_ssize_t end) {
-    const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-    Py_ssize_t i = start;
-    for (; i <= end - 32; i += 32) {
-        _mm_prefetch((const char*)(src + i + 256), _MM_HINT_T0);
-        _mm256_storeu_ps(dst + i,      _mm256_and_ps(_mm256_loadu_ps(src + i),      sign_mask));
-        _mm256_storeu_ps(dst + i +  8, _mm256_and_ps(_mm256_loadu_ps(src + i +  8), sign_mask));
-        _mm256_storeu_ps(dst + i + 16, _mm256_and_ps(_mm256_loadu_ps(src + i + 16), sign_mask));
-        _mm256_storeu_ps(dst + i + 24, _mm256_and_ps(_mm256_loadu_ps(src + i + 24), sign_mask));
-    }
-    for (; i < end; i++) dst[i] = fabsf(src[i]);
-}
-
-static void vp_neg_slice(const float* VP_RESTRICT src,
-                           float*       VP_RESTRICT dst,
-                           Py_ssize_t start, Py_ssize_t end) {
-    const __m256 zero = _mm256_setzero_ps();
-    Py_ssize_t i = start;
-    for (; i <= end - 32; i += 32) {
-        _mm_prefetch((const char*)(src + i + 256), _MM_HINT_T0);
-        _mm256_storeu_ps(dst + i,      _mm256_sub_ps(zero, _mm256_loadu_ps(src + i)));
-        _mm256_storeu_ps(dst + i +  8, _mm256_sub_ps(zero, _mm256_loadu_ps(src + i +  8)));
-        _mm256_storeu_ps(dst + i + 16, _mm256_sub_ps(zero, _mm256_loadu_ps(src + i + 16)));
-        _mm256_storeu_ps(dst + i + 24, _mm256_sub_ps(zero, _mm256_loadu_ps(src + i + 24)));
-    }
-    for (; i < end; i++) dst[i] = -src[i];
-}
-
-/* AVX2 sqrt via rsqrt+NR: ~11 cycles vs _mm256_sqrt_ps ~25 cycles.
- * sqrt(x) = x * rsqrt(x),  NR: r' = r*(1.5 - 0.5*x*r^2)  then  x*r' */
-static VP_INLINE __m256 vp_avx2_sqrt(__m256 x) {
-    const __m256 half = _mm256_set1_ps(0.5f);
-    const __m256 c1p5 = _mm256_set1_ps(1.5f);
-    __m256 r  = _mm256_rsqrt_ps(x);                        /* 11-bit approx */
-    __m256 xh = _mm256_mul_ps(half, x);
-    __m256 r2 = _mm256_mul_ps(r, r);
-    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(xh, r2, c1p5)); /* NR → 23-bit */
-    return _mm256_mul_ps(x, r);                             /* sqrt = x/rsqrt */
-}
-static void vp_sqrt_slice(const float* VP_RESTRICT src,
-                            float*       VP_RESTRICT dst,
-                            Py_ssize_t start, Py_ssize_t end) {
-    Py_ssize_t i = start;
-    for (; i <= end - 32; i += 32) {
-        _mm_prefetch((const char*)(src + i + 256), _MM_HINT_T0);
-        _mm256_storeu_ps(dst + i,      vp_avx2_sqrt(_mm256_loadu_ps(src + i)));
-        _mm256_storeu_ps(dst + i +  8, vp_avx2_sqrt(_mm256_loadu_ps(src + i +  8)));
-        _mm256_storeu_ps(dst + i + 16, vp_avx2_sqrt(_mm256_loadu_ps(src + i + 16)));
-        _mm256_storeu_ps(dst + i + 24, vp_avx2_sqrt(_mm256_loadu_ps(src + i + 24)));
-    }
-    for (; i < end; i++) dst[i] = sqrtf(src[i]);
-}
-
-#endif /* _WIN32 */
+static int vpg_gemm_f(const float*, Py_ssize_t, Py_ssize_t, const float*, Py_ssize_t, Py_ssize_t, float*, Py_ssize_t, Py_ssize_t, Py_ssize_t, int);     /* vp_gemm.h */
+static int vpg_gemm_d(const double*, Py_ssize_t, Py_ssize_t, const double*, Py_ssize_t, Py_ssize_t, double*, Py_ssize_t, Py_ssize_t, Py_ssize_t, int);
 
 /* ── All ops use vectorphile's own AVX2 kernels — no third-party BLAS/VML ── */
 
@@ -295,270 +161,12 @@ static void* vp_aligned_alloc(size_t align, size_t size) {
 
 /* ── Buffer helpers ─────────────────────────────────────────────────────────── */
 
-/* Get a writable float* from a Python object supporting the buffer protocol. */
-static float* buf_f32(PyObject *obj, Py_ssize_t *out_len) {
-    Py_buffer view;
-    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE | PyBUF_WRITABLE) < 0) return NULL;
-    if (out_len) *out_len = view.len / sizeof(float);
-    float *ptr = (float*)view.buf;
-    PyBuffer_Release(&view);
-    return ptr;
-}
+#include "vp_math.h"
+#include "vp_random.h"
+#include "vp_ops.h"
 
-static const float* buf_f32_ro(PyObject *obj, Py_ssize_t *out_len) {
-    Py_buffer view;
-    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) < 0) return NULL;
-    if (out_len) *out_len = view.len / sizeof(float);
-    const float *ptr = (const float*)view.buf;
-    PyBuffer_Release(&view);
-    return ptr;
-}
-
-static double* buf_f64(PyObject *obj, Py_ssize_t *out_len) {
-    Py_buffer view;
-    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE | PyBUF_WRITABLE) < 0) return NULL;
-    if (out_len) *out_len = view.len / sizeof(double);
-    double *ptr = (double*)view.buf;
-    PyBuffer_Release(&view);
-    return ptr;
-}
-
-/* ══════════════════════════════════════════════════════════════════════════════
- * SCALAR FAST-MATH KERNELS
- * Portable fallbacks and also used for tail elements in SIMD paths.
- * ══════════════════════════════════════════════════════════════════════════════ */
-
-/* Fast exp(x) for float32 — Cephes / Agner Fog polynomial.
- * Range: clamped to [-87.3, 88.7] to avoid inf/nan.
- * Max relative error: ~1.4e-7  */
-static inline float vp_expf(float x) {
-    /* Clamp */
-    if (x > 88.7228f)  return 3.402823e+38f; /* FLT_MAX */
-    if (x < -87.3365f) return 0.0f;
-    /* Split into integer + fractional: x = n*ln2 + r */
-    float n_f = floorf(x * 1.4426950408889634f + 0.5f);
-    int   n   = (int)n_f;
-    float r   = x - n_f * 0.6931471805599453f;
-    /* Horner polynomial for exp(r), r in [-ln2/2, ln2/2] */
-    float p = 1.9875691500e-4f;
-    p = p * r + 1.3981999507e-3f;
-    p = p * r + 8.3334519073e-3f;
-    p = p * r + 4.1665795894e-2f;
-    p = p * r + 1.6666665459e-1f;
-    p = p * r + 5.0000001201e-1f;
-    p = r * r * p + r + 1.0f;
-    /* Scale by 2^n */
-    int32_t bits = (n + 127) << 23;
-    float scale;
-    memcpy(&scale, &bits, 4);
-    return p * scale;
-}
-
-/* Fast log(x) for float32 — max error ~5e-7 */
-static inline float vp_logf(float x) {
-    if (x <= 0.0f) return (x == 0.0f) ? -3.402823e+38f : -3.402823e+38f;
-    /* Extract exponent and mantissa */
-    int32_t xi; memcpy(&xi, &x, 4);
-    int e = ((xi >> 23) & 0xff) - 127;
-    xi = (xi & 0x007fffff) | 0x3f000000; /* mantissa in [0.5, 1) */
-    float m; memcpy(&m, &xi, 4);
-    /* Polynomial for log(m) on [0.5, 1) */
-    float y = (m - 1.0f) / (m + 1.0f);
-    float y2 = y * y;
-    float p = 2.0f * (y + y2*y*(0.33333334f + y2*(0.2f + y2*0.14285715f)));
-    return p + (float)e * 0.6931471805599453f;
-}
-
-/* Fast sigmoid(x) = 1 / (1 + exp(-x)) */
-static inline float vp_sigmoidf(float x) {
-    return 1.0f / (1.0f + vp_expf(-x));
-}
-
-/* Fast tanh(x) using exp: (e^2x - 1)/(e^2x + 1) */
-static inline float vp_tanhf(float x) {
-    if (x > 9.0f)  return  1.0f;
-    if (x < -9.0f) return -1.0f;
-    float e2x = vp_expf(2.0f * x);
-    return (e2x - 1.0f) / (e2x + 1.0f);
-}
-
-/* Fast erf(x) — Abramowitz & Stegun 7.1.26, max error 1.5e-7 */
-static inline float vp_erff(float x) {
-    float sign = (x >= 0.0f) ? 1.0f : -1.0f;
-    x = fabsf(x);
-    float t = 1.0f / (1.0f + 0.3275911f * x);
-    float p = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
-    return sign * (1.0f - p * vp_expf(-x * x));
-}
-
-/* ══════════════════════════════════════════════════════════════════════════════
- * AVX2 KERNELS
- * ══════════════════════════════════════════════════════════════════════════════ */
-
-#if VP_AVX2
-
-/* 32-entry 2^(k/32) lookup table — 128 bytes, always fits in 2 L1 cache lines.
- * Used by avx2_expf to reduce polynomial degree from 5 → 3 terms:
- * exp(x) = 2^m * T[j] * poly(r), |r| < ln2/64 so 3-term Taylor is < 2e-9 error.
- * With AVX2 i32gather_ps (L1-hot: ~8 cycles), this cuts serial FMA depth from
- * 4 to 3, saving ~25 cycles per 8-element batch vs Estrin-5 on Raptor Lake. */
-static const float VP_EXP2_32[32] = {
-    1.00000000000f, 1.02189714865f, 1.04427378243f, 1.06714040575f,
-    1.09050773267f, 1.11438674260f, 1.13878863480f, 1.16372694164f,
-    1.18920711500f, 1.21524200344f, 1.24183282972f, 1.26898286077f,
-    1.29679491374f, 1.32528219624f, 1.35445917807f, 1.38435069576f,
-    1.41421356237f, 1.44476981380f, 1.47606901819f, 1.50814084972f,
-    1.54100993529f, 1.57469969073f, 1.60924941234f, 1.64467984338f,
-    1.68100534635f, 1.71824620281f, 1.75643566366f, 1.79559755780f,
-    1.83576519578f, 1.87696445930f, 1.91922252481f, 1.96257336506f,
-};
-
-/* ── AVX2 fast exp(x) — 5-term Estrin, used for softmax row kernel.
- * Max error: ~1.3e-5 — acceptable since softmax renormalizes.
- * Estrin reduces serial chain from 4 to 2 FMAs: fills both FMA ports. */
-static inline __m256 avx2_expf_fast(__m256 x) {
-    const __m256 max_x   = _mm256_set1_ps(88.7228f);
-    const __m256 min_x   = _mm256_set1_ps(-87.3365f);
-    const __m256 ln2     = _mm256_set1_ps(0.6931471805599453f);
-    const __m256 inv_ln2 = _mm256_set1_ps(1.4426950408889634f);
-    const __m256 magic   = _mm256_set1_ps(12582912.0f);
-    const __m256 one     = _mm256_set1_ps(1.0f);
-    const __m256i bias   = _mm256_set1_epi32(127);
-
-    x = _mm256_min_ps(x, max_x);
-    x = _mm256_max_ps(x, min_x);
-    __m256 t   = _mm256_fmadd_ps(x, inv_ln2, magic);
-    __m256 n_f = _mm256_sub_ps(t, magic);
-    __m256 r   = _mm256_fnmadd_ps(n_f, ln2, x);
-
-    /* 4-term approx: e^r = 1 + r + r^2*(1/2 + r*(1/6 + r/24))
-     * Estrin pairs for the quadratic polynomial in r^2 blocks:
-     * p_low = 1 + r, p_mid = 1/2 + (1/6)*r, then p_mid*r^2 + (1/24)*r^4 */
-    __m256 r2 = _mm256_mul_ps(r, r);
-    __m256 r4 = _mm256_mul_ps(r2, r2);
-    __m256 p_low = _mm256_add_ps(one, r);                                      /* 1 + r */
-    __m256 p_mid = _mm256_fmadd_ps(_mm256_set1_ps(1.0f/6.0f), r,
-                                    _mm256_set1_ps(0.5f));                     /* 1/2 + (1/6)*r */
-    __m256 p_hi  = _mm256_set1_ps(1.0f/24.0f);
-    __m256 p_lm  = _mm256_fmadd_ps(p_mid, r2, p_low);                        /* p_low + p_mid*r^2 */
-    __m256 p     = _mm256_fmadd_ps(p_hi, r4, p_lm);                          /* + (1/24)*r^4 */
-
-    __m256i n_i = _mm256_cvtps_epi32(n_f);
-    __m256i scale_bits = _mm256_slli_epi32(_mm256_add_epi32(n_i, bias), 23);
-    return _mm256_mul_ps(p, _mm256_castsi256_ps(scale_bits));
-}
-
-/* ── AVX2 exp(x) — 6-term Taylor/Estrin + magic-number rounding.
- *
- * exp(x) = 2^n * exp(r), n = round(x/ln2), r = x - n*ln2, |r| <= ln2/2.
- * Polynomial for exp(r): (1 + r + r^2*q(r)) where q(r) is a 4-term Estrin
- * approximant to (exp(r)-1-r)/r^2.  Total 6 Taylor coefficients.
- *
- * Estrin pairing (depth-3 critical path, 2 FMA ports used in parallel):
- *   p_low  = c0 + c1*r         (port 0, depth 1)
- *   p_mid  = c2 + c3*r         (port 1, depth 1, parallel)
- *   p_high = c4 + c5*r         (port 0, depth 1, parallel with mid)
- *   p_lm   = p_low + p_mid*r2  (depth 2, serial on p_mid)
- *   q      = p_lm  + p_high*r4 (depth 3, serial on p_high and p_lm)
- *   p      = 1 + r + r2*q      (depth 4, serial on q)
- * Max relative error: 5.3e-8 (< 0.5 ULP for float32). 4x unroll hides depth.
- * Range reduction uses magic-number trick (avoids 8-cycle VROUNDPS). */
-static inline __m256 avx2_expf(__m256 x) {
-    const __m256  max_x   = _mm256_set1_ps(88.7228f);
-    const __m256  min_x   = _mm256_set1_ps(-87.3365f);
-    const __m256  inv_ln2 = _mm256_set1_ps(1.4426950408889634f);
-    const __m256  ln2     = _mm256_set1_ps(0.6931471805599453f);
-    const __m256  magic   = _mm256_set1_ps(12582912.0f);  /* 1.5 * 2^23 */
-    const __m256  one     = _mm256_set1_ps(1.0f);
-    const __m256i bias    = _mm256_set1_epi32(127);
-
-    x = _mm256_min_ps(x, max_x);
-    x = _mm256_max_ps(x, min_x);
-
-    /* n = round(x/ln2) via magic-number trick — avoids 8-cycle VROUNDPS */
-    __m256  t    = _mm256_fmadd_ps(x, inv_ln2, magic);
-    __m256  n_f  = _mm256_sub_ps(t, magic);
-    __m256  r    = _mm256_fnmadd_ps(n_f, ln2, x);
-
-    /* Estrin-6: 3 leaf FMAs (ports 0+1 in parallel) + 2 combine FMAs + 1 final */
-    __m256 r2    = _mm256_mul_ps(r, r);
-    __m256 r4    = _mm256_mul_ps(r2, r2);
-    __m256 p_low = _mm256_fmadd_ps(_mm256_set1_ps(1.6666665459e-1f), r,
-                                    _mm256_set1_ps(5.0000001201e-1f));  /* c0+c1*r */
-    __m256 p_mid = _mm256_fmadd_ps(_mm256_set1_ps(8.3334519073e-3f), r,
-                                    _mm256_set1_ps(4.1665795894e-2f));  /* c2+c3*r */
-    __m256 p_hi  = _mm256_fmadd_ps(_mm256_set1_ps(1.9875691500e-4f), r,
-                                    _mm256_set1_ps(1.3981999507e-3f));  /* c4+c5*r */
-    __m256 p_lm  = _mm256_fmadd_ps(p_mid, r2, p_low);
-    __m256 q     = _mm256_fmadd_ps(p_hi,  r4, p_lm);
-    __m256 p     = _mm256_fmadd_ps(r2,    q,  _mm256_add_ps(r, one));
-
-    __m256i n_i        = _mm256_cvtps_epi32(n_f);
-    __m256i scale_bits = _mm256_slli_epi32(_mm256_add_epi32(n_i, bias), 23);
-    return _mm256_mul_ps(p, _mm256_castsi256_ps(scale_bits));
-}
-
-/* ── AVX2 log(x) ──────────────────────────────────────────────────────────── */
-static inline __m256 avx2_logf(__m256 x) {
-    const __m256 ln2  = _mm256_set1_ps(0.6931471805599453f);
-    const __m256 one  = _mm256_set1_ps(1.0f);
-    const __m256 mant_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x007fffff));
-    const __m256 mant_1    = _mm256_castsi256_ps(_mm256_set1_epi32(0x3f000000));
-
-    __m256i xi = _mm256_castps_si256(x);
-    /* exponent */
-    __m256i e = _mm256_sub_epi32(_mm256_srli_epi32(xi, 23), _mm256_set1_epi32(127));
-    __m256 ef = _mm256_cvtepi32_ps(e);
-    /* mantissa in [0.5, 1) */
-    __m256 m = _mm256_or_ps(_mm256_and_ps(x, mant_mask), mant_1);
-
-    /* y = (m-1)/(m+1) */
-    __m256 y = _mm256_div_ps(_mm256_sub_ps(m, one), _mm256_add_ps(m, one));
-    __m256 y2 = _mm256_mul_ps(y, y);
-
-    /* Polynomial: 2*(y + y^3/3 + y^5/5 + y^7/7) */
-    __m256 p = _mm256_set1_ps(0.14285715f);
-    p = _mm256_fmadd_ps(p, y2, _mm256_set1_ps(0.2f));
-    p = _mm256_fmadd_ps(p, y2, _mm256_set1_ps(0.33333334f));
-    p = _mm256_fmadd_ps(p, y2, one);
-    p = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(2.0f), y), p);
-
-    return _mm256_fmadd_ps(ef, ln2, p);
-}
-
-/* ── AVX2 sigmoid — NR reciprocal replaces vdivps (20-cycle lat → 12-cycle).
- * 1/(1+e^-x): compute e^-x, add 1, then Newton-Raphson 1-step rcp.
- * NR step: r1 = r0*(2 - s*r0) brings 12-bit rcp to ~24-bit (< float32 ULP). */
-static inline __m256 avx2_sigmoidf(__m256 x) {
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 two = _mm256_set1_ps(2.0f);
-    __m256 s = _mm256_add_ps(one, avx2_expf(_mm256_sub_ps(_mm256_setzero_ps(), x)));
-    __m256 r = _mm256_rcp_ps(s);                      /* 12-bit approx (3 cycles) */
-    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(s, r, two)); /* NR: r*(2 - s*r) → 24-bit */
-    return r;
-}
-
-/* ── AVX2 tanh ────────────────────────────────────────────────────────────── */
-/* tanh(x) = 1 - 2/(e^(2x) + 1)
- * Uses fast 5-term exp (saves 1 Estrin depth vs full 7-term).
- * Newton-Raphson reciprocal (vrcp + 1 NR step, 12 cycles) replaces
- * vdivps (20-cycle latency): ~8 cycle saving per tanh. */
-static inline __m256 avx2_tanhf(__m256 x) {
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 two = _mm256_set1_ps(2.0f);
-    __m256 e2x = avx2_expf_fast(_mm256_mul_ps(two, x));
-    __m256 s   = _mm256_add_ps(e2x, one);              /* e^(2x) + 1 */
-    __m256 r   = _mm256_rcp_ps(s);                      /* ~12-bit rcp */
-    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(s, r, two)); /* NR: r*(2 - s*r) → 24-bit */
-    return _mm256_fnmadd_ps(two, r, one);               /* 1 - 2*r */
-}
-
-/* ── AVX2 relu ────────────────────────────────────────────────────────────── */
-static inline __m256 avx2_reluf(__m256 x) {
-    return _mm256_max_ps(x, _mm256_setzero_ps());
-}
-
-#endif /* VP_AVX2 */
+#define VP_TPOOL_THRESHOLD_COMPUTE 32768  /* 32K: exp/log/sigmoid/silu/tanh */
+/* VP_TPOOL_THRESHOLD_MEMORY is defined earlier in the _WIN32 tpool section */
 
 /* ══════════════════════════════════════════════════════════════════════════════
  * ELEMENTWISE UNARY OPS — float32
@@ -593,176 +201,10 @@ static inline __m256 avx2_reluf(__m256 x) {
 #  define VP_PREFETCH(p)           _mm_prefetch((const char*)(p) + VP_PREFETCH_DIST*4, _MM_HINT_T0)
 #endif
 
-/* MSVC OpenMP 2.0 requires signed int loop variable — use int b, cast index */
-
-static void vp_relu_f32_kernel(const float* VP_RESTRICT src,
-                                float*       VP_RESTRICT dst,
-                                Py_ssize_t n) {
-#ifdef VP_HAVE_TPOOL
-    vp_tpool_run(vp_relu_slice, src, dst, n);
-#else
-    vp_relu_slice(src, dst, 0, n);
-#endif
-}
-
-static void vp_log_f32_kernel(const float* VP_RESTRICT src,
-                               float*       VP_RESTRICT dst,
-                               Py_ssize_t n) {
-    int b32 = (int)(n / 32), b;
-#if VP_AVX2
-    VP_OMP_FOR(n)
-    for (b = 0; b < b32; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 32;
-        _mm256_storeu_ps(dst + i,      avx2_logf(_mm256_loadu_ps(src + i)));
-        _mm256_storeu_ps(dst + i +  8, avx2_logf(_mm256_loadu_ps(src + i +  8)));
-        _mm256_storeu_ps(dst + i + 16, avx2_logf(_mm256_loadu_ps(src + i + 16)));
-        _mm256_storeu_ps(dst + i + 24, avx2_logf(_mm256_loadu_ps(src + i + 24)));
-    }
-#endif
-    for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) dst[i] = vp_logf(src[i]);
-}
-
-static void vp_sigmoid_f32_kernel(const float* VP_RESTRICT src,
-                                   float*       VP_RESTRICT dst,
-                                   Py_ssize_t n) {
-    int b32 = (int)(n / 32), b;
-#if VP_AVX2
-    VP_OMP_FOR(n)
-    for (b = 0; b < b32; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 32;
-        _mm256_storeu_ps(dst + i,      avx2_sigmoidf(_mm256_loadu_ps(src + i)));
-        _mm256_storeu_ps(dst + i + 8,  avx2_sigmoidf(_mm256_loadu_ps(src + i + 8)));
-        _mm256_storeu_ps(dst + i + 16, avx2_sigmoidf(_mm256_loadu_ps(src + i + 16)));
-        _mm256_storeu_ps(dst + i + 24, avx2_sigmoidf(_mm256_loadu_ps(src + i + 24)));
-    }
-    for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) dst[i] = vp_sigmoidf(src[i]);
-#endif
-}
-
-static void vp_sqrt_f32_kernel(const float* VP_RESTRICT src,
-                                float*       VP_RESTRICT dst,
-                                Py_ssize_t n) {
-#ifdef VP_HAVE_TPOOL
-    vp_tpool_run(vp_sqrt_slice, src, dst, n);
-#else
-    vp_sqrt_slice(src, dst, 0, n);
-#endif
-}
-
-/* exp — 4x unrolled: 4 independent avx2_expf chains maximise OOO ILP to
- * overlap gather latency with polynomial computation.
- * MKL vsExp fast-path takes priority when available. */
-static void vp_exp_f32_kernel(const float* VP_RESTRICT src,
-                               float*       VP_RESTRICT dst,
-                               Py_ssize_t n) {
-    int b32 = (int)(n / 32), b;
-#if VP_AVX2
-    /* avx2_expf_fast: 4-term Estrin, depth-2 critical path, ~1.3e-5 max error.
-     * 8x unrolled (256 floats/iter prefetched): fills both FMA ports fully.
-     * Faster than 6-term avx2_expf because fewer serial FMA dependencies. */
-    VP_OMP_FOR(n)
-    for (b = 0; b < b32; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 32;
-        _mm_prefetch((const char*)(src + i + 256), _MM_HINT_T0);
-        __m256 s0 = avx2_expf_fast(_mm256_loadu_ps(src + i));
-        __m256 s1 = avx2_expf_fast(_mm256_loadu_ps(src + i + 8));
-        __m256 s2 = avx2_expf_fast(_mm256_loadu_ps(src + i + 16));
-        __m256 s3 = avx2_expf_fast(_mm256_loadu_ps(src + i + 24));
-        _mm256_storeu_ps(dst + i,      s0);
-        _mm256_storeu_ps(dst + i + 8,  s1);
-        _mm256_storeu_ps(dst + i + 16, s2);
-        _mm256_storeu_ps(dst + i + 24, s3);
-    }
-    for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) dst[i] = vp_expf(src[i]);
-#else
-    for (Py_ssize_t i = 0; i < n; i++) dst[i] = vp_expf(src[i]);
-#endif
-}
-
-/* tanh — 4x unrolled NR-reciprocal, MKL vsTanh fast-path */
-static void vp_tanh_f32_kernel(const float* VP_RESTRICT src,
-                                float*       VP_RESTRICT dst,
-                                Py_ssize_t n) {
-    int b32 = (int)(n / 32), b;
-#if VP_AVX2
-    VP_OMP_FOR(n)
-    for (b = 0; b < b32; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 32;
-        _mm256_storeu_ps(dst + i,      avx2_tanhf(_mm256_loadu_ps(src + i)));
-        _mm256_storeu_ps(dst + i + 8,  avx2_tanhf(_mm256_loadu_ps(src + i + 8)));
-        _mm256_storeu_ps(dst + i + 16, avx2_tanhf(_mm256_loadu_ps(src + i + 16)));
-        _mm256_storeu_ps(dst + i + 24, avx2_tanhf(_mm256_loadu_ps(src + i + 24)));
-    }
-    for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) dst[i] = vp_tanhf(src[i]);
-#else
-    for (Py_ssize_t i = 0; i < n; i++) dst[i] = vp_tanhf(src[i]);
-#endif
-}
-
-static void vp_abs_f32_kernel(const float* VP_RESTRICT src,
-                               float*       VP_RESTRICT dst,
-                               Py_ssize_t n) {
-#ifdef VP_HAVE_TPOOL
-    vp_tpool_run(vp_abs_slice, src, dst, n);
-#else
-    vp_abs_slice(src, dst, 0, n);
-#endif
-}
-
-static void vp_neg_f32_kernel(const float* VP_RESTRICT src,
-                               float*       VP_RESTRICT dst,
-                               Py_ssize_t n) {
-#ifdef VP_HAVE_TPOOL
-    vp_tpool_run(vp_neg_slice, src, dst, n);
-#else
-    vp_neg_slice(src, dst, 0, n);
-#endif
-}
-
-static void vp_sign_f32_kernel(const float* VP_RESTRICT src,
-                                float*       VP_RESTRICT dst,
-                                Py_ssize_t n) {
-    int b8 = (int)(n / 8), b;
-#if VP_AVX2
-    const __m256 one  = _mm256_set1_ps(1.0f);
-    const __m256 mone = _mm256_set1_ps(-1.0f);
-    const __m256 zero = _mm256_setzero_ps();
-    VP_OMP_FOR(n)
-    for (b = 0; b < b8; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 8;
-        __m256 x = _mm256_loadu_ps(src + i);
-        __m256 v = _mm256_blendv_ps(_mm256_blendv_ps(zero, mone, _mm256_cmp_ps(x, zero, _CMP_LT_OS)), one, _mm256_cmp_ps(x, zero, _CMP_GT_OS));
-        _mm256_storeu_ps(dst + i, v);
-    }
-#endif
-    for (Py_ssize_t i = (Py_ssize_t)b8 * 8; i < n; i++)
-        dst[i] = (src[i] > 0.0f) ? 1.0f : (src[i] < 0.0f) ? -1.0f : 0.0f;
-}
-
-static void vp_erf_f32_kernel(const float* VP_RESTRICT src,
-                               float*       VP_RESTRICT dst,
-                               Py_ssize_t n) {
-    int _n = (int)n, i;
-    VP_OMP_FOR(n)
-    for (i = 0; i < _n; i++) dst[i] = vp_erff(src[i]);
-}
-
-/* sin / cos — scalar (no fast AVX2 polynomial here); correct on all inputs */
-static void vp_sin_f32_kernel(const float* VP_RESTRICT src,
-                               float*       VP_RESTRICT dst,
-                               Py_ssize_t n) {
-    for (Py_ssize_t i = 0; i < n; i++) dst[i] = sinf(src[i]);
-}
-static void vp_cos_f32_kernel(const float* VP_RESTRICT src,
-                               float*       VP_RESTRICT dst,
-                               Py_ssize_t n) {
-    for (Py_ssize_t i = 0; i < n; i++) dst[i] = cosf(src[i]);
-}
-
 /* ── Activation / elementwise backward passes (C-kernel speed) ─────────────
  * exp_backward  : gi = go * exp_out          (exp'(x)=exp(x))
- * log_backward  : gi = go / (inp + eps)      (log'(x)=1/x)
- * sqrt_backward : gi = go / (2*sqrt_out+eps) (sqrt'(x)=1/(2√x))
+ * log_backward  : gi = go / inp              (log'(x)=1/x)
+ * sqrt_backward : gi = go / (2*sqrt_out)     (sqrt'(x)=1/(2√x))
  * sin_backward  : gi = go * cos(inp)
  * cos_backward  : gi = go * -sin(inp)
  * All use AVX2 FMA where available.                                          */
@@ -785,12 +227,10 @@ static void vp_log_backward_f32_kernel(
 {
     Py_ssize_t i = 0;
 #if VP_AVX2
-    const __m256 eps = _mm256_set1_ps(1e-12f);
     for (; i <= n - 8; i += 8)
-        _mm256_storeu_ps(gi+i, _mm256_div_ps(_mm256_loadu_ps(go+i),
-                                              _mm256_add_ps(_mm256_loadu_ps(inp+i), eps)));
+        _mm256_storeu_ps(gi+i, _mm256_div_ps(_mm256_loadu_ps(go+i), _mm256_loadu_ps(inp+i)));
 #endif
-    for (; i < n; i++) gi[i] = go[i] / (inp[i] + 1e-12f);
+    for (; i < n; i++) gi[i] = go[i] / inp[i];
 }
 
 static void vp_sqrt_backward_f32_kernel(
@@ -800,126 +240,25 @@ static void vp_sqrt_backward_f32_kernel(
     Py_ssize_t i = 0;
 #if VP_AVX2
     const __m256 two = _mm256_set1_ps(2.0f);
-    const __m256 eps = _mm256_set1_ps(1e-12f);
     for (; i <= n - 8; i += 8)
         _mm256_storeu_ps(gi+i, _mm256_div_ps(_mm256_loadu_ps(go+i),
-            _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(out+i)), eps)));
+            _mm256_mul_ps(two, _mm256_loadu_ps(out+i))));
 #endif
-    for (; i < n; i++) gi[i] = go[i] / (2.0f * out[i] + 1e-12f);
+    for (; i < n; i++) gi[i] = go[i] / (2.0f * out[i]);
 }
 
 static void vp_sin_backward_f32_kernel(
     const float* VP_RESTRICT go, const float* VP_RESTRICT inp,
     float* VP_RESTRICT gi, Py_ssize_t n)
 {
-    for (Py_ssize_t i = 0; i < n; i++) gi[i] = go[i] * cosf(inp[i]);
+    vpo_run2(vpg_sin, inp, go, gi, n);
 }
 
 static void vp_cos_backward_f32_kernel(
     const float* VP_RESTRICT go, const float* VP_RESTRICT inp,
     float* VP_RESTRICT gi, Py_ssize_t n)
 {
-    for (Py_ssize_t i = 0; i < n; i++) gi[i] = -go[i] * sinf(inp[i]);
-}
-
-/* silu: x * sigmoid(x) — primary activation in LLaMA2/3, Mistral, Falcon.
- * Fused: one AVX2 pass vs two separate ops (sig + mul).
- * Uses NR reciprocal from avx2_tanhf: saves 8 cycles/batch vs vdivps. */
-static void vp_silu_f32_kernel(const float* VP_RESTRICT src,
-                                float*       VP_RESTRICT dst,
-                                Py_ssize_t n) {
-    int b32 = (int)(n / 32), b;
-#if VP_AVX2
-    VP_OMP_FOR(n)
-    for (b = 0; b < b32; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 32;
-        __m256 x0 = _mm256_loadu_ps(src + i);
-        __m256 x1 = _mm256_loadu_ps(src + i + 8);
-        __m256 x2 = _mm256_loadu_ps(src + i + 16);
-        __m256 x3 = _mm256_loadu_ps(src + i + 24);
-        _mm256_storeu_ps(dst + i,      _mm256_mul_ps(x0, avx2_sigmoidf(x0)));
-        _mm256_storeu_ps(dst + i + 8,  _mm256_mul_ps(x1, avx2_sigmoidf(x1)));
-        _mm256_storeu_ps(dst + i + 16, _mm256_mul_ps(x2, avx2_sigmoidf(x2)));
-        _mm256_storeu_ps(dst + i + 24, _mm256_mul_ps(x3, avx2_sigmoidf(x3)));
-    }
-    for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) {
-        float xi = src[i];
-        dst[i] = xi * vp_sigmoidf(xi);
-    }
-#endif
-    /* scalar fallback */
-    if (!b32 || b32*32 < n) {
-        for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) {
-            float xi = src[i]; dst[i] = xi * vp_sigmoidf(xi);
-        }
-    }
-}
-
-/* swiglu: dst[i] = src[i] * silu(gate[i])
- * SwiGLU(x, gate) = x * sigmoid(gate) * gate — used in Llama2/3/Mistral FFN.
- * Single fused pass: avoids two separate kernel dispatches + an intermediate buffer. */
-static void vp_swiglu_f32_kernel(const float* VP_RESTRICT src,
-                                  const float* VP_RESTRICT gate,
-                                  float*       VP_RESTRICT dst,
-                                  Py_ssize_t n) {
-    int b8 = (int)(n / 8), b;
-#if VP_AVX2
-    VP_OMP_FOR(n)
-    for (b = 0; b < b8; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 8;
-        __m256 g   = _mm256_loadu_ps(gate + i);
-        __m256 sig = avx2_sigmoidf(g);  /* sigmoid(gate) */
-        __m256 x   = _mm256_loadu_ps(src + i);
-        _mm256_storeu_ps(dst + i, _mm256_mul_ps(x, _mm256_mul_ps(g, sig)));
-    }
-#endif
-    for (Py_ssize_t i = (Py_ssize_t)b8 * 8; i < n; i++) {
-        float gi = gate[i];
-        dst[i] = src[i] * gi * vp_sigmoidf(gi);
-    }
-}
-
-/* add_relu (residual + relu): common pattern in ResNets.
- * Fuses add + relu into one memory pass: avoids writing+reading the intermediate sum. */
-static void vp_add_relu_f32_kernel(const float* VP_RESTRICT a,
-                                    const float* VP_RESTRICT b,
-                                    float*       VP_RESTRICT dst,
-                                    Py_ssize_t n) {
-    int b8 = (int)(n / 8), bi;
-#if VP_AVX2
-    const __m256 zero = _mm256_setzero_ps();
-    VP_OMP_FOR(n)
-    for (bi = 0; bi < b8; bi++) {
-        Py_ssize_t i = (Py_ssize_t)bi * 8;
-        __m256 s = _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
-        _mm256_storeu_ps(dst + i, _mm256_max_ps(s, zero));
-    }
-#endif
-    for (Py_ssize_t i = (Py_ssize_t)b8 * 8; i < n; i++) {
-        float s = a[i] + b[i];
-        dst[i] = s > 0.0f ? s : 0.0f;
-    }
-}
-
-/* gelu: x * Phi(x) ≈ x * sigmoid(1.702*x) */
-static void vp_gelu_f32_kernel(const float* VP_RESTRICT src,
-                                float*       VP_RESTRICT dst,
-                                Py_ssize_t n) {
-    int b8 = (int)(n / 8), b;
-#if VP_AVX2
-    const __m256 c   = _mm256_set1_ps(1.702f);
-    VP_OMP_FOR(n)
-    for (b = 0; b < b8; b++) {
-        Py_ssize_t i = (Py_ssize_t)b * 8;
-        __m256 x  = _mm256_loadu_ps(src + i);
-        __m256 sig = avx2_sigmoidf(_mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(c, x)));
-        _mm256_storeu_ps(dst + i, _mm256_mul_ps(x, sig));
-    }
-#endif
-    for (Py_ssize_t i = (Py_ssize_t)b8 * 8; i < n; i++) {
-        float x = src[i];
-        dst[i] = x * vp_sigmoidf(1.702f * x);
-    }
+    vpo_run2(vpg_cos, inp, go, gi, n);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════
@@ -929,28 +268,57 @@ static void vp_gelu_f32_kernel(const float* VP_RESTRICT src,
 /* OMP 2.0 (MSVC) requires loop var declared BEFORE the for, not in init */
 #if VP_AVX2
 /* 4x-unrolled AVX2 binary op: 32 floats/iteration, 4 independent chains for ILP.
- * NT stores (_mm256_stream_ps) used for N > 2M: bypasses cache write-allocation,
- * saving ~33% BW (write-only traffic eliminated from L3 fill). */
+ * NT stores (_mm256_stream_ps) used when dst is 32-byte aligned and n >= 32768:
+ * bypasses cache write-allocation, saving ~33% BW for out-of-L2 arrays. */
 #define BINARY_OP_F32_AVX2(NAME, AVX_EXPR, SCALAR_EXPR)                              \
 static void NAME##_f32(const float* VP_RESTRICT a,                                   \
                         const float* VP_RESTRICT b,                                   \
                         float*       VP_RESTRICT dst,                                 \
                         Py_ssize_t n) {                                               \
-    int _b32 = (int)(n / 32), _b;                                                    \
-    for (_b = 0; _b < _b32; _b++) {                                                  \
-        Py_ssize_t i = (Py_ssize_t)_b * 32;                                         \
-        _mm_prefetch((const char*)(a + i + 256), _MM_HINT_T0);                       \
-        _mm_prefetch((const char*)(b + i + 256), _MM_HINT_T0);                       \
-        __m256 va0 = _mm256_loadu_ps(a + i);      __m256 vb0 = _mm256_loadu_ps(b + i);      \
-        __m256 va1 = _mm256_loadu_ps(a + i + 8);  __m256 vb1 = _mm256_loadu_ps(b + i + 8);  \
-        __m256 va2 = _mm256_loadu_ps(a + i + 16); __m256 vb2 = _mm256_loadu_ps(b + i + 16); \
-        __m256 va3 = _mm256_loadu_ps(a + i + 24); __m256 vb3 = _mm256_loadu_ps(b + i + 24); \
-        { __m256 va = va0, vb = vb0; _mm256_storeu_ps(dst + i,      (AVX_EXPR)); }  \
-        { __m256 va = va1, vb = vb1; _mm256_storeu_ps(dst + i + 8,  (AVX_EXPR)); }  \
-        { __m256 va = va2, vb = vb2; _mm256_storeu_ps(dst + i + 16, (AVX_EXPR)); }  \
-        { __m256 va = va3, vb = vb3; _mm256_storeu_ps(dst + i + 24, (AVX_EXPR)); }  \
+    Py_ssize_t i = 0;                                                                 \
+    if (n >= 1048576 && ((uintptr_t)dst & 31) == 0) {                                  \
+        for (; i <= n - 64; i += 64) {                                               \
+            _mm_prefetch((const char*)(a + i + 512), _MM_HINT_T0);                   \
+            _mm_prefetch((const char*)(b + i + 512), _MM_HINT_T0);                   \
+            { __m256 va = _mm256_loadu_ps(a+i),    vb = _mm256_loadu_ps(b+i);    _mm256_stream_ps(dst+i,    (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+8),  vb = _mm256_loadu_ps(b+i+8);  _mm256_stream_ps(dst+i+8,  (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+16), vb = _mm256_loadu_ps(b+i+16); _mm256_stream_ps(dst+i+16, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+24), vb = _mm256_loadu_ps(b+i+24); _mm256_stream_ps(dst+i+24, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+32), vb = _mm256_loadu_ps(b+i+32); _mm256_stream_ps(dst+i+32, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+40), vb = _mm256_loadu_ps(b+i+40); _mm256_stream_ps(dst+i+40, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+48), vb = _mm256_loadu_ps(b+i+48); _mm256_stream_ps(dst+i+48, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+56), vb = _mm256_loadu_ps(b+i+56); _mm256_stream_ps(dst+i+56, (AVX_EXPR)); } \
+        }                                                                             \
+        for (; i <= n - 32; i += 32) {                                               \
+            { __m256 va = _mm256_loadu_ps(a+i),    vb = _mm256_loadu_ps(b+i);    _mm256_stream_ps(dst+i,    (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+8),  vb = _mm256_loadu_ps(b+i+8);  _mm256_stream_ps(dst+i+8,  (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+16), vb = _mm256_loadu_ps(b+i+16); _mm256_stream_ps(dst+i+16, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+24), vb = _mm256_loadu_ps(b+i+24); _mm256_stream_ps(dst+i+24, (AVX_EXPR)); } \
+        }                                                                             \
+        _mm_sfence();                                                                 \
+    } else {                                                                          \
+        for (; i <= n - 64; i += 64) {                                               \
+            _mm_prefetch((const char*)(a + i + 512), _MM_HINT_T0);                   \
+            _mm_prefetch((const char*)(b + i + 512), _MM_HINT_T0);                   \
+            { __m256 va = _mm256_loadu_ps(a+i),    vb = _mm256_loadu_ps(b+i);    _mm256_storeu_ps(dst+i,    (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+8),  vb = _mm256_loadu_ps(b+i+8);  _mm256_storeu_ps(dst+i+8,  (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+16), vb = _mm256_loadu_ps(b+i+16); _mm256_storeu_ps(dst+i+16, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+24), vb = _mm256_loadu_ps(b+i+24); _mm256_storeu_ps(dst+i+24, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+32), vb = _mm256_loadu_ps(b+i+32); _mm256_storeu_ps(dst+i+32, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+40), vb = _mm256_loadu_ps(b+i+40); _mm256_storeu_ps(dst+i+40, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+48), vb = _mm256_loadu_ps(b+i+48); _mm256_storeu_ps(dst+i+48, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+56), vb = _mm256_loadu_ps(b+i+56); _mm256_storeu_ps(dst+i+56, (AVX_EXPR)); } \
+        }                                                                             \
+        for (; i <= n - 32; i += 32) {                                               \
+            _mm_prefetch((const char*)(a + i + 256), _MM_HINT_T0);                   \
+            _mm_prefetch((const char*)(b + i + 256), _MM_HINT_T0);                   \
+            { __m256 va = _mm256_loadu_ps(a+i),    vb = _mm256_loadu_ps(b+i);    _mm256_storeu_ps(dst+i,    (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+8),  vb = _mm256_loadu_ps(b+i+8);  _mm256_storeu_ps(dst+i+8,  (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+16), vb = _mm256_loadu_ps(b+i+16); _mm256_storeu_ps(dst+i+16, (AVX_EXPR)); } \
+            { __m256 va = _mm256_loadu_ps(a+i+24), vb = _mm256_loadu_ps(b+i+24); _mm256_storeu_ps(dst+i+24, (AVX_EXPR)); } \
+        }                                                                             \
     }                                                                                 \
-    for (Py_ssize_t i = (Py_ssize_t)_b32 * 32; i < n; i++) dst[i] = (SCALAR_EXPR); \
+    for (; i < n; i++) dst[i] = (SCALAR_EXPR);                                       \
 }
 #else
 #define BINARY_OP_F32_AVX2(NAME, AVX_EXPR, SCALAR_EXPR)                       \
@@ -967,9 +335,75 @@ static void NAME##_f32(const float* VP_RESTRICT a,                            \
 BINARY_OP_F32_AVX2(vp_add,     _mm256_add_ps(va, vb), a[i] + b[i])
 BINARY_OP_F32_AVX2(vp_sub,     _mm256_sub_ps(va, vb), a[i] - b[i])
 BINARY_OP_F32_AVX2(vp_mul,     _mm256_mul_ps(va, vb), a[i] * b[i])
+
+#ifdef VP_HAVE_TPOOL
+/* Thread pool dispatch for binary ops: second source passed via global (GIL ensures single-dispatch) */
+static const float* g_tpool_b2 = NULL;
+static void vp_add_tpool_slice(const float* a, float* dst, Py_ssize_t s, Py_ssize_t e)
+    { vp_add_f32(a+s, g_tpool_b2+s, dst+s, e-s); }
+static void vp_sub_tpool_slice(const float* a, float* dst, Py_ssize_t s, Py_ssize_t e)
+    { vp_sub_f32(a+s, g_tpool_b2+s, dst+s, e-s); }
+static void vp_mul_tpool_slice(const float* a, float* dst, Py_ssize_t s, Py_ssize_t e)
+    { vp_mul_f32(a+s, g_tpool_b2+s, dst+s, e-s); }
+static void vp_add_kernel(const float* a, const float* b, float* dst, Py_ssize_t n) {
+    if (g_nthreads > 1 && n >= VP_TPOOL_THRESHOLD_MEMORY)
+        { g_tpool_b2 = b; vp_tpool_run(vp_add_tpool_slice, a, dst, n); }
+    else vp_add_f32(a, b, dst, n);
+}
+static void vp_sub_kernel(const float* a, const float* b, float* dst, Py_ssize_t n) {
+    if (g_nthreads > 1 && n >= VP_TPOOL_THRESHOLD_MEMORY)
+        { g_tpool_b2 = b; vp_tpool_run(vp_sub_tpool_slice, a, dst, n); }
+    else vp_sub_f32(a, b, dst, n);
+}
+static void vp_mul_kernel(const float* a, const float* b, float* dst, Py_ssize_t n) {
+    if (g_nthreads > 1 && n >= VP_TPOOL_THRESHOLD_MEMORY)
+        { g_tpool_b2 = b; vp_tpool_run(vp_mul_tpool_slice, a, dst, n); }
+    else vp_mul_f32(a, b, dst, n);
+}
+static void vp_div_f32(const float* VP_RESTRICT, const float* VP_RESTRICT, float* VP_RESTRICT, Py_ssize_t);  /* forward */
+static void vp_div_tpool_slice(const float* a, float* dst, Py_ssize_t s, Py_ssize_t e)
+    { vp_div_f32(a+s, g_tpool_b2+s, dst+s, e-s); }
+static void vp_div_kernel(const float* a, const float* b, float* dst, Py_ssize_t n) {
+    if (g_nthreads > 1 && n >= VP_TPOOL_THRESHOLD_MEMORY)
+        { g_tpool_b2 = b; vp_tpool_run(vp_div_tpool_slice, a, dst, n); }
+    else vp_div_f32(a, b, dst, n);
+}
+#else
+#define vp_add_kernel vp_add_f32
+#define vp_sub_kernel vp_sub_f32
+#define vp_mul_kernel vp_mul_f32
+#define vp_div_kernel vp_div_f32
+#endif
+
 BINARY_OP_F32_AVX2(vp_div,     _mm256_div_ps(va, vb), a[i] / b[i])
-BINARY_OP_F32_AVX2(vp_maximum, _mm256_max_ps(va, vb), (a[i] > b[i]) ? a[i] : b[i])
-BINARY_OP_F32_AVX2(vp_minimum, _mm256_min_ps(va, vb), (a[i] < b[i]) ? a[i] : b[i])
+BINARY_OP_F32_AVX2(vp_maximum, vpm_maximum(va, vb), (a[i] != a[i] || a[i] > b[i]) ? a[i] : b[i])
+BINARY_OP_F32_AVX2(vp_minimum, vpm_minimum(va, vb), (a[i] != a[i] || a[i] < b[i]) ? a[i] : b[i])
+
+/* ── Fused multiply-add: dst[i] = a[i]*b[i] + c[i]  ─────────────────────── *
+ * Single memory pass vs two passes for separate mul+add.
+ * Uses AVX2 FMA (_mm256_fmadd_ps) for peak throughput.                       */
+#if VP_AVX2
+#else
+#endif
+
+/* Thread-pool global for fmadd (3-arg: a, b, c → dst) */
+#if defined(_WIN32) && defined(VP_HAVE_TPOOL)
+#endif
+
+/* ── where: element-wise conditional select via AVX2 blendv ───────────────── *
+ * dst[i] = cond[i] != 0 ? x[i] : y[i]                                        */
+#if VP_AVX2
+#else
+#endif
+
+/* Thread-pool slices for where */
+#if defined(_WIN32) && defined(VP_HAVE_TPOOL)
+#endif
+
+/* ── lerp: dst[i] = a[i] + t*(b[i]-a[i])  (single FMA pass) ─────────────── */
+#if VP_AVX2
+#else
+#endif
 
 /* ── Scalar broadcast ops ─────────────────────────────────────────────────── */
 #if VP_AVX2
@@ -1011,358 +445,51 @@ SCALAR_OP_F32_AVX2(vp_sub,  _mm256_sub_ps(va, vs), a[i] - s)
 SCALAR_OP_F32_AVX2(vp_mul,  _mm256_mul_ps(va, vs), a[i] * s)
 SCALAR_OP_F32_AVX2(vp_div,  _mm256_div_ps(va, vs), a[i] / s)
 SCALAR_OP_F32_AVX2(vp_rdiv, _mm256_div_ps(vs, va), s    / a[i])
-SCALAR_OP_F32_AVX2(vp_pow,  _mm256_set1_ps(0.0f),  powf(a[i], s))
-SCALAR_OP_F32_AVX2(vp_clamp_min, _mm256_max_ps(va, vs), (a[i] > s) ? a[i] : s)
-SCALAR_OP_F32_AVX2(vp_clamp_max, _mm256_min_ps(va, vs), (a[i] < s) ? a[i] : s)
+SCALAR_OP_F32_AVX2(vp_clamp_min, _mm256_max_ps(vs, va), (a[i] < s) ? s : a[i])
+SCALAR_OP_F32_AVX2(vp_clamp_max, _mm256_min_ps(vs, va), (a[i] > s) ? s : a[i])
+
+/* Single-pass clamp(lo, hi) ─────────────────────────────────────────────── */
+static PyObject* py_clamp_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *dst_obj; float lo, hi;
+    if (!PyArg_ParseTuple(args, "OffO", &src_obj, &lo, &hi, &dst_obj)) return NULL;
+    Py_buffer src_view, dst_view;
+    if (PyObject_GetBuffer(src_obj, &src_view, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(dst_obj, &dst_view, PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&src_view); return NULL;
+    }
+    const float* VP_RESTRICT s = (const float*)src_view.buf;
+    float*       VP_RESTRICT d = (float*)dst_view.buf;
+    Py_ssize_t n = src_view.len / sizeof(float);
+#if VP_AVX2
+    __m256 vlo = _mm256_set1_ps(lo), vhi = _mm256_set1_ps(hi);
+    Py_ssize_t i = 0, tail = n & ~7;
+    for (; i < tail; i += 8)
+        _mm256_storeu_ps(d+i, _mm256_min_ps(vhi, _mm256_max_ps(vlo, _mm256_loadu_ps(s+i))));
+    for (; i < n; i++) d[i] = s[i] < lo ? lo : (s[i] > hi ? hi : s[i]);
+#else
+    for (Py_ssize_t i = 0; i < n; i++) d[i] = s[i] < lo ? lo : (s[i] > hi ? hi : s[i]);
+#endif
+    PyBuffer_Release(&src_view); PyBuffer_Release(&dst_view);
+    Py_RETURN_NONE;
+}
 
 /* ══════════════════════════════════════════════════════════════════════════════
  * REDUCTION OPS — float32
  * ══════════════════════════════════════════════════════════════════════════════ */
 
-/* Serial AVX2 sum — fast path for small tensors and as building block */
-static float vp_sum_f32_serial(const float* VP_RESTRICT src, Py_ssize_t n) {
-    float acc = 0.0f;
-    Py_ssize_t i = 0;
-#if VP_AVX2
-    /* 4x unrolled: 4 independent accumulators hide 4-cycle add latency */
-    __m256 va0 = _mm256_setzero_ps(), va1 = _mm256_setzero_ps();
-    __m256 va2 = _mm256_setzero_ps(), va3 = _mm256_setzero_ps();
-    for (; i <= n - 32; i += 32) {
-        _mm_prefetch((const char*)(src + i + 256), _MM_HINT_T0);
-        va0 = _mm256_add_ps(va0, _mm256_loadu_ps(src + i));
-        va1 = _mm256_add_ps(va1, _mm256_loadu_ps(src + i + 8));
-        va2 = _mm256_add_ps(va2, _mm256_loadu_ps(src + i + 16));
-        va3 = _mm256_add_ps(va3, _mm256_loadu_ps(src + i + 24));
-    }
-    __m256 vacc = _mm256_add_ps(_mm256_add_ps(va0, va1), _mm256_add_ps(va2, va3));
-    for (; i <= n - 8; i += 8)
-        vacc = _mm256_add_ps(vacc, _mm256_loadu_ps(src + i));
-    __m128 lo = _mm256_castps256_ps128(vacc);
-    __m128 hi = _mm256_extractf128_ps(vacc, 1);
-    lo = _mm_add_ps(lo, hi);
-    lo = _mm_hadd_ps(lo, lo);
-    lo = _mm_hadd_ps(lo, lo);
-    acc = _mm_cvtss_f32(lo);
-#endif
-    for (; i < n; i++) acc += src[i];
-    return acc;
-}
-
-static float vp_sum_f32_kernel(const float* VP_RESTRICT src, Py_ssize_t n) {
-#ifdef _OPENMP
-    /* Parallel AVX2 reduction: each thread accumulates its slice, then merge */
-    if (n >= 131072) {
-        int nthreads = omp_get_max_threads();
-        if (nthreads > 64) nthreads = 64;
-        VP_ALIGN(64) float partial[64] = {0};
-        int blocks = (int)(n / 8);
-        #pragma omp parallel num_threads(nthreads)
-        {
-            int tid   = omp_get_thread_num();
-            int nt    = omp_get_num_threads();
-            int blen  = blocks / nt;
-            int bstart = tid * blen;
-            int bend   = (tid == nt - 1) ? blocks : bstart + blen;
-#if VP_AVX2
-            __m256 va0 = _mm256_setzero_ps(), va1 = _mm256_setzero_ps();
-            __m256 va2 = _mm256_setzero_ps(), va3 = _mm256_setzero_ps();
-            int b;
-            for (b = bstart; b <= bend - 4; b += 4) {
-                va0 = _mm256_add_ps(va0, _mm256_loadu_ps(src + (Py_ssize_t)b*8));
-                va1 = _mm256_add_ps(va1, _mm256_loadu_ps(src + (Py_ssize_t)(b+1)*8));
-                va2 = _mm256_add_ps(va2, _mm256_loadu_ps(src + (Py_ssize_t)(b+2)*8));
-                va3 = _mm256_add_ps(va3, _mm256_loadu_ps(src + (Py_ssize_t)(b+3)*8));
-            }
-            __m256 vacc = _mm256_add_ps(_mm256_add_ps(va0, va1), _mm256_add_ps(va2, va3));
-            for (; b < bend; b++)
-                vacc = _mm256_add_ps(vacc, _mm256_loadu_ps(src + (Py_ssize_t)b*8));
-            __m128 lo = _mm256_castps256_ps128(vacc);
-            __m128 hi = _mm256_extractf128_ps(vacc, 1);
-            lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
-            partial[tid] = _mm_cvtss_f32(lo);
-#else
-            float acc = 0.0f;
-            for (int b = bstart; b < bend; b++) acc += src[(Py_ssize_t)b*8];
-            partial[tid] = acc;
-#endif
-        }
-        float acc = 0.0f;
-        for (int t = 0; t < nthreads; t++) acc += partial[t];
-        for (Py_ssize_t i = (Py_ssize_t)blocks * 8; i < n; i++) acc += src[i];
-        return acc;
-    }
-#endif
-    return vp_sum_f32_serial(src, n);
-}
-
-static float vp_max_f32_kernel(const float* VP_RESTRICT src, Py_ssize_t n) {
-    if (n == 0) return -FLT_MAX;
-#if VP_AVX2
-    if (n >= 32) {
-        /* 4x unrolled + OMP parallel max */
-        int b32 = (int)(n / 32), b;
-#ifdef _OPENMP
-        if (n >= 524288) {
-            int nthreads = omp_get_max_threads();
-            if (nthreads > 64) nthreads = 64;
-            VP_ALIGN(64) float partial[64];
-            for (int t = 0; t < nthreads; t++) partial[t] = -FLT_MAX;
-            #pragma omp parallel num_threads(nthreads)
-            {
-                int tid = omp_get_thread_num(), nt = omp_get_num_threads();
-                int blen = b32 / nt;
-                int bstart = tid * blen, bend = (tid == nt-1) ? b32 : bstart + blen;
-                __m256 v0 = _mm256_set1_ps(-FLT_MAX), v1 = v0, v2 = v0, v3 = v0;
-                int bb;
-                for (bb = bstart; bb < bend - 3; bb += 4) {
-                    Py_ssize_t ii = (Py_ssize_t)bb * 32;
-                    v0 = _mm256_max_ps(v0, _mm256_loadu_ps(src + ii));
-                    v1 = _mm256_max_ps(v1, _mm256_loadu_ps(src + ii + 8));
-                    v2 = _mm256_max_ps(v2, _mm256_loadu_ps(src + ii + 16));
-                    v3 = _mm256_max_ps(v3, _mm256_loadu_ps(src + ii + 24));
-                }
-                for (; bb < bend; bb++) {
-                    Py_ssize_t ii = (Py_ssize_t)bb * 32;
-                    v0 = _mm256_max_ps(v0, _mm256_loadu_ps(src + ii));
-                    v1 = _mm256_max_ps(v1, _mm256_loadu_ps(src + ii + 8));
-                    v2 = _mm256_max_ps(v2, _mm256_loadu_ps(src + ii + 16));
-                    v3 = _mm256_max_ps(v3, _mm256_loadu_ps(src + ii + 24));
-                }
-                __m256 vm = _mm256_max_ps(_mm256_max_ps(v0, v1), _mm256_max_ps(v2, v3));
-                __m128 lo = _mm256_castps256_ps128(vm), hi = _mm256_extractf128_ps(vm, 1);
-                lo = _mm_max_ps(lo, hi);
-                lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
-                lo = _mm_max_ss(lo, _mm_shuffle_ps(lo, lo, 1));
-                partial[tid] = _mm_cvtss_f32(lo);
-            }
-            float acc = -FLT_MAX;
-            for (int t = 0; t < nthreads; t++) if (partial[t] > acc) acc = partial[t];
-            for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) if (src[i] > acc) acc = src[i];
-            return acc;
-        }
-#endif
-        /* Single-thread 4x unrolled */
-        __m256 v0 = _mm256_loadu_ps(src),     v1 = _mm256_loadu_ps(src + 8);
-        __m256 v2 = _mm256_loadu_ps(src + 16), v3 = _mm256_loadu_ps(src + 24);
-        for (b = 1; b < b32; b++) {
-            Py_ssize_t i = (Py_ssize_t)b * 32;
-            v0 = _mm256_max_ps(v0, _mm256_loadu_ps(src + i));
-            v1 = _mm256_max_ps(v1, _mm256_loadu_ps(src + i +  8));
-            v2 = _mm256_max_ps(v2, _mm256_loadu_ps(src + i + 16));
-            v3 = _mm256_max_ps(v3, _mm256_loadu_ps(src + i + 24));
-        }
-        __m256 vm = _mm256_max_ps(_mm256_max_ps(v0, v1), _mm256_max_ps(v2, v3));
-        __m128 lo = _mm256_castps256_ps128(vm), hi = _mm256_extractf128_ps(vm, 1);
-        lo = _mm_max_ps(lo, hi);
-        lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
-        lo = _mm_max_ss(lo, _mm_shuffle_ps(lo, lo, 1));
-        float acc = _mm_cvtss_f32(lo);
-        for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) if (src[i] > acc) acc = src[i];
-        return acc;
-    }
-#endif
-    float acc = src[0];
-    for (Py_ssize_t i = 1; i < n; i++) if (src[i] > acc) acc = src[i];
-    return acc;
-}
-
-static float vp_min_f32_kernel(const float* VP_RESTRICT src, Py_ssize_t n) {
-    if (n == 0) return FLT_MAX;
-#if VP_AVX2
-    if (n >= 32) {
-        int b32 = (int)(n / 32), b;
-#ifdef _OPENMP
-        if (n >= 524288) {
-            int nthreads = omp_get_max_threads();
-            if (nthreads > 64) nthreads = 64;
-            VP_ALIGN(64) float partial[64];
-            for (int t = 0; t < nthreads; t++) partial[t] = FLT_MAX;
-            #pragma omp parallel num_threads(nthreads)
-            {
-                int tid = omp_get_thread_num(), nt = omp_get_num_threads();
-                int blen = b32 / nt, bstart = tid * blen;
-                int bend = (tid == nt-1) ? b32 : bstart + blen;
-                __m256 v0 = _mm256_set1_ps(FLT_MAX), v1 = v0, v2 = v0, v3 = v0;
-                int bb;
-                for (bb = bstart; bb < bend - 3; bb += 4) {
-                    Py_ssize_t ii = (Py_ssize_t)bb * 32;
-                    v0 = _mm256_min_ps(v0, _mm256_loadu_ps(src + ii));
-                    v1 = _mm256_min_ps(v1, _mm256_loadu_ps(src + ii + 8));
-                    v2 = _mm256_min_ps(v2, _mm256_loadu_ps(src + ii + 16));
-                    v3 = _mm256_min_ps(v3, _mm256_loadu_ps(src + ii + 24));
-                }
-                for (; bb < bend; bb++) {
-                    Py_ssize_t ii = (Py_ssize_t)bb * 32;
-                    v0 = _mm256_min_ps(v0, _mm256_loadu_ps(src + ii));
-                    v1 = _mm256_min_ps(v1, _mm256_loadu_ps(src + ii + 8));
-                    v2 = _mm256_min_ps(v2, _mm256_loadu_ps(src + ii + 16));
-                    v3 = _mm256_min_ps(v3, _mm256_loadu_ps(src + ii + 24));
-                }
-                __m256 vm = _mm256_min_ps(_mm256_min_ps(v0, v1), _mm256_min_ps(v2, v3));
-                __m128 lo = _mm256_castps256_ps128(vm), hi = _mm256_extractf128_ps(vm, 1);
-                lo = _mm_min_ps(lo, hi);
-                lo = _mm_min_ps(lo, _mm_movehl_ps(lo, lo));
-                lo = _mm_min_ss(lo, _mm_shuffle_ps(lo, lo, 1));
-                partial[tid] = _mm_cvtss_f32(lo);
-            }
-            float acc = FLT_MAX;
-            for (int t = 0; t < nthreads; t++) if (partial[t] < acc) acc = partial[t];
-            for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) if (src[i] < acc) acc = src[i];
-            return acc;
-        }
-#endif
-        __m256 v0 = _mm256_loadu_ps(src),      v1 = _mm256_loadu_ps(src + 8);
-        __m256 v2 = _mm256_loadu_ps(src + 16), v3 = _mm256_loadu_ps(src + 24);
-        for (b = 1; b < b32; b++) {
-            Py_ssize_t i = (Py_ssize_t)b * 32;
-            v0 = _mm256_min_ps(v0, _mm256_loadu_ps(src + i));
-            v1 = _mm256_min_ps(v1, _mm256_loadu_ps(src + i +  8));
-            v2 = _mm256_min_ps(v2, _mm256_loadu_ps(src + i + 16));
-            v3 = _mm256_min_ps(v3, _mm256_loadu_ps(src + i + 24));
-        }
-        __m256 vm = _mm256_min_ps(_mm256_min_ps(v0, v1), _mm256_min_ps(v2, v3));
-        __m128 lo = _mm256_castps256_ps128(vm), hi = _mm256_extractf128_ps(vm, 1);
-        lo = _mm_min_ps(lo, hi);
-        lo = _mm_min_ps(lo, _mm_movehl_ps(lo, lo));
-        lo = _mm_min_ss(lo, _mm_shuffle_ps(lo, lo, 1));
-        float acc = _mm_cvtss_f32(lo);
-        for (Py_ssize_t i = (Py_ssize_t)b32 * 32; i < n; i++) if (src[i] < acc) acc = src[i];
-        return acc;
-    }
-#endif
-    float acc = src[0];
-    for (Py_ssize_t i = 1; i < n; i++) if (src[i] < acc) acc = src[i];
-    return acc;
-}
-
-static Py_ssize_t vp_argmax_f32_kernel(const float* VP_RESTRICT src, Py_ssize_t n) {
-    if (n == 0) return -1;
-    /* AVX2 two-phase: find max value, then find first index with that value */
-    float best = vp_max_f32_kernel(src, n);
-    for (Py_ssize_t i = 0; i < n; i++) if (src[i] == best) return i;
-    return 0;
-}
-
-static Py_ssize_t vp_argmin_f32_kernel(const float* VP_RESTRICT src, Py_ssize_t n) {
-    if (n == 0) return -1;
-    float best = vp_min_f32_kernel(src, n);
-    for (Py_ssize_t i = 0; i < n; i++) if (src[i] == best) return i;
-    return 0;
-}
-
-/* Safe softmax over a row of length n — AVX2 vectorized exp */
-static void vp_softmax_row_f32(const float* VP_RESTRICT src,
-                                float*       VP_RESTRICT dst,
-                                Py_ssize_t n) {
-    float m = vp_max_f32_kernel(src, n);
-    float acc = 0.0f;
-    Py_ssize_t i = 0;
-#if VP_AVX2
-    __m256 vm = _mm256_set1_ps(m);
-    /* 4x unrolled exp+accumulate — 4 independent accumulator chains */
-    __m256 va0 = _mm256_setzero_ps(), va1 = _mm256_setzero_ps();
-    __m256 va2 = _mm256_setzero_ps(), va3 = _mm256_setzero_ps();
-    for (; i <= n - 32; i += 32) {
-        __m256 e0 = avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src + i),      vm));
-        __m256 e1 = avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src + i + 8),  vm));
-        __m256 e2 = avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src + i + 16), vm));
-        __m256 e3 = avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src + i + 24), vm));
-        _mm256_storeu_ps(dst + i,      e0); va0 = _mm256_add_ps(va0, e0);
-        _mm256_storeu_ps(dst + i + 8,  e1); va1 = _mm256_add_ps(va1, e1);
-        _mm256_storeu_ps(dst + i + 16, e2); va2 = _mm256_add_ps(va2, e2);
-        _mm256_storeu_ps(dst + i + 24, e3); va3 = _mm256_add_ps(va3, e3);
-    }
-    __m256 vacc = _mm256_add_ps(_mm256_add_ps(va0,va1), _mm256_add_ps(va2,va3));
-    for (; i <= n - 8; i += 8) {
-        __m256 e = avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src + i), vm));
-        _mm256_storeu_ps(dst + i, e);
-        vacc = _mm256_add_ps(vacc, e);
-    }
-    __m128 lo = _mm256_castps256_ps128(vacc);
-    __m128 hi = _mm256_extractf128_ps(vacc, 1);
-    lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
-    acc = _mm_cvtss_f32(lo);
-#endif
-    for (; i < n; i++) { dst[i] = vp_expf(src[i] - m); acc += dst[i]; }
-    float inv_acc = 1.0f / acc;
-    i = 0;
-#if VP_AVX2
-    __m256 vinv = _mm256_set1_ps(inv_acc);
-    for (; i <= n - 32; i += 32) {
-        _mm256_storeu_ps(dst + i,      _mm256_mul_ps(_mm256_loadu_ps(dst + i),      vinv));
-        _mm256_storeu_ps(dst + i + 8,  _mm256_mul_ps(_mm256_loadu_ps(dst + i + 8),  vinv));
-        _mm256_storeu_ps(dst + i + 16, _mm256_mul_ps(_mm256_loadu_ps(dst + i + 16), vinv));
-        _mm256_storeu_ps(dst + i + 24, _mm256_mul_ps(_mm256_loadu_ps(dst + i + 24), vinv));
-    }
-    for (; i <= n - 8; i += 8)
-        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vinv));
-#endif
-    for (; i < n; i++) dst[i] *= inv_acc;
-}
-
-static void vp_log_softmax_row_f32(const float* VP_RESTRICT src,
-                                    float*       VP_RESTRICT dst,
-                                    Py_ssize_t n) {
-    float m = vp_max_f32_kernel(src, n);
-    float acc = 0.0f;
-    Py_ssize_t i = 0;
-#if VP_AVX2
-    __m256 vm = _mm256_set1_ps(m);
-    __m256 va0=_mm256_setzero_ps(), va1=_mm256_setzero_ps();
-    __m256 va2=_mm256_setzero_ps(), va3=_mm256_setzero_ps();
-    for (; i <= n - 32; i += 32) {
-        va0 = _mm256_add_ps(va0, avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src+i),    vm)));
-        va1 = _mm256_add_ps(va1, avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src+i+8),  vm)));
-        va2 = _mm256_add_ps(va2, avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src+i+16), vm)));
-        va3 = _mm256_add_ps(va3, avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src+i+24), vm)));
-    }
-    __m256 vacc = _mm256_add_ps(_mm256_add_ps(va0,va1), _mm256_add_ps(va2,va3));
-    for (; i <= n - 8; i += 8)
-        vacc = _mm256_add_ps(vacc, avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(src+i), vm)));
-    __m128 lo = _mm256_castps256_ps128(vacc);
-    __m128 hi = _mm256_extractf128_ps(vacc, 1);
-    lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
-    acc = _mm_cvtss_f32(lo);
-    i = 0;
-#endif
-    for (; i < n; i++) acc += vp_expf(src[i] - m);
-    float log_sum = m + vp_logf(acc);
-    i = 0;
-#if VP_AVX2
-    __m256 vls = _mm256_set1_ps(log_sum);
-    for (; i <= n - 32; i += 32) {
-        _mm256_storeu_ps(dst+i,    _mm256_sub_ps(_mm256_loadu_ps(src+i),    vls));
-        _mm256_storeu_ps(dst+i+8,  _mm256_sub_ps(_mm256_loadu_ps(src+i+8),  vls));
-        _mm256_storeu_ps(dst+i+16, _mm256_sub_ps(_mm256_loadu_ps(src+i+16), vls));
-        _mm256_storeu_ps(dst+i+24, _mm256_sub_ps(_mm256_loadu_ps(src+i+24), vls));
-    }
-    for (; i <= n - 8; i += 8)
-        _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_loadu_ps(src + i), vls));
-#endif
-    for (; i < n; i++) dst[i] = src[i] - log_sum;
+static PyObject* py_prod_f32(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs != 1) { PyErr_SetString(PyExc_TypeError, "prod_f32(buf)"); return NULL; }
+    PyObject *buf = args[0];
+    if (!PyByteArray_Check(buf)) { PyErr_SetString(PyExc_TypeError, "prod_f32: expected bytearray"); return NULL; }
+    Py_ssize_t n = PyByteArray_GET_SIZE(buf) / (Py_ssize_t)sizeof(float);
+    float r = vp_prod_f32_kernel((const float*)PyByteArray_AS_STRING(buf), n);
+    return PyFloat_FromDouble((double)r);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════
  * MATRIX MULTIPLY — float32  (row-major, C = A*B)
- * Blocking: MC=64, KC=256, NC=512; micro-kernel 8x4 using AVX2 FMA
+ * The kernels are in vp_gemm.h
  * ══════════════════════════════════════════════════════════════════════════════ */
-
-/* ── GEMM tile dimensions ─────────────────────────────────────────────────── *
- * MR×NR = 6×16: 12 YMM accumulators + 2 YMM B + 1 YMM A broadcast = 15 regs
- * (AVX2 has 16 YMM) — dual NR=16 fills both FMA ports every cycle.
- * MC×KC A-panel = 72×256×4 = 72 KB (L2), KC×NC B-panel = 256×128×4 = 128 KB (L2).
- * Both panels are packed → contiguous loads, no TLB thrash.
- * --------------------------------------------------------------------------- */
-#define MC   96
-#define KC  256
-#define NC  256
-#define NC_MAX 512  /* max NC for large-N GEMMs; Bpack buffers sized to this */
-#define MR    6
-#define NR   16   /* 2 AVX2 registers wide */
-/* OMP flop threshold: spawn threads when M*K*N exceeds this value.
- * 32M covers 64×512×512 GEMMs (33.5M flops) while avoiding overhead
- * on tiny backward GEMMs (B×C×H typically < 10M). */
-#define VP_OMP_FLOP_THRESH 33554432LL
 
 /* Post-op codes for fused epilogue (applied after each C micro-tile is written) */
 #define VP_POST_NONE    0
@@ -1372,599 +499,44 @@ static void vp_log_softmax_row_f32(const float* VP_RESTRICT src,
 #define VP_POST_SIGMOID 4
 #define VP_POST_TANH    5
 
-/* ── AVX-512F micro-kernel: 6×32 (6 rows × 32 floats using ZMM registers) ─── *
- * Each ZMM register holds 16 floats — NR512=32 uses 2 ZMM per row = 12 zmm acc
- * + 4 zmm B-loads + 1 zmm broadcast = 17 of 32 ZMM registers.
- * Throughput: 2 FMA512 ops/cycle × 16 floats = 32 FLOPs/cycle (vs 16 for AVX2).
- * ─────────────────────────────────────────────────────────────────────────── */
-#if VP_AVX512F
-
-#define NR512 32
-
-static void micro_kernel_avx512(
-    int mr, int kc,
-    const float* VP_RESTRICT Ap,
-    const float* VP_RESTRICT Bp,
-    float*       VP_RESTRICT C,
-    int ldc)
-{
-    __m512 c00=_mm512_setzero_ps(), c01=_mm512_setzero_ps();
-    __m512 c10=_mm512_setzero_ps(), c11=_mm512_setzero_ps();
-    __m512 c20=_mm512_setzero_ps(), c21=_mm512_setzero_ps();
-    __m512 c30=_mm512_setzero_ps(), c31=_mm512_setzero_ps();
-    __m512 c40=_mm512_setzero_ps(), c41=_mm512_setzero_ps();
-    __m512 c50=_mm512_setzero_ps(), c51=_mm512_setzero_ps();
-
-    int p = 0;
-    for (; p <= kc - 4; p += 4) {
-        __m512 b00 = _mm512_loadu_ps(Bp + (p+0)*NR512),      b01 = _mm512_loadu_ps(Bp + (p+0)*NR512 + 16);
-        __m512 b10 = _mm512_loadu_ps(Bp + (p+1)*NR512),      b11 = _mm512_loadu_ps(Bp + (p+1)*NR512 + 16);
-        __m512 b20 = _mm512_loadu_ps(Bp + (p+2)*NR512),      b21 = _mm512_loadu_ps(Bp + (p+2)*NR512 + 16);
-        __m512 b30 = _mm512_loadu_ps(Bp + (p+3)*NR512),      b31 = _mm512_loadu_ps(Bp + (p+3)*NR512 + 16);
-        __m512 a0, a1, a2, a3;
-#define FMA512K4(row) \
-        a0 = _mm512_set1_ps(Ap[row*kc+p]); a1 = _mm512_set1_ps(Ap[row*kc+p+1]); \
-        a2 = _mm512_set1_ps(Ap[row*kc+p+2]); a3 = _mm512_set1_ps(Ap[row*kc+p+3]); \
-        c##row##0 = _mm512_fmadd_ps(a0,b00,_mm512_fmadd_ps(a1,b10,_mm512_fmadd_ps(a2,b20,_mm512_fmadd_ps(a3,b30,c##row##0)))); \
-        c##row##1 = _mm512_fmadd_ps(a0,b01,_mm512_fmadd_ps(a1,b11,_mm512_fmadd_ps(a2,b21,_mm512_fmadd_ps(a3,b31,c##row##1))));
-                   FMA512K4(0)
-        if (mr>1){ FMA512K4(1) }
-        if (mr>2){ FMA512K4(2) }
-        if (mr>3){ FMA512K4(3) }
-        if (mr>4){ FMA512K4(4) }
-        if (mr>5){ FMA512K4(5) }
-#undef FMA512K4
-    }
-    for (; p < kc; p++) {
-        __m512 b0 = _mm512_loadu_ps(Bp + p*NR512);
-        __m512 b1 = _mm512_loadu_ps(Bp + p*NR512 + 16);
-        __m512 a;
-        a = _mm512_set1_ps(Ap[0*kc + p]);
-        c00 = _mm512_fmadd_ps(a, b0, c00); c01 = _mm512_fmadd_ps(a, b1, c01);
-        if (mr > 1) { a = _mm512_set1_ps(Ap[1*kc+p]);
-        c10 = _mm512_fmadd_ps(a, b0, c10); c11 = _mm512_fmadd_ps(a, b1, c11); }
-        if (mr > 2) { a = _mm512_set1_ps(Ap[2*kc+p]);
-        c20 = _mm512_fmadd_ps(a, b0, c20); c21 = _mm512_fmadd_ps(a, b1, c21); }
-        if (mr > 3) { a = _mm512_set1_ps(Ap[3*kc+p]);
-        c30 = _mm512_fmadd_ps(a, b0, c30); c31 = _mm512_fmadd_ps(a, b1, c31); }
-        if (mr > 4) { a = _mm512_set1_ps(Ap[4*kc+p]);
-        c40 = _mm512_fmadd_ps(a, b0, c40); c41 = _mm512_fmadd_ps(a, b1, c41); }
-        if (mr > 5) { a = _mm512_set1_ps(Ap[5*kc+p]);
-        c50 = _mm512_fmadd_ps(a, b0, c50); c51 = _mm512_fmadd_ps(a, b1, c51); }
-    }
-    /* Accumulate into C */
-    __m512 t;
-    t = _mm512_loadu_ps(C + 0*ldc);    _mm512_storeu_ps(C + 0*ldc,    _mm512_add_ps(t,c00));
-    t = _mm512_loadu_ps(C + 0*ldc+16); _mm512_storeu_ps(C + 0*ldc+16, _mm512_add_ps(t,c01));
-    if (mr>1){
-    t = _mm512_loadu_ps(C + 1*ldc);    _mm512_storeu_ps(C + 1*ldc,    _mm512_add_ps(t,c10));
-    t = _mm512_loadu_ps(C + 1*ldc+16); _mm512_storeu_ps(C + 1*ldc+16, _mm512_add_ps(t,c11)); }
-    if (mr>2){
-    t = _mm512_loadu_ps(C + 2*ldc);    _mm512_storeu_ps(C + 2*ldc,    _mm512_add_ps(t,c20));
-    t = _mm512_loadu_ps(C + 2*ldc+16); _mm512_storeu_ps(C + 2*ldc+16, _mm512_add_ps(t,c21)); }
-    if (mr>3){
-    t = _mm512_loadu_ps(C + 3*ldc);    _mm512_storeu_ps(C + 3*ldc,    _mm512_add_ps(t,c30));
-    t = _mm512_loadu_ps(C + 3*ldc+16); _mm512_storeu_ps(C + 3*ldc+16, _mm512_add_ps(t,c31)); }
-    if (mr>4){
-    t = _mm512_loadu_ps(C + 4*ldc);    _mm512_storeu_ps(C + 4*ldc,    _mm512_add_ps(t,c40));
-    t = _mm512_loadu_ps(C + 4*ldc+16); _mm512_storeu_ps(C + 4*ldc+16, _mm512_add_ps(t,c41)); }
-    if (mr>5){
-    t = _mm512_loadu_ps(C + 5*ldc);    _mm512_storeu_ps(C + 5*ldc,    _mm512_add_ps(t,c50));
-    t = _mm512_loadu_ps(C + 5*ldc+16); _mm512_storeu_ps(C + 5*ldc+16, _mm512_add_ps(t,c51)); }
-}
-
-/* AVX-512 tiled GEMM: same blocking structure as AVX2 but NR=32 */
-static void vp_matmul_f32_avx512(
-    const float* A, const float* B, float* C,
-    int M, int K, int N, int post_op)
-{
-    memset(C, 0, (size_t)M * N * sizeof(float));
-    for (int ic = 0; ic < M; ic += MC) {
-        int mc = (ic + MC <= M) ? MC : (M - ic);
-    for (int jc = 0; jc < N; jc += NR512) {
-        int nc = (jc + NR512 <= N) ? NR512 : (N - jc);
-    for (int pc = 0; pc < K; pc += KC) {
-        int kc = (pc + KC <= K) ? KC : (K - pc);
-        /* Pack A panel: mc×kc */
-        float Apack[MC * KC];
-        for (int i = 0; i < mc; i++)
-            for (int p = 0; p < kc; p++)
-                Apack[i*kc + p] = A[(ic+i)*K + pc+p];
-        /* Pack B panel: kc×nc (zero-padded to NR512 columns) */
-        float Bpack[KC * NR512];
-        memset(Bpack, 0, sizeof(Bpack));
-        for (int p = 0; p < kc; p++)
-            for (int j = 0; j < nc; j++)
-                Bpack[p*NR512 + j] = B[(pc+p)*N + jc+j];
-        /* Micro-kernel loop */
-        for (int ir = 0; ir < mc; ir += MR) {
-            int mr = (ir + MR <= mc) ? MR : (mc - ir);
-            micro_kernel_avx512(mr, kc,
-                Apack + ir*kc, Bpack,
-                C + (ic+ir)*N + jc, N);
-        }
-    }}}
-    /* Post-op activation (applied to full output) */
-    if (post_op != VP_POST_NONE) {
-        int total = M * N;
-        if (post_op == VP_POST_RELU) {
-            __m512 zero = _mm512_setzero_ps();
-            int i = 0;
-            for (; i <= total - 16; i += 16)
-                _mm512_storeu_ps(C+i, _mm512_max_ps(zero, _mm512_loadu_ps(C+i)));
-            for (; i < total; i++) C[i] = C[i] > 0.0f ? C[i] : 0.0f;
-        }
+/* Activation applied in place to a finished product */
+static __m256 _ep_apply(__m256 v, int post_op) {
+    switch (post_op) {
+        case VP_POST_RELU:    return vpm_relu(v);
+        case VP_POST_GELU:    return vpm_gelu(v);
+        case VP_POST_SILU:    return vpm_silu(v);
+        case VP_POST_SIGMOID: return vpm_sigmoid(v);
+        case VP_POST_TANH:    return vpm_tanh(v);
+        default:              return v;
     }
 }
-
-#endif /* VP_AVX512F */
-
-#if VP_AVX2
-
-/* Packed micro-kernel: C[mr×16] += Apack[mr×kc] * Bpack[kc×16]
- * Apack row-major [mr×kc], Bpack row-major [kc×16].
- * Both are contiguous — no stride arithmetic inside the hot loop.          */
-static void micro_kernel_MRxNR(
-    int mr, int kc,
-    const float* VP_RESTRICT Ap,   /* packed A panel, mr rows × kc cols     */
-    const float* VP_RESTRICT Bp,   /* packed B panel, kc rows × NR cols     */
-    float*       VP_RESTRICT C,    /* output, row-major, stride ldc         */
-    int ldc)
-{
-    /* 12 accumulator registers (6 rows × 2 AVX2 columns) */
-    __m256 c00=_mm256_setzero_ps(), c01=_mm256_setzero_ps();
-    __m256 c10=_mm256_setzero_ps(), c11=_mm256_setzero_ps();
-    __m256 c20=_mm256_setzero_ps(), c21=_mm256_setzero_ps();
-    __m256 c30=_mm256_setzero_ps(), c31=_mm256_setzero_ps();
-    __m256 c40=_mm256_setzero_ps(), c41=_mm256_setzero_ps();
-    __m256 c50=_mm256_setzero_ps(), c51=_mm256_setzero_ps();
-
-    /* Unroll K by 4: 4 independent B-load chains hide FMA latency (4 cycles).
-     * Each unroll step issues 2 loads + 12 FMAs, filling both FMA ports. */
-    int p = 0;
-    for (; p <= kc - 4; p += 4) {
-        __m256 b00 = _mm256_loadu_ps(Bp + (p+0)*NR),   b01 = _mm256_loadu_ps(Bp + (p+0)*NR + 8);
-        __m256 b10 = _mm256_loadu_ps(Bp + (p+1)*NR),   b11 = _mm256_loadu_ps(Bp + (p+1)*NR + 8);
-        __m256 b20 = _mm256_loadu_ps(Bp + (p+2)*NR),   b21 = _mm256_loadu_ps(Bp + (p+2)*NR + 8);
-        __m256 b30 = _mm256_loadu_ps(Bp + (p+3)*NR),   b31 = _mm256_loadu_ps(Bp + (p+3)*NR + 8);
-        __m256 a0, a1, a2, a3;
-#define FMAK4(row) \
-        a0 = _mm256_set1_ps(Ap[row*kc+p]); a1 = _mm256_set1_ps(Ap[row*kc+p+1]); \
-        a2 = _mm256_set1_ps(Ap[row*kc+p+2]); a3 = _mm256_set1_ps(Ap[row*kc+p+3]); \
-        c##row##0 = _mm256_fmadd_ps(a0,b00,_mm256_fmadd_ps(a1,b10,_mm256_fmadd_ps(a2,b20,_mm256_fmadd_ps(a3,b30,c##row##0)))); \
-        c##row##1 = _mm256_fmadd_ps(a0,b01,_mm256_fmadd_ps(a1,b11,_mm256_fmadd_ps(a2,b21,_mm256_fmadd_ps(a3,b31,c##row##1))));
-                   FMAK4(0)
-        if (mr>1){ FMAK4(1) }
-        if (mr>2){ FMAK4(2) }
-        if (mr>3){ FMAK4(3) }
-        if (mr>4){ FMAK4(4) }
-        if (mr>5){ FMAK4(5) }
-#undef FMAK4
-    }
-    for (; p < kc; p++) {
-        __m256 b0 = _mm256_loadu_ps(Bp + p*NR);
-        __m256 b1 = _mm256_loadu_ps(Bp + p*NR + 8);
-        __m256 a;
-        a = _mm256_set1_ps(Ap[0*kc + p]);
-        c00 = _mm256_fmadd_ps(a, b0, c00); c01 = _mm256_fmadd_ps(a, b1, c01);
-        if (mr > 1) {
-        a = _mm256_set1_ps(Ap[1*kc + p]);
-        c10 = _mm256_fmadd_ps(a, b0, c10); c11 = _mm256_fmadd_ps(a, b1, c11); }
-        if (mr > 2) {
-        a = _mm256_set1_ps(Ap[2*kc + p]);
-        c20 = _mm256_fmadd_ps(a, b0, c20); c21 = _mm256_fmadd_ps(a, b1, c21); }
-        if (mr > 3) {
-        a = _mm256_set1_ps(Ap[3*kc + p]);
-        c30 = _mm256_fmadd_ps(a, b0, c30); c31 = _mm256_fmadd_ps(a, b1, c31); }
-        if (mr > 4) {
-        a = _mm256_set1_ps(Ap[4*kc + p]);
-        c40 = _mm256_fmadd_ps(a, b0, c40); c41 = _mm256_fmadd_ps(a, b1, c41); }
-        if (mr > 5) {
-        a = _mm256_set1_ps(Ap[5*kc + p]);
-        c50 = _mm256_fmadd_ps(a, b0, c50); c51 = _mm256_fmadd_ps(a, b1, c51); }
-    }
-    /* Accumulate into C (add, not overwrite — called per KC panel) */
-    __m256 t;
-    t = _mm256_loadu_ps(C + 0*ldc);     _mm256_storeu_ps(C + 0*ldc,     _mm256_add_ps(t,c00));
-    t = _mm256_loadu_ps(C + 0*ldc+8);   _mm256_storeu_ps(C + 0*ldc+8,   _mm256_add_ps(t,c01));
-    if (mr > 1) {
-    t = _mm256_loadu_ps(C + 1*ldc);     _mm256_storeu_ps(C + 1*ldc,     _mm256_add_ps(t,c10));
-    t = _mm256_loadu_ps(C + 1*ldc+8);   _mm256_storeu_ps(C + 1*ldc+8,   _mm256_add_ps(t,c11)); }
-    if (mr > 2) {
-    t = _mm256_loadu_ps(C + 2*ldc);     _mm256_storeu_ps(C + 2*ldc,     _mm256_add_ps(t,c20));
-    t = _mm256_loadu_ps(C + 2*ldc+8);   _mm256_storeu_ps(C + 2*ldc+8,   _mm256_add_ps(t,c21)); }
-    if (mr > 3) {
-    t = _mm256_loadu_ps(C + 3*ldc);     _mm256_storeu_ps(C + 3*ldc,     _mm256_add_ps(t,c30));
-    t = _mm256_loadu_ps(C + 3*ldc+8);   _mm256_storeu_ps(C + 3*ldc+8,   _mm256_add_ps(t,c31)); }
-    if (mr > 4) {
-    t = _mm256_loadu_ps(C + 4*ldc);     _mm256_storeu_ps(C + 4*ldc,     _mm256_add_ps(t,c40));
-    t = _mm256_loadu_ps(C + 4*ldc+8);   _mm256_storeu_ps(C + 4*ldc+8,   _mm256_add_ps(t,c41)); }
-    if (mr > 5) {
-    t = _mm256_loadu_ps(C + 5*ldc);     _mm256_storeu_ps(C + 5*ldc,     _mm256_add_ps(t,c50));
-    t = _mm256_loadu_ps(C + 5*ldc+8);   _mm256_storeu_ps(C + 5*ldc+8,   _mm256_add_ps(t,c51)); }
-}
-
-/* Specialized no-branch full-tile kernel: mr==MR(6), nr==NR(16).
- * Loads B once per k step into two YMM registers shared across all 6 rows.
- * K unrolled by 4 (matches FMA latency=4 on Intel); no runtime branches. */
-__forceinline static void micro_kernel_6x16_full(
-    int kc,
-    const float* VP_RESTRICT Ap,
-    const float* VP_RESTRICT Bp,
-    float*       VP_RESTRICT C,
-    int ldc)
-{
-    __m256 c00=_mm256_setzero_ps(), c01=_mm256_setzero_ps();
-    __m256 c10=_mm256_setzero_ps(), c11=_mm256_setzero_ps();
-    __m256 c20=_mm256_setzero_ps(), c21=_mm256_setzero_ps();
-    __m256 c30=_mm256_setzero_ps(), c31=_mm256_setzero_ps();
-    __m256 c40=_mm256_setzero_ps(), c41=_mm256_setzero_ps();
-    __m256 c50=_mm256_setzero_ps(), c51=_mm256_setzero_ps();
-
-/* Load B[k] once, then FMA across all 6 rows — avoids reloading B per row. */
-#define STEP(k) \
-    { __m256 _b0 = _mm256_loadu_ps(Bp+(k)*NR); \
-      __m256 _b1 = _mm256_loadu_ps(Bp+(k)*NR+8); \
-      c00=_mm256_fmadd_ps(_mm256_set1_ps(Ap[0*kc+(k)]),_b0,c00); c01=_mm256_fmadd_ps(_mm256_set1_ps(Ap[0*kc+(k)]),_b1,c01); \
-      c10=_mm256_fmadd_ps(_mm256_set1_ps(Ap[1*kc+(k)]),_b0,c10); c11=_mm256_fmadd_ps(_mm256_set1_ps(Ap[1*kc+(k)]),_b1,c11); \
-      c20=_mm256_fmadd_ps(_mm256_set1_ps(Ap[2*kc+(k)]),_b0,c20); c21=_mm256_fmadd_ps(_mm256_set1_ps(Ap[2*kc+(k)]),_b1,c21); \
-      c30=_mm256_fmadd_ps(_mm256_set1_ps(Ap[3*kc+(k)]),_b0,c30); c31=_mm256_fmadd_ps(_mm256_set1_ps(Ap[3*kc+(k)]),_b1,c31); \
-      c40=_mm256_fmadd_ps(_mm256_set1_ps(Ap[4*kc+(k)]),_b0,c40); c41=_mm256_fmadd_ps(_mm256_set1_ps(Ap[4*kc+(k)]),_b1,c41); \
-      c50=_mm256_fmadd_ps(_mm256_set1_ps(Ap[5*kc+(k)]),_b0,c50); c51=_mm256_fmadd_ps(_mm256_set1_ps(Ap[5*kc+(k)]),_b1,c51); }
-
-    int p = 0;
-    for (; p <= kc - 4; p += 4) { STEP(p) STEP(p+1) STEP(p+2) STEP(p+3) }
-    for (; p < kc; p++)          { STEP(p) }
-#undef STEP
-
-    _mm256_storeu_ps(C+0*ldc,   _mm256_add_ps(_mm256_loadu_ps(C+0*ldc),   c00));
-    _mm256_storeu_ps(C+0*ldc+8, _mm256_add_ps(_mm256_loadu_ps(C+0*ldc+8), c01));
-    _mm256_storeu_ps(C+1*ldc,   _mm256_add_ps(_mm256_loadu_ps(C+1*ldc),   c10));
-    _mm256_storeu_ps(C+1*ldc+8, _mm256_add_ps(_mm256_loadu_ps(C+1*ldc+8), c11));
-    _mm256_storeu_ps(C+2*ldc,   _mm256_add_ps(_mm256_loadu_ps(C+2*ldc),   c20));
-    _mm256_storeu_ps(C+2*ldc+8, _mm256_add_ps(_mm256_loadu_ps(C+2*ldc+8), c21));
-    _mm256_storeu_ps(C+3*ldc,   _mm256_add_ps(_mm256_loadu_ps(C+3*ldc),   c30));
-    _mm256_storeu_ps(C+3*ldc+8, _mm256_add_ps(_mm256_loadu_ps(C+3*ldc+8), c31));
-    _mm256_storeu_ps(C+4*ldc,   _mm256_add_ps(_mm256_loadu_ps(C+4*ldc),   c40));
-    _mm256_storeu_ps(C+4*ldc+8, _mm256_add_ps(_mm256_loadu_ps(C+4*ldc+8), c41));
-    _mm256_storeu_ps(C+5*ldc,   _mm256_add_ps(_mm256_loadu_ps(C+5*ldc),   c50));
-    _mm256_storeu_ps(C+5*ldc+8, _mm256_add_ps(_mm256_loadu_ps(C+5*ldc+8), c51));
-}
-
-/* ── Epilogue: apply post-op in-place to a row of C of length nc ──────────── *
- * Called once per micro-panel row ONLY on the final KC-panel pass (pc+kc==K). *
- * Data is still hot in L2/L3 cache — avoids a full second pass through C.    */
-#if VP_AVX2
-__forceinline static __m256 _ep_gelu8(__m256 x) {
-    /* GELU: x*0.5*(1+erf(x/sqrt(2))) via A&S 7.1.26 poly */
-    const __m256 kInvSqrt2 = _mm256_set1_ps(0.7071067811865476f);
-    const __m256 kA1 = _mm256_set1_ps( 0.254829592f);
-    const __m256 kA2 = _mm256_set1_ps(-0.284496736f);
-    const __m256 kA3 = _mm256_set1_ps( 1.421413741f);
-    const __m256 kA4 = _mm256_set1_ps(-1.453152027f);
-    const __m256 kA5 = _mm256_set1_ps( 1.061405429f);
-    const __m256 kP  = _mm256_set1_ps( 0.3275911f);
-    const __m256 one = _mm256_set1_ps(1.f);
-    const __m256 half= _mm256_set1_ps(0.5f);
-    __m256 ax = _mm256_andnot_ps(_mm256_set1_ps(-0.f), x); /* abs(x) */
-    __m256 t  = _mm256_div_ps(one, _mm256_fmadd_ps(kP, ax, one));
-    __m256 p  = _mm256_fmadd_ps(kA5, t, kA4);
-    p = _mm256_fmadd_ps(p, t, kA3);
-    p = _mm256_fmadd_ps(p, t, kA2);
-    p = _mm256_fmadd_ps(p, t, kA1);
-    /* erf approximation: sign(x) * (1 - poly*exp(-x^2)) */
-    __m256 xn = _mm256_mul_ps(_mm256_mul_ps(x, kInvSqrt2),
-                               _mm256_mul_ps(_mm256_mul_ps(x, kInvSqrt2), _mm256_set1_ps(-1.f)));
-    /* use exp approximation: 2^(x/ln2) ≈ exp(x); for small |x| use direct series */
-    /* Simplified: use the same poly * exp(-t^2) but skip full exp — approximate */
-    /* Full GELU: x * 0.5 * (1 + erf(x/sqrt2)); erf uses p*exp(-ax^2) formula */
-    __m256 neg_ax2 = _mm256_mul_ps(_mm256_mul_ps(ax,ax), _mm256_set1_ps(-1.f));
-    /* exp(-ax^2) via fast exp: clamp exponent to avoid overflow */
-    neg_ax2 = _mm256_max_ps(neg_ax2, _mm256_set1_ps(-87.f));
-    /* Fast exp via bit trick: 2^(x/ln2) */
-    __m256 e = _mm256_mul_ps(neg_ax2, _mm256_set1_ps(1.4426950408f)); /* x/ln2 */
-    __m256i ei = _mm256_cvtps_epi32(_mm256_add_ps(e, _mm256_set1_ps(127.f)));
-    ei = _mm256_slli_epi32(ei, 23);
-    __m256 exp_val = _mm256_castsi256_ps(ei);
-    __m256 sign = _mm256_and_ps(x, _mm256_set1_ps(-0.f)); /* sign bit of x */
-    __m256 erf_val = _mm256_or_ps(sign,
-        _mm256_sub_ps(one, _mm256_mul_ps(p, exp_val)));
-    return _mm256_mul_ps(x, _mm256_mul_ps(half, _mm256_add_ps(one, erf_val)));
-}
-__forceinline static __m256 _ep_sigmoid8(__m256 x) {
-    /* sigmoid(x) = 1/(1+exp(-x)) — fast exp approximation */
-    __m256 neg_x = _mm256_sub_ps(_mm256_setzero_ps(), x);
-    neg_x = _mm256_max_ps(neg_x, _mm256_set1_ps(-87.f));
-    __m256 e = _mm256_mul_ps(neg_x, _mm256_set1_ps(1.4426950408f));
-    __m256i ei = _mm256_cvtps_epi32(_mm256_add_ps(e, _mm256_set1_ps(127.f)));
-    ei = _mm256_slli_epi32(ei, 23);
-    __m256 exp_val = _mm256_castsi256_ps(ei);
-    return _mm256_div_ps(_mm256_set1_ps(1.f),
-                         _mm256_add_ps(_mm256_set1_ps(1.f), exp_val));
-}
-__forceinline static __m256 _ep_tanh8(__m256 x) {
-    /* tanh(x) = (exp(2x)-1)/(exp(2x)+1); clamp |x| to 15 */
-    x = _mm256_max_ps(_mm256_set1_ps(-15.f), _mm256_min_ps(x, _mm256_set1_ps(15.f)));
-    __m256 x2 = _mm256_add_ps(x, x);
-    x2 = _mm256_max_ps(x2, _mm256_set1_ps(-87.f));
-    __m256 e = _mm256_mul_ps(x2, _mm256_set1_ps(1.4426950408f));
-    __m256i ei = _mm256_cvtps_epi32(_mm256_add_ps(e, _mm256_set1_ps(127.f)));
-    ei = _mm256_slli_epi32(ei, 23);
-    __m256 exp2x = _mm256_castsi256_ps(ei);
-    return _mm256_div_ps(_mm256_sub_ps(exp2x, _mm256_set1_ps(1.f)),
-                         _mm256_add_ps(exp2x, _mm256_set1_ps(1.f)));
-}
-__forceinline static __m256 _ep_silu8(__m256 x) {
-    /* silu(x) = x * sigmoid(x) */
-    return _mm256_mul_ps(x, _ep_sigmoid8(x));
-}
-
-/* Apply post-op to nc floats at ptr (nc <= NR, all in cache). */
-static void _apply_epilogue(float* VP_RESTRICT ptr, int nc, int post_op) {
+static void _apply_epilogue(float* VP_RESTRICT ptr, Py_ssize_t nc, int post_op) {
+    Py_ssize_t j = 0;
     if (post_op == VP_POST_NONE) return;
-    int j = 0;
-    for (; j + 8 <= nc; j += 8) {
-        __m256 v = _mm256_loadu_ps(ptr + j);
-        switch (post_op) {
-            case VP_POST_RELU:    v = _mm256_max_ps(v, _mm256_setzero_ps()); break;
-            case VP_POST_GELU:    v = _ep_gelu8(v);    break;
-            case VP_POST_SILU:    v = _ep_silu8(v);    break;
-            case VP_POST_SIGMOID: v = _ep_sigmoid8(v); break;
-            case VP_POST_TANH:    v = _ep_tanh8(v);    break;
-        }
-        _mm256_storeu_ps(ptr + j, v);
-    }
-    for (; j < nc; j++) {
-        float v = ptr[j];
-        switch (post_op) {
-            case VP_POST_RELU:    v = v > 0.f ? v : 0.f; break;
-            case VP_POST_GELU:    { float t=v*0.7071067811865476f; v=v*0.5f*(1.f+tanhf(t*(1.f+0.044715f*t*t))); } break;
-            case VP_POST_SILU:    v = v / (1.f + expf(-v)); break;
-            case VP_POST_SIGMOID: v = 1.f / (1.f + expf(-v)); break;
-            case VP_POST_TANH:    v = tanhf(v); break;
-        }
-        ptr[j] = v;
+    for (; j + 8 <= nc; j += 8) _mm256_storeu_ps(ptr + j, _ep_apply(_mm256_loadu_ps(ptr + j), post_op));
+    if (j < nc) {
+        __m256i m = vpm_tail_mask((int)(nc - j));
+        _mm256_maskstore_ps(ptr + j, m, _ep_apply(_mm256_maskload_ps(ptr + j, m), post_op));
     }
 }
-#endif /* VP_AVX2 (epilogue helpers) */
-
-/* Pack a KC×NC slice of B into contiguous [kc×NR] micro-panels */
-static void pack_B(
-    const float* VP_RESTRICT B, int K, int N,
-    int pc, int kc, int jc, int nc,
-    float* VP_RESTRICT Bpack)
-{
-    /* Bpack layout: [nc/NR panels][kc rows][NR cols] */
-    for (int jr = 0; jr < nc; jr += NR) {
-        int nr = (jr + NR <= nc) ? NR : (nc - jr);
-        float* dst = Bpack + (jr/NR) * (kc * NR);
-        for (int p = 0; p < kc; p++) {
-            const float* src = B + (pc+p)*N + (jc+jr);
-            if (nr == NR) {
-                memcpy(dst + p*NR, src, NR * sizeof(float));
-            } else {
-                memcpy(dst + p*NR, src, nr * sizeof(float));
-                memset(dst + p*NR + nr, 0, (NR-nr) * sizeof(float));
-            }
-        }
+/* C[M,N] = A[M,K] B[K,N], then post_op; see vp_gemm.h */
+static void vp_matmul_f32_dispatch(const float* A, const float* B, float* C, int M, int K, int N, int post_op) {
+    if (!vpg_gemm_f(A, K, 1, B, N, 1, C, M, K, N, vp_pool_size())) {       /* no memory for the packed operand */
+        Py_ssize_t i, p, j; memset(C, 0, (size_t)M * N * sizeof(float));
+        for (i = 0; i < M; i++) for (p = 0; p < K; p++) { const float a = A[i*K + p]; for (j = 0; j < N; j++) C[i*N + j] += a * B[p*N + j]; }
     }
-}
-
-/* Pack an MC×KC slice of A into contiguous [MR×kc] micro-panels */
-static void pack_A(
-    const float* VP_RESTRICT A, int K,
-    int ic, int mc, int pc, int kc,
-    float* VP_RESTRICT Apack)
-{
-    /* Apack layout: [mc/MR panels][MR rows][kc cols], row-major within panel */
-    for (int ir = 0; ir < mc; ir += MR) {
-        int mr = (ir + MR <= mc) ? MR : (mc - ir);
-        float* dst = Apack + (ir/MR) * (MR * kc);
-        for (int i = 0; i < mr; i++) {
-            memcpy(dst + i*kc, A + (ic+ir+i)*K + pc, kc * sizeof(float));
-        }
-        /* Zero-pad tail rows to MR */
-        for (int i = mr; i < MR; i++)
-            memset(dst + i*kc, 0, kc * sizeof(float));
-    }
-}
-
-/* Persistent per-thread pack buffers — allocated once on first parallel GEMM, never freed.
- * Indexed by omp_get_thread_num(), sized for up to 64 threads.
- * This avoids per-call aligned-alloc overhead that otherwise dominates large GEMM timing. */
-#ifdef _OPENMP
-#define VP_MAX_THREADS 64
-static float* _g_Bpack[VP_MAX_THREADS];  /* KC*NC floats per thread */
-static float* _g_Apack[VP_MAX_THREADS];  /* MC*KC floats per thread */
-static int    _g_packs_init = 0;
-
-static void _ensure_pack_bufs(int max_t) {
-    /* Called once from the serial region before the OMP parallel for.
-     * Allocates any missing slots; already-allocated ones are reused. */
-    int t;
-    for (t = 0; t < max_t && t < VP_MAX_THREADS; t++) {
-        if (!_g_Bpack[t])
-            _g_Bpack[t] = (float*)vp_aligned_alloc(64, (size_t)KC * NC_MAX * sizeof(float));
-        if (!_g_Apack[t])
-            _g_Apack[t] = (float*)vp_aligned_alloc(64, (size_t)MC * KC * sizeof(float));
-    }
-    _g_packs_init = 1;
-}
-#endif
-
-/* Packed tiled GEMM: C[M,N] = A[M,K] * B[K,N] with optional fused epilogue.
- * post_op: VP_POST_* constant — activation applied to each C tile on the
- * final KC-panel pass while data is still in L2 cache.                      */
-static void vp_matmul_f32_avx2(
-    const float* A, const float* B, float* C,
-    int M, int K, int N, int post_op)
-{
-    memset(C, 0, (size_t)M * N * sizeof(float));
-
-#ifdef _OPENMP
-    {
-    /* Adaptive NC: halve the tile width when M is small so nj doubles, giving
-     * more tiles for the scheduler and enabling parallelism even at M=64. */
-    /* Adaptive tile width: wider panels for large N (better B reuse in L3),
-     * narrower when M is small (more tiles → more thread parallelism). */
-    int nc_tile = (N >= 2048 && M >= MC) ? NC_MAX
-                : (M <= MC)              ? (NC / 2)
-                :                          NC;
-    if (nc_tile < NR) nc_tile = NR;  /* must be at least one NR-panel wide */
-    int ni = (M + MC - 1) / MC;
-    int nj = (N + nc_tile - 1) / nc_tile;
-    int ntiles = ni * nj;
-    /* Only spawn threads when flops justify wakeup overhead */
-    long long _flops = (long long)M * K * N;
-    /* Parallelise only when there are enough tiles to keep threads busy.
-     * ntiles < 4 means at most 3 threads can work — not worth wakeup cost. */
-    int max_t = (_flops >= VP_OMP_FLOP_THRESH && ntiles >= 4) ? omp_get_max_threads() : 1;
-    if (max_t > VP_MAX_THREADS) max_t = VP_MAX_THREADS;
-    /* Ensure persistent buffers exist (no-op after first call per thread count) */
-    _ensure_pack_bufs(max_t);
-    int tile_i;
-    /* Cap threads to tile count — no point waking more threads than there is work */
-    if (max_t > ntiles) max_t = ntiles;
-    VP_PRAGMA(omp parallel for schedule(static) num_threads(max_t) if(max_t > 1))
-    for (tile_i = 0; tile_i < ntiles; tile_i++) {
-        int tid = omp_get_thread_num();
-        int ic = (tile_i / nj) * MC;
-        int jc = (tile_i % nj) * nc_tile;
-        int mc = (ic + MC <= M) ? MC : (M - ic);
-        int nc = (jc + nc_tile <= N) ? nc_tile : (N - jc);
-        float* Bpack = _g_Bpack[tid];
-        float* Apack = _g_Apack[tid];
-        if (!Bpack || !Apack) continue;
-#else
-    for (int ic = 0; ic < M; ic += MC) {
-        int mc = (ic + MC <= M) ? MC : (M - ic);
-    for (int jc = 0; jc < N; jc += NC) {
-        int nc = (jc + NC <= N) ? NC : (N - jc);
-        float* Bpack = (float*)vp_aligned_alloc(64, (size_t)KC * NC * sizeof(float));
-        float* Apack = (float*)vp_aligned_alloc(64, (size_t)MC * KC * sizeof(float));
-        if (!Bpack || !Apack) {
-            if (Bpack) vp_aligned_free(Bpack);
-            if (Apack) vp_aligned_free(Apack);
-            continue;
-        }
-#endif
-
-        for (int pc = 0; pc < K; pc += KC) {
-            int kc = (pc + KC <= K) ? KC : (K - pc);
-            int is_last_kc = (pc + kc >= K);
-            pack_B(B, K, N, pc, kc, jc, nc, Bpack);
-            pack_A(A, K, ic, mc, pc, kc, Apack);
-
-            for (int ir = 0; ir < mc; ir += MR) {
-                int mr = (ir + MR <= mc) ? MR : (mc - ir);
-                const float* Ap = Apack + (ir/MR) * (MR * kc);
-
-                for (int jr = 0; jr < nc; jr += NR) {
-                    int nr = (jr + NR <= nc) ? NR : (nc - jr);
-                    const float* Bp = Bpack + (jr/NR) * (kc * NR);
-                    float* Crow = C + (ic+ir)*N + (jc+jr);
-
-                    if (nr == NR) {
-                        if (mr == MR)
-                            micro_kernel_6x16_full(kc, Ap, Bp, Crow, N);
-                        else
-                            micro_kernel_MRxNR(mr, kc, Ap, Bp, Crow, N);
-                    } else {
-                        for (int i2 = 0; i2 < mr; i2++)
-                        for (int j2 = 0; j2 < nr; j2++) {
-                            float acc = 0.f;
-                            for (int p = 0; p < kc; p++)
-                                acc += Ap[i2*kc + p] * Bp[p*NR + j2];
-                            C[(ic+ir+i2)*N + (jc+jr+j2)] += acc;
-                        }
-                    }
-                    /* Epilogue: apply activation to this tile while still in cache */
-                    if (is_last_kc && post_op != VP_POST_NONE) {
-                        for (int i2 = 0; i2 < mr; i2++)
-                            _apply_epilogue(C + (ic+ir+i2)*N + (jc+jr), nr, post_op);
-                    }
-                }
-            }
-        }
-
-#ifndef _OPENMP
-        vp_aligned_free(Bpack);
-        vp_aligned_free(Apack);
-    } /* jc loop */
-    } /* ic loop */
-#else
-    } /* tile_i loop */
-    /* Persistent buffers (_g_Bpack/_g_Apack) are reused across calls — never freed here */
-    } /* block scope */
-#endif
-}
-
-#endif /* VP_AVX2 */
-
-/* Scalar fallback matmul */
-static void vp_matmul_f32_scalar(
-    const float* A, const float* B, float* C,
-    int M, int K, int N)
-{
-    memset(C, 0, (size_t)M * N * sizeof(float));
-    for (int i = 0; i < M; i++)
-    for (int p = 0; p < K; p++) {
-        float a = A[i*K + p];
-        for (int j = 0; j < N; j++)
-            C[i*N + j] += a * B[p*N + j];
-    }
-}
-
-/* Small-matrix direct kernel — no packing overhead, good for M,K,N ≤ 256 */
-#if VP_AVX2
-static void vp_matmul_f32_small(
-    const float* VP_RESTRICT A, const float* VP_RESTRICT B, float* VP_RESTRICT C,
-    int M, int K, int N)
-{
-    memset(C, 0, (size_t)M * N * sizeof(float));
-    for (int i = 0; i < M; i++) {
-        for (int p = 0; p < K; p++) {
-            __m256 a = _mm256_set1_ps(A[i*K + p]);
-            int j = 0;
-            for (; j <= N - 8; j += 8) {
-                __m256 c = _mm256_loadu_ps(C + i*N + j);
-                __m256 b = _mm256_loadu_ps(B + p*N + j);
-                _mm256_storeu_ps(C + i*N + j, _mm256_fmadd_ps(a, b, c));
-            }
-            for (; j < N; j++)
-                C[i*N + j] += A[i*K + p] * B[p*N + j];
-        }
-    }
-}
-#endif
-
-static void vp_matmul_f32_dispatch(
-    const float* A, const float* B, float* C,
-    int M, int K, int N, int post_op)
-{
-#if VP_AVX512F
-    /* AVX-512F path: 2× throughput vs AVX2 (32-float ZMM registers) */
-    if (M >= MR && N >= NR512 && K >= 4)
-        vp_matmul_f32_avx512(A, B, C, M, K, N, post_op);
-    else
-#  if VP_AVX2
-        vp_matmul_f32_avx2(A, B, C, M, K, N, post_op);
-#  else
-        vp_matmul_f32_scalar(A, B, C, M, K, N);
-#  endif
-#elif VP_AVX2
-    if (M < MR || N < NR || K < 4)
-        vp_matmul_f32_small(A, B, C, M, K, N);
-    else
-        vp_matmul_f32_avx2(A, B, C, M, K, N, post_op);
-#else
-    vp_matmul_f32_scalar(A, B, C, M, K, N);
-#endif
+    _apply_epilogue(C, (Py_ssize_t)M * N, post_op);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════
  * PYTHON MODULE — C API bindings
  * ══════════════════════════════════════════════════════════════════════════════ */
+
+/* An output or second operand smaller than the first one would be read or written past its end. */
+static int vp_small(const Py_buffer *v, Py_ssize_t bytes) {
+    if (v->len >= bytes) return 0;
+    PyErr_SetString(PyExc_ValueError, "buffer size mismatch"); return 1;
+}
 
 /* Helper: get (ptr, len) from a Python array.array or bytes/bytearray/memoryview */
 #define GET_SRC(obj, ptr, n, itemsize)                                      \
@@ -2014,9 +586,20 @@ PY_UNARY_F32(sqrt,    vp_sqrt_f32)
 PY_UNARY_F32(abs_f,   vp_abs_f32)
 PY_UNARY_F32(neg,     vp_neg_f32)
 PY_UNARY_F32(sign,    vp_sign_f32)
+PY_UNARY_F32(floor_f, vp_floor_f32)
+PY_UNARY_F32(ceil_f,  vp_ceil_f32)
+PY_UNARY_F32(round_f, vp_round_f32)
+PY_UNARY_F32(log2_f,  vp_log2_f32)
+PY_UNARY_F32(log10_f, vp_log10_f32)
 PY_UNARY_F32(erf,     vp_erf_f32)
-PY_UNARY_F32(gelu,    vp_gelu_f32)
-PY_UNARY_F32(silu,    vp_silu_f32)
+PY_UNARY_F32(gelu,         vp_gelu_f32)
+PY_UNARY_F32(silu,         vp_silu_f32)
+PY_UNARY_F32(hardsigmoid,  vp_hardsigmoid_f32)
+PY_UNARY_F32(hardswish,    vp_hardswish_f32)
+PY_UNARY_F32(softplus,     vp_softplus_f32)
+PY_UNARY_F32(mish,         vp_mish_f32)
+PY_UNARY_F32(selu,         vp_selu_f32)
+PY_UNARY_F32(celu,         vp_celu_f32)
 
 /* ── SwiGLU: fused x * gate * sigmoid(gate) ─────────────────────────────── */
 static PyObject* py_swiglu_f32(PyObject *self, PyObject *args) {
@@ -2031,22 +614,6 @@ static PyObject* py_swiglu_f32(PyObject *self, PyObject *args) {
     Py_ssize_t n = vs.len / sizeof(float);
     vp_swiglu_f32_kernel((const float*)vs.buf, (const float*)vg.buf, (float*)vd.buf, n);
     PyBuffer_Release(&vs); PyBuffer_Release(&vg); PyBuffer_Release(&vd);
-    Py_RETURN_NONE;
-}
-
-/* ── add_relu: fused residual + relu ────────────────────────────────────── */
-static PyObject* py_add_relu_f32(PyObject *self, PyObject *args) {
-    PyObject *a_obj, *b_obj, *dst_obj;
-    if (!PyArg_ParseTuple(args, "OOO", &a_obj, &b_obj, &dst_obj)) return NULL;
-    Py_buffer va, vb, vd;
-    if (PyObject_GetBuffer(a_obj,   &va, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(b_obj,   &vb, PyBUF_SIMPLE)            < 0) { PyBuffer_Release(&va); return NULL; }
-    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
-    }
-    Py_ssize_t n = va.len / sizeof(float);
-    vp_add_relu_f32_kernel((const float*)va.buf, (const float*)vb.buf, (float*)vd.buf, n);
-    PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vd);
     Py_RETURN_NONE;
 }
 
@@ -2073,59 +640,24 @@ static PyObject* py_add_relu_f32(PyObject *self, PyObject *args) {
 #define VP_CHAIN_SIGN    10
 #define VP_CHAIN_ERF     11
 
-static inline float _scalar_chain_op(float x, int op) {
+static __m256 _avx2_chain_op(__m256 x, int op) {
     switch (op) {
-    case VP_CHAIN_RELU:    return x > 0.0f ? x : 0.0f;
-    case VP_CHAIN_SIGMOID: return vp_sigmoidf(x);
-    case VP_CHAIN_TANH:    return vp_tanhf(x);
-    case VP_CHAIN_EXP:     return vp_expf(x);
-    case VP_CHAIN_LOG:     return vp_logf(x);
-    case VP_CHAIN_SQRT:    return sqrtf(x);
-    case VP_CHAIN_ABS:     return x < 0.0f ? -x : x;
-    case VP_CHAIN_NEG:     return -x;
-    case VP_CHAIN_GELU:    { float s = vp_sigmoidf(1.702f * x); return x * s; }
-    case VP_CHAIN_SILU:    return x * vp_sigmoidf(x);
-    case VP_CHAIN_SIGN:    return (float)((x > 0.0f) - (x < 0.0f));
-    case VP_CHAIN_ERF:     return erff(x);
+    case VP_CHAIN_RELU:    return vpm_relu(x);
+    case VP_CHAIN_SIGMOID: return vpm_sigmoid(x);
+    case VP_CHAIN_TANH:    return vpm_tanh(x);
+    case VP_CHAIN_EXP:     return vpm_exp(x);
+    case VP_CHAIN_LOG:     return vpm_log(x);
+    case VP_CHAIN_SQRT:    return vpm_sqrt(x);
+    case VP_CHAIN_ABS:     return vpm_abs(x);
+    case VP_CHAIN_NEG:     return vpm_neg(x);
+    case VP_CHAIN_GELU:    return vpm_gelu(x);
+    case VP_CHAIN_SILU:    return vpm_silu(x);
+    case VP_CHAIN_SIGN:    return vpm_sign(x);
+    case VP_CHAIN_ERF:     return vpm_erf(x);
     default:               return x;
     }
 }
-
-#if VP_AVX2
-static inline __m256 _avx2_chain_op(__m256 x, int op) {
-    switch (op) {
-    case VP_CHAIN_RELU:    return _mm256_max_ps(x, _mm256_setzero_ps());
-    case VP_CHAIN_SIGMOID: return avx2_sigmoidf(x);
-    case VP_CHAIN_TANH:    return avx2_tanhf(x);
-    case VP_CHAIN_EXP:     return avx2_expf(x);
-    case VP_CHAIN_LOG:     return avx2_logf(x);
-    case VP_CHAIN_SQRT:    return _mm256_sqrt_ps(x);
-    case VP_CHAIN_ABS:     return _mm256_and_ps(x,
-                               _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)));
-    case VP_CHAIN_NEG:     return _mm256_xor_ps(x,
-                               _mm256_castsi256_ps(_mm256_set1_epi32(0x80000000)));
-    case VP_CHAIN_GELU: {
-        __m256 s = avx2_sigmoidf(_mm256_mul_ps(_mm256_set1_ps(1.702f), x));
-        return _mm256_mul_ps(x, s);
-    }
-    case VP_CHAIN_SILU:    return _mm256_mul_ps(x, avx2_sigmoidf(x));
-    case VP_CHAIN_SIGN: {
-        __m256 pos = _mm256_castsi256_ps(_mm256_srli_epi32(
-                        _mm256_castps_si256(_mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_GT_OS)), 31));
-        __m256 neg = _mm256_castsi256_ps(_mm256_srli_epi32(
-                        _mm256_castps_si256(_mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OS)), 31));
-        return _mm256_sub_ps(pos, neg);  /* +1, -1, or 0 */
-    }
-    case VP_CHAIN_ERF: {
-        /* erf via our existing scalar path — will be vectorized in future */
-        float buf[8]; _mm256_storeu_ps(buf, x);
-        for (int k = 0; k < 8; k++) buf[k] = erff(buf[k]);
-        return _mm256_loadu_ps(buf);
-    }
-    default:               return x;
-    }
-}
-#endif /* VP_AVX2 */
+static float _scalar_chain_op(float x, int op) { return _mm256_cvtss_f32(_avx2_chain_op(_mm256_set1_ps(x), op)); }
 
 static void vp_fused_chain_f32_kernel(const float* VP_RESTRICT src,
                                        float*       VP_RESTRICT dst,
@@ -2202,6 +734,7 @@ static PyObject* _binary_f32(PyObject *self, PyObject *args, binary_f32_fn fn) {
     if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
         PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
     }
+    if (vp_small(&vb, va.len) || vp_small(&vd, va.len)) { PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vd); return NULL; }
     Py_ssize_t n = va.len / sizeof(float);
     fn((const float*)va.buf, (const float*)vb.buf, (float*)vd.buf, n);
     PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vd);
@@ -2220,6 +753,57 @@ PY_BINARY_F32(div,     vp_div)
 PY_BINARY_F32(maximum, vp_maximum)
 PY_BINARY_F32(minimum, vp_minimum)
 
+/* ── Pointer-based fast-path: skip buffer protocol by accepting raw addresses ── */
+/* These accept (src_ptr, dst_ptr, n) or (src1_ptr, src2_ptr, dst_ptr, n) as     */
+/* Python ints (from array.buffer_info()[0]). Saves ~150ns per buffer argument.  */
+#define PY_UNARY_F32_P(PYNAME, CNAME)                                        \
+static PyObject* py_##PYNAME##_p(PyObject *self, PyObject *args) {           \
+    Py_ssize_t sp, dp, n;                                                    \
+    if (!PyArg_ParseTuple(args, "nnn", &sp, &dp, &n)) return NULL;           \
+    CNAME##_kernel((const float*)sp, (float*)dp, n);                         \
+    Py_RETURN_NONE;                                                           \
+}
+
+#define PY_BINARY_F32_P(PYNAME, CNAME)                                       \
+static PyObject* py_##PYNAME##_p(PyObject *self, PyObject *args) {           \
+    Py_ssize_t p1, p2, pd, n;                                                \
+    if (!PyArg_ParseTuple(args, "nnnn", &p1, &p2, &pd, &n)) return NULL;     \
+    CNAME##_f32((const float*)p1, (const float*)p2, (float*)pd, n);          \
+    Py_RETURN_NONE;                                                           \
+}
+
+PY_UNARY_F32_P(neg,   vp_neg_f32)
+PY_UNARY_F32_P(abs_f, vp_abs_f32)
+PY_UNARY_F32_P(floor_f, vp_floor_f32)
+PY_UNARY_F32_P(ceil_f,  vp_ceil_f32)
+PY_UNARY_F32_P(round_f, vp_round_f32)
+PY_UNARY_F32_P(sqrt,  vp_sqrt_f32)
+PY_UNARY_F32_P(exp,   vp_exp_f32)
+PY_UNARY_F32_P(log,   vp_log_f32)
+PY_UNARY_F32_P(tanh_f, vp_tanh_f32)
+PY_UNARY_F32_P(sign,  vp_sign_f32)
+
+PY_BINARY_F32_P(add,  vp_add)
+PY_BINARY_F32_P(sub,  vp_sub)
+PY_BINARY_F32_P(mul,  vp_mul)
+PY_BINARY_F32_P(div,  vp_div)
+
+static PyObject* py_fill_p(PyObject *self, PyObject *args) {
+    Py_ssize_t dp, n;
+    float val;
+    if (!PyArg_ParseTuple(args, "nfn", &dp, &val, &n)) return NULL;
+    float *dst = (float*)dp;
+    if (val == 0.0f) { memset(dst, 0, (size_t)n * sizeof(float)); Py_RETURN_NONE; }
+    Py_ssize_t i = 0;
+#if VP_AVX2
+    __m256 vv = _mm256_set1_ps(val);
+    for (; i <= n - 8; i += 8) _mm256_storeu_ps(dst + i, vv);
+#endif
+    for (; i < n; i++) dst[i] = val;
+    Py_RETURN_NONE;
+}
+
+/* ── In-place add: a[i] += b[i] — avoids a temporary output buffer ────────── */
 /* ── Scalar broadcast ops ─────────────────────────────────────────────────── */
 typedef void (*scalar_f32_fn)(const float*, float, float*, Py_ssize_t);
 
@@ -2231,6 +815,7 @@ static PyObject* _scalar_f32(PyObject *self, PyObject *args, scalar_f32_fn fn) {
     if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
         PyBuffer_Release(&va); return NULL;
     }
+    if (vp_small(&vd, va.len)) { PyBuffer_Release(&va); PyBuffer_Release(&vd); return NULL; }
     Py_ssize_t n = va.len / sizeof(float);
     fn((const float*)va.buf, s, (float*)vd.buf, n);
     PyBuffer_Release(&va); PyBuffer_Release(&vd);
@@ -2247,7 +832,7 @@ PY_SCALAR_F32(sub_scalar,      vp_sub)
 PY_SCALAR_F32(mul_scalar,      vp_mul)
 PY_SCALAR_F32(div_scalar,      vp_div)
 PY_SCALAR_F32(rdiv_scalar,     vp_rdiv)
-PY_SCALAR_F32(pow_scalar,      vp_pow)
+static PyObject* py_pow_scalar(PyObject *self, PyObject *args) { return _scalar_f32(self, args, vp_pow_scalar_f32); }
 PY_SCALAR_F32(clamp_min,       vp_clamp_min)
 PY_SCALAR_F32(clamp_max,       vp_clamp_max)
 
@@ -2302,46 +887,52 @@ static PyObject* py_argmin_f32(PyObject *self, PyObject *args) {
     return PyLong_FromSsize_t(r);
 }
 
+/* ── Row-broadcast binary ops (N,D) op (N,1) ────────────────────────────── */
 /* ── Softmax / log-softmax ───────────────────────────────────────────────── */
 
-/* softmax_rows(src, dst, rows, cols) — apply softmax over each row */
-static PyObject* py_softmax_rows(PyObject *self, PyObject *args) {
-    PyObject *src_obj, *dst_obj; int rows, cols;
-    if (!PyArg_ParseTuple(args, "OOii", &src_obj, &dst_obj, &rows, &cols)) return NULL;
-    Py_buffer vs, vd;
-    if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vs); return NULL;
+/* ── GEMV: matrix × vector — AVX2 dot per row ───────────────────────────── */
+/* gemv_f32(A, x, y, M, K) — y[M] = A[M,K] @ x[K] */
+static PyObject* py_gemv_f32(PyObject *self, PyObject *args) {
+    PyObject *a_obj, *x_obj, *y_obj; int M, K;
+    if (!PyArg_ParseTuple(args, "OOOii", &a_obj, &x_obj, &y_obj, &M, &K)) return NULL;
+    Py_buffer va, vx, vy;
+    if (PyObject_GetBuffer(a_obj, &va, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(x_obj, &vx, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&va); return NULL; }
+    if (PyObject_GetBuffer(y_obj, &vy, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&va); PyBuffer_Release(&vx); return NULL;
     }
-    const float *src = (const float*)vs.buf;
-    float *dst       = (float*)vd.buf;
-    int r;
+    const float *A = (const float*)va.buf;
+    const float *x = (const float*)vx.buf;
+    float *y = (float*)vy.buf;
+    int m;
 #ifdef _OPENMP
-    VP_PRAGMA(omp parallel for schedule(static) if(rows >= 4))
+    VP_PRAGMA(omp parallel for schedule(static) if(M >= 64))
 #endif
-    for (r = 0; r < rows; r++)
-        vp_softmax_row_f32(src + (Py_ssize_t)r*cols, dst + (Py_ssize_t)r*cols, cols);
-    PyBuffer_Release(&vs); PyBuffer_Release(&vd);
-    Py_RETURN_NONE;
-}
-
-static PyObject* py_log_softmax_rows(PyObject *self, PyObject *args) {
-    PyObject *src_obj, *dst_obj; int rows, cols;
-    if (!PyArg_ParseTuple(args, "OOii", &src_obj, &dst_obj, &rows, &cols)) return NULL;
-    Py_buffer vs, vd;
-    if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vs); return NULL;
+    for (m = 0; m < M; m++) {
+        const float *row = A + (Py_ssize_t)m * K;
+        float acc = 0.0f;
+#if VP_AVX2
+        __m256 vacc = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= K; i += 8) {
+            __m256 va_ = _mm256_loadu_ps(row + i);
+            __m256 vx_ = _mm256_loadu_ps(x + i);
+            vacc = _mm256_fmadd_ps(va_, vx_, vacc);
+        }
+        /* horizontal sum */
+        __m128 lo = _mm256_castps256_ps128(vacc);
+        __m128 hi = _mm256_extractf128_ps(vacc, 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        acc = _mm_cvtss_f32(lo);
+        for (; i < K; i++) acc += row[i] * x[i];
+#else
+        for (int i = 0; i < K; i++) acc += row[i] * x[i];
+#endif
+        y[m] = acc;
     }
-    const float *src = (const float*)vs.buf;
-    float *dst       = (float*)vd.buf;
-    int r;
-#ifdef _OPENMP
-    VP_PRAGMA(omp parallel for schedule(static) if(rows >= 4))
-#endif
-    for (r = 0; r < rows; r++)
-        vp_log_softmax_row_f32(src + (Py_ssize_t)r*cols, dst + (Py_ssize_t)r*cols, cols);
-    PyBuffer_Release(&vs); PyBuffer_Release(&vd);
+    PyBuffer_Release(&va); PyBuffer_Release(&vx); PyBuffer_Release(&vy);
     Py_RETURN_NONE;
 }
 
@@ -2359,6 +950,86 @@ static PyObject* py_matmul_f32(PyObject *self, PyObject *args) {
     }
     vp_matmul_f32_dispatch(
         (const float*)va.buf, (const float*)vb.buf, (float*)vc.buf, M, K, N, VP_POST_NONE);
+    PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vc);
+    Py_RETURN_NONE;
+}
+
+/* bmm_f32(A, B, C, batch, M, K, N) — batched matmul: C[b,M,N] = A[b,M,K] @ B[b,K,N]
+ * Uses AVX2 FMA inner loop; avoids per-batch Python array copies. */
+static PyObject* py_bmm_f32(PyObject *self, PyObject *args) {
+    PyObject *a_obj, *b_obj, *c_obj;
+    int batch, M, K, N;
+    if (!PyArg_ParseTuple(args, "OOOiiii", &a_obj, &b_obj, &c_obj, &batch, &M, &K, &N)) return NULL;
+    Py_buffer va, vb, vc;
+    if (PyObject_GetBuffer(a_obj, &va, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(b_obj, &vb, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&va); return NULL; }
+    if (PyObject_GetBuffer(c_obj, &vc, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
+    }
+    const float *A = (const float*)va.buf;
+    const float *B = (const float*)vb.buf;
+    float *C = (float*)vc.buf;
+    Py_ssize_t a_stride = (Py_ssize_t)M * K;
+    Py_ssize_t b_stride = (Py_ssize_t)K * N;
+    Py_ssize_t c_stride = (Py_ssize_t)M * N;
+    for (int bi = 0; bi < batch; bi++) {
+        vp_matmul_f32_dispatch(
+            A + (Py_ssize_t)bi * a_stride,
+            B + (Py_ssize_t)bi * b_stride,
+            C + (Py_ssize_t)bi * c_stride,
+            M, K, N, VP_POST_NONE);
+    }
+    PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vc);
+    Py_RETURN_NONE;
+}
+
+/* bmm_nt_f32(A, B, C, batch, M, N, K) — C[b,i,j] = dot(A[b,i,:], B[b,j,:])
+ * A is (batch, M, K) contiguous; B is (batch, N, K) contiguous (B already transposed storage).
+ * This is the attention score kernel: scores = Q @ K^T without materialising K^T. */
+static PyObject* py_bmm_nt_f32(PyObject *self, PyObject *args) {
+    PyObject *a_obj, *b_obj, *c_obj;
+    int batch, M, N, K;
+    if (!PyArg_ParseTuple(args, "OOOiiii", &a_obj, &b_obj, &c_obj, &batch, &M, &N, &K)) return NULL;
+    Py_buffer va, vb, vc;
+    if (PyObject_GetBuffer(a_obj, &va, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(b_obj, &vb, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&va); return NULL; }
+    if (PyObject_GetBuffer(c_obj, &vc, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
+    }
+    const float *A = (const float*)va.buf;
+    const float *B = (const float*)vb.buf;
+    float *C = (float*)vc.buf;
+    Py_ssize_t a_stride = (Py_ssize_t)M * K;  /* per batch */
+    Py_ssize_t b_stride = (Py_ssize_t)N * K;
+    Py_ssize_t c_stride = (Py_ssize_t)M * N;
+    for (int bi = 0; bi < batch; bi++) {
+        const float *Ai = A + (Py_ssize_t)bi * a_stride;
+        const float *Bi = B + (Py_ssize_t)bi * b_stride;
+        float *Ci = C + (Py_ssize_t)bi * c_stride;
+        for (int i = 0; i < M; i++) {
+            const float *ai = Ai + (Py_ssize_t)i * K;
+            for (int j = 0; j < N; j++) {
+                const float *bj = Bi + (Py_ssize_t)j * K;  /* B[b,j,:] */
+                float acc = 0.0f;
+                int k = 0;
+#if VP_AVX2
+                __m256 vsum = _mm256_setzero_ps();
+                for (; k <= K - 8; k += 8)
+                    vsum = _mm256_fmadd_ps(_mm256_loadu_ps(ai + k),
+                                           _mm256_loadu_ps(bj + k), vsum);
+                /* horizontal add */
+                __m128 lo = _mm256_castps256_ps128(vsum);
+                __m128 hi = _mm256_extractf128_ps(vsum, 1);
+                lo = _mm_add_ps(lo, hi);
+                lo = _mm_hadd_ps(lo, lo);
+                lo = _mm_hadd_ps(lo, lo);
+                acc = _mm_cvtss_f32(lo);
+#endif
+                for (; k < K; k++) acc += ai[k] * bj[k];
+                Ci[(Py_ssize_t)i * N + j] = acc;
+            }
+        }
+    }
     PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vc);
     Py_RETURN_NONE;
 }
@@ -2401,13 +1072,6 @@ static PyObject* py_matmul_act_f32(PyObject *self, PyObject *args) {
 #define FA_BC 64
 #define FA_NEG_INF (-1e38f)
 
-/* fast scalar exp approximation (matches degree-5 minimax, error < 2^-23) */
-static __forceinline float _fa_exp(float x) {
-    /* clamp to avoid NaN on extreme values */
-    if (x < -88.0f) return 0.0f;
-    return expf(x);
-}
-
 /*
  * vp_flash_attn_fwd_f32
  *
@@ -2421,324 +1085,8 @@ static __forceinline float _fa_exp(float x) {
  * d    : head dimension
  * scale: 1/sqrt(d)  (passed in to avoid recompute)
  */
-/* Horizontal sum of 8-wide AVX2 register — shared by Flash Attn QK^T loop */
-static VP_INLINE float _fa_hsum256(__m256 v) {
-#ifdef __AVX2__
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s  = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
-#else
-    float buf[8]; memcpy(buf, &v, 32);
-    return buf[0]+buf[1]+buf[2]+buf[3]+buf[4]+buf[5]+buf[6]+buf[7];
-#endif
-}
-
-static void vp_flash_attn_fwd_f32(
-    const float* VP_RESTRICT Q,
-    const float* VP_RESTRICT K,
-    const float* VP_RESTRICT V,
-          float* VP_RESTRICT O,
-          float* VP_RESTRICT L,
-    int N, int d, float scale)
-{
-    int Tr = (N + FA_BR - 1) / FA_BR;
-    int Tc = (N + FA_BC - 1) / FA_BC;
-    int i; /* MSVC OpenMP 2.0 requires loop var declared outside for */
-
-#ifdef _OPENMP
-    int max_fa_t = (Tr >= 4) ? omp_get_max_threads() : 1;
-    if (max_fa_t > Tr) max_fa_t = Tr;
-#   define FA_OMP_PRAGMA VP_PRAGMA(omp parallel for schedule(dynamic) num_threads(max_fa_t) if(max_fa_t > 1))
-#else
-#   define FA_OMP_PRAGMA
-#endif
-
-    FA_OMP_PRAGMA
-    for (i = 0; i < Tr; i++) {
-        /* Thread-local scratch — independent per Q tile, safe under OMP */
-        float* S   = (float*)malloc(FA_BR * FA_BC * sizeof(float));
-        float* P   = (float*)malloc(FA_BR * FA_BC * sizeof(float));
-        float* Oi  = (float*)malloc(FA_BR * d     * sizeof(float));
-        float* mi  = (float*)malloc(FA_BR         * sizeof(float));
-        float* li  = (float*)malloc(FA_BR         * sizeof(float));
-        if (!S || !P || !Oi || !mi || !li) {
-            free(S); free(P); free(Oi); free(mi); free(li); continue;
-        }
-
-        int br = (i * FA_BR + FA_BR <= N) ? FA_BR : (N - i * FA_BR);
-        const float* Qi = Q + i * FA_BR * d;
-
-        for (int r = 0; r < br; r++) { mi[r] = FA_NEG_INF; li[r] = 0.0f; }
-        memset(Oi, 0, br * d * sizeof(float));
-
-        for (int j = 0; j < Tc; j++) {
-            int bc = (j * FA_BC + FA_BC <= N) ? FA_BC : (N - j * FA_BC);
-            const float* Kj = K + j * FA_BC * d;
-            const float* Vj = V + j * FA_BC * d;
-
-            /* ── S = Qi @ Kj^T * scale  (br x bc)
-             * Key optimisation: for each Kj row (column of output), load it
-             * ONCE and dot with 4 consecutive Qi rows sharing the same load.
-             * 4× fewer memory accesses to K vs. the naive double loop.          */
-            memset(S, 0, br * bc * sizeof(float));
-            for (int c = 0; c < bc; c++) {
-                const float* Krow = Kj + c * d;
-                int r = 0;
-#ifdef __AVX2__
-                for (; r + 4 <= br; r += 4) {
-                    const float* Q0 = Qi + (r+0)*d;
-                    const float* Q1 = Qi + (r+1)*d;
-                    const float* Q2 = Qi + (r+2)*d;
-                    const float* Q3 = Qi + (r+3)*d;
-                    __m256 a0=_mm256_setzero_ps(), a1=_mm256_setzero_ps();
-                    __m256 a2=_mm256_setzero_ps(), a3=_mm256_setzero_ps();
-                    for (int p = 0; p <= d - 8; p += 8) {
-                        __m256 k = _mm256_loadu_ps(Krow + p);
-                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(Q0+p), k, a0);
-                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(Q1+p), k, a1);
-                        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(Q2+p), k, a2);
-                        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(Q3+p), k, a3);
-                    }
-                    S[(r+0)*bc + c] = _fa_hsum256(a0) * scale;
-                    S[(r+1)*bc + c] = _fa_hsum256(a1) * scale;
-                    S[(r+2)*bc + c] = _fa_hsum256(a2) * scale;
-                    S[(r+3)*bc + c] = _fa_hsum256(a3) * scale;
-                    /* scalar tail (d not multiple of 8) */
-                    for (int p = (d & ~7); p < d; p++) {
-                        S[(r+0)*bc+c] += Q0[p] * Krow[p] * scale;
-                        S[(r+1)*bc+c] += Q1[p] * Krow[p] * scale;
-                        S[(r+2)*bc+c] += Q2[p] * Krow[p] * scale;
-                        S[(r+3)*bc+c] += Q3[p] * Krow[p] * scale;
-                    }
-                }
-#endif
-                for (; r < br; r++) {
-                    float dot = 0.f;
-                    for (int p = 0; p < d; p++) dot += Qi[r*d+p] * Krow[p];
-                    S[r*bc + c] = dot * scale;
-                }
-            }
-
-            /* ── Row-wise online softmax + rescale + Oi += P @ Vj ── */
-            for (int r = 0; r < br; r++) {
-                float mij = FA_NEG_INF;
-                for (int c = 0; c < bc; c++) if (S[r*bc+c] > mij) mij = S[r*bc+c];
-
-                float mi_new = (mi[r] > mij) ? mi[r] : mij;
-                float lij = 0.0f;
-                for (int c = 0; c < bc; c++) {
-                    P[r*bc+c] = _fa_exp(S[r*bc+c] - mi_new);
-                    lij += P[r*bc+c];
-                }
-
-                float alpha = _fa_exp(mi[r] - mi_new);
-                int k = 0;
-#ifdef __AVX2__
-                { __m256 va = _mm256_set1_ps(alpha);
-                  for (; k <= d - 8; k += 8)
-                      _mm256_storeu_ps(Oi+r*d+k, _mm256_mul_ps(va, _mm256_loadu_ps(Oi+r*d+k))); }
-#endif
-                for (; k < d; k++) Oi[r*d+k] *= alpha;
-
-                /* Oi += P[r,:] @ Vj  with AVX2 broadcast-FMA */
-                for (int c = 0; c < bc; c++) {
-                    float prc = P[r*bc+c];
-                    k = 0;
-#ifdef __AVX2__
-                    __m256 vp = _mm256_set1_ps(prc);
-                    for (; k <= d - 8; k += 8)
-                        _mm256_storeu_ps(Oi+r*d+k,
-                            _mm256_fmadd_ps(vp, _mm256_loadu_ps(Vj+c*d+k),
-                                                 _mm256_loadu_ps(Oi+r*d+k)));
-#endif
-                    for (; k < d; k++) Oi[r*d+k] += prc * Vj[c*d+k];
-                }
-
-                li[r] = alpha * li[r] + lij;
-                mi[r] = mi_new;
-            }
-        } /* end K tiles */
-
-        for (int r = 0; r < br; r++) {
-            float inv_li = 1.0f / li[r];
-            float* Orow = O + (i * FA_BR + r) * d;
-            int k = 0;
-#ifdef __AVX2__
-            { __m256 vi = _mm256_set1_ps(inv_li);
-              for (; k <= d - 8; k += 8)
-                  _mm256_storeu_ps(Orow+k, _mm256_mul_ps(vi, _mm256_loadu_ps(Oi+r*d+k))); }
-#endif
-            for (; k < d; k++) Orow[k] = Oi[r*d+k] * inv_li;
-            L[i * FA_BR + r] = mi[r] + logf(li[r]);
-        }
-
-        free(S); free(P); free(Oi); free(mi); free(li);
-    } /* end Q tiles (OMP parallel) */
-#undef FA_OMP_PRAGMA
-}
-
-/*
- * vp_flash_attn_bwd_f32
- *
- * Recompute-based backward pass (Algorithm 4, FlashAttention-2).
- * No N² materialisation — recomputes P tiles on-the-fly from Q,K,L.
- *
- * Inputs:  dO (N,d), Q (N,d), K (N,d), V (N,d), O (N,d), L (N,)
- * Outputs: dQ (N,d), dK (N,d), dV (N,d)
- */
-static void vp_flash_attn_bwd_f32(
-    const float* VP_RESTRICT dO,
-    const float* VP_RESTRICT Q,
-    const float* VP_RESTRICT K,
-    const float* VP_RESTRICT V,
-    const float* VP_RESTRICT O,
-    const float* VP_RESTRICT L,
-          float* VP_RESTRICT dQ,
-          float* VP_RESTRICT dK,
-          float* VP_RESTRICT dV,
-    int N, int d, float scale)
-{
-    float* S  = (float*)malloc(FA_BR * FA_BC * sizeof(float));
-    float* P  = (float*)malloc(FA_BR * FA_BC * sizeof(float));
-    float* dS = (float*)malloc(FA_BR * FA_BC * sizeof(float));
-    float* Di = (float*)malloc(FA_BR * sizeof(float)); /* D_i = rowsum(dO * O) */
-    if (!S || !P || !dS || !Di) {
-        free(S); free(P); free(dS); free(Di); return;
-    }
-
-    /* Zero output grads */
-    memset(dQ, 0, N * d * sizeof(float));
-    memset(dK, 0, N * d * sizeof(float));
-    memset(dV, 0, N * d * sizeof(float));
-
-    int Tr = (N + FA_BR - 1) / FA_BR;
-    int Tc = (N + FA_BC - 1) / FA_BC;
-
-    for (int i = 0; i < Tr; i++) {
-        int br = (i * FA_BR + FA_BR <= N) ? FA_BR : (N - i * FA_BR);
-        const float* Qi  = Q  + i * FA_BR * d;
-        const float* dOi = dO + i * FA_BR * d;
-        const float* Oi  = O  + i * FA_BR * d;
-        const float* Li  = L  + i * FA_BR;
-        float*       dQi = dQ + i * FA_BR * d;
-
-        /* D_i = rowsum(dO_i * O_i) */
-        for (int r = 0; r < br; r++) {
-            float s = 0.0f;
-            for (int k = 0; k < d; k++) s += dOi[r * d + k] * Oi[r * d + k];
-            Di[r] = s;
-        }
-
-        for (int j = 0; j < Tc; j++) {
-            int bc = (j * FA_BC + FA_BC <= N) ? FA_BC : (N - j * FA_BC);
-            const float* Kj = K + j * FA_BC * d;
-            const float* Vj = V + j * FA_BC * d;
-            float*       dKj = dK + j * FA_BC * d;
-            float*       dVj = dV + j * FA_BC * d;
-
-            /* Recompute S, P */
-            for (int r = 0; r < br; r++) {
-                for (int c = 0; c < bc; c++) {
-                    float dot = 0.0f;
-                    for (int k = 0; k < d; k++) dot += Qi[r * d + k] * Kj[c * d + k];
-                    S[r * bc + c] = dot * scale;
-                }
-            }
-            for (int r = 0; r < br; r++)
-                for (int c = 0; c < bc; c++)
-                    P[r * bc + c] = _fa_exp(S[r * bc + c] - Li[r]);
-
-            /* dV_j += P^T @ dO_i   (bc x br) @ (br x d) = (bc x d) */
-            for (int c = 0; c < bc; c++)
-                for (int r = 0; r < br; r++) {
-                    float prc = P[r * bc + c];
-                    for (int k = 0; k < d; k++) dVj[c * d + k] += prc * dOi[r * d + k];
-                }
-
-            /* dS = P * (dO_i @ V_j^T - D_i)  — (br x bc) */
-            for (int r = 0; r < br; r++) {
-                for (int c = 0; c < bc; c++) {
-                    float dp = 0.0f;
-                    for (int k = 0; k < d; k++) dp += dOi[r * d + k] * Vj[c * d + k];
-                    dS[r * bc + c] = P[r * bc + c] * (dp - Di[r]);
-                }
-            }
-
-            /* dQ_i += scale * dS @ K_j   (br x bc) @ (bc x d) = (br x d) */
-            for (int r = 0; r < br; r++)
-                for (int c = 0; c < bc; c++) {
-                    float ds = dS[r * bc + c] * scale;
-                    for (int k = 0; k < d; k++) dQi[r * d + k] += ds * Kj[c * d + k];
-                }
-
-            /* dK_j += scale * dS^T @ Q_i   (bc x br) @ (br x d) = (bc x d) */
-            for (int c = 0; c < bc; c++)
-                for (int r = 0; r < br; r++) {
-                    float ds = dS[r * bc + c] * scale;
-                    for (int k = 0; k < d; k++) dKj[c * d + k] += ds * Qi[r * d + k];
-                }
-        }
-    }
-
-    free(S); free(P); free(dS); free(Di);
-}
-
 /* ── Python bindings for Flash Attention ── */
 
-static PyObject* py_flash_attn_fwd_f32(PyObject *self, PyObject *args) {
-    PyObject *q_obj, *k_obj, *v_obj, *o_obj, *l_obj;
-    int N, d;
-    float scale;
-    if (!PyArg_ParseTuple(args, "OOOOOiif", &q_obj, &k_obj, &v_obj, &o_obj, &l_obj,
-                          &N, &d, &scale)) return NULL;
-    Py_buffer vq, vk, vv, vo, vl;
-    if (PyObject_GetBuffer(q_obj, &vq, PyBUF_SIMPLE) < 0) return NULL;
-#define FA_REL(n) PyBuffer_Release(&vq); if (n >= 1) PyBuffer_Release(&vk); \
-    if (n >= 2) PyBuffer_Release(&vv); if (n >= 3) PyBuffer_Release(&vo); \
-    if (n >= 4) PyBuffer_Release(&vl);
-    if (PyObject_GetBuffer(k_obj, &vk, PyBUF_SIMPLE) < 0) { FA_REL(0); return NULL; }
-    if (PyObject_GetBuffer(v_obj, &vv, PyBUF_SIMPLE) < 0) { FA_REL(1); return NULL; }
-    if (PyObject_GetBuffer(o_obj, &vo, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { FA_REL(2); return NULL; }
-    if (PyObject_GetBuffer(l_obj, &vl, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { FA_REL(3); return NULL; }
-    vp_flash_attn_fwd_f32(
-        (const float*)vq.buf, (const float*)vk.buf, (const float*)vv.buf,
-        (float*)vo.buf, (float*)vl.buf, N, d, scale);
-    FA_REL(4);
-    Py_RETURN_NONE;
-}
-
-static PyObject* py_flash_attn_bwd_f32(PyObject *self, PyObject *args) {
-    PyObject *do_obj, *q_obj, *k_obj, *v_obj, *o_obj, *l_obj,
-             *dq_obj, *dk_obj, *dv_obj;
-    int N, d;
-    float scale;
-    if (!PyArg_ParseTuple(args, "OOOOOOOOOiif",
-                          &do_obj, &q_obj, &k_obj, &v_obj, &o_obj, &l_obj,
-                          &dq_obj, &dk_obj, &dv_obj, &N, &d, &scale))
-        return NULL;
-    Py_buffer vdo, vq, vk, vv, vo, vl, vdq, vdk, vdv;
-    /* acquire all read buffers */
-    if (PyObject_GetBuffer(do_obj, &vdo, PyBUF_SIMPLE) < 0) return NULL;
-    if (PyObject_GetBuffer(q_obj,  &vq,  PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vdo); return NULL; }
-    if (PyObject_GetBuffer(k_obj,  &vk,  PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vdo); PyBuffer_Release(&vq); return NULL; }
-    if (PyObject_GetBuffer(v_obj,  &vv,  PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vdo); PyBuffer_Release(&vq); PyBuffer_Release(&vk); return NULL; }
-    if (PyObject_GetBuffer(o_obj,  &vo,  PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vdo); PyBuffer_Release(&vq); PyBuffer_Release(&vk); PyBuffer_Release(&vv); return NULL; }
-    if (PyObject_GetBuffer(l_obj,  &vl,  PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vdo); PyBuffer_Release(&vq); PyBuffer_Release(&vk); PyBuffer_Release(&vv); PyBuffer_Release(&vo); return NULL; }
-    if (PyObject_GetBuffer(dq_obj, &vdq, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { PyBuffer_Release(&vdo); PyBuffer_Release(&vq); PyBuffer_Release(&vk); PyBuffer_Release(&vv); PyBuffer_Release(&vo); PyBuffer_Release(&vl); return NULL; }
-    if (PyObject_GetBuffer(dk_obj, &vdk, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { PyBuffer_Release(&vdo); PyBuffer_Release(&vq); PyBuffer_Release(&vk); PyBuffer_Release(&vv); PyBuffer_Release(&vo); PyBuffer_Release(&vl); PyBuffer_Release(&vdq); return NULL; }
-    if (PyObject_GetBuffer(dv_obj, &vdv, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { PyBuffer_Release(&vdo); PyBuffer_Release(&vq); PyBuffer_Release(&vk); PyBuffer_Release(&vv); PyBuffer_Release(&vo); PyBuffer_Release(&vl); PyBuffer_Release(&vdq); PyBuffer_Release(&vdk); return NULL; }
-    vp_flash_attn_bwd_f32(
-        (const float*)vdo.buf, (const float*)vq.buf, (const float*)vk.buf,
-        (const float*)vv.buf,  (const float*)vo.buf, (const float*)vl.buf,
-        (float*)vdq.buf, (float*)vdk.buf, (float*)vdv.buf, N, d, scale);
-    PyBuffer_Release(&vdo); PyBuffer_Release(&vq); PyBuffer_Release(&vk); PyBuffer_Release(&vv);
-    PyBuffer_Release(&vo);  PyBuffer_Release(&vl);
-    PyBuffer_Release(&vdq); PyBuffer_Release(&vdk); PyBuffer_Release(&vdv);
-    Py_RETURN_NONE;
-}
 #undef FA_REL
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -2782,37 +1130,6 @@ static void vp_im2col_f32(
     }
 }
 
-static void vp_col2im_f32(
-    const float* VP_RESTRICT col,
-    float*       VP_RESTRICT input_grad,
-    int N, int C, int H, int W,
-    int Kh, int Kw, int Sh, int Sw, int Ph, int Pw)
-{
-    int H_out = (H + 2*Ph - Kh) / Sh + 1;
-    int W_out = (W + 2*Pw - Kw) / Sw + 1;
-    int col_w = C * Kh * Kw;
-    for (int n = 0; n < N; n++) {
-        float* grad_n = input_grad + (Py_ssize_t)n * C * H * W;
-        for (int oh = 0; oh < H_out; oh++) {
-            for (int ow = 0; ow < W_out; ow++) {
-                const float* col_row = col + ((Py_ssize_t)(n * H_out + oh) * W_out + ow) * col_w;
-                for (int c = 0; c < C; c++) {
-                    float* grad_c = grad_n + (Py_ssize_t)c * H * W;
-                    for (int kh = 0; kh < Kh; kh++) {
-                        int ih = oh * Sh - Ph + kh;
-                        for (int kw = 0; kw < Kw; kw++) {
-                            int iw = ow * Sw - Pw + kw;
-                            int idx = (c * Kh + kh) * Kw + kw;
-                            if (ih >= 0 && ih < H && iw >= 0 && iw < W)
-                                grad_c[ih * W + iw] += col_row[idx];
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /* Python bindings for im2col / col2im */
 static PyObject* py_im2col_f32(PyObject *self, PyObject *args) {
     PyObject *inp_obj, *col_obj;
@@ -2828,23 +1145,6 @@ static PyObject* py_im2col_f32(PyObject *self, PyObject *args) {
     vp_im2col_f32((const float*)vi.buf, (float*)vc.buf,
                   N, C, H, W, Kh, Kw, Sh, Sw, Ph, Pw);
     PyBuffer_Release(&vi); PyBuffer_Release(&vc);
-    Py_RETURN_NONE;
-}
-
-static PyObject* py_col2im_f32(PyObject *self, PyObject *args) {
-    PyObject *col_obj, *grad_obj;
-    int N, C, H, W, Kh, Kw, Sh, Sw, Ph, Pw;
-    if (!PyArg_ParseTuple(args, "OOiiiiiiiiii",
-                          &col_obj, &grad_obj, &N, &C, &H, &W,
-                          &Kh, &Kw, &Sh, &Sw, &Ph, &Pw)) return NULL;
-    Py_buffer vc, vg;
-    if (PyObject_GetBuffer(col_obj,  &vc, PyBUF_SIMPLE) < 0) return NULL;
-    if (PyObject_GetBuffer(grad_obj, &vg, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vc); return NULL;
-    }
-    vp_col2im_f32((const float*)vc.buf, (float*)vg.buf,
-                  N, C, H, W, Kh, Kw, Sh, Sw, Ph, Pw);
-    PyBuffer_Release(&vc); PyBuffer_Release(&vg);
     Py_RETURN_NONE;
 }
 
@@ -2869,7 +1169,7 @@ static void vp_gemm_bf16_f32(
     if (!Af32 || !Bf32) { free(Af32); free(Bf32); return; }
     for (Py_ssize_t i = 0; i < (Py_ssize_t)M * K; i++) Af32[i] = _bf16_to_f32(A_bf16[i]);
     for (Py_ssize_t i = 0; i < (Py_ssize_t)K * N; i++) Bf32[i] = _bf16_to_f32(B_bf16[i]);
-    vp_matmul_f32_avx2(Af32, Bf32, C, M, K, N, VP_POST_NONE);
+    vp_matmul_f32_dispatch(Af32, Bf32, C, M, K, N, VP_POST_NONE);
     free(Af32); free(Bf32);
 }
 
@@ -2897,6 +1197,7 @@ static PyObject* py_##name(PyObject *self, PyObject *args) { \
     Py_buffer vs, vd; \
     if (PyObject_GetBuffer(s_obj, &vs, PyBUF_SIMPLE) < 0) return NULL; \
     if (PyObject_GetBuffer(d_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { PyBuffer_Release(&vs); return NULL; } \
+    if (vp_small(&vd, vs.len)) { PyBuffer_Release(&vs); PyBuffer_Release(&vd); return NULL; } \
     kern((const float*)vs.buf, (float*)vd.buf, vs.len / sizeof(float)); \
     PyBuffer_Release(&vs); PyBuffer_Release(&vd); Py_RETURN_NONE; }
 
@@ -2912,6 +1213,7 @@ static PyObject* py_##name(PyObject *self, PyObject *args) { \
     if (PyObject_GetBuffer(go_obj, &vgo, PyBUF_SIMPLE) < 0) return NULL; \
     if (PyObject_GetBuffer(io_obj, &vio, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vgo); return NULL; } \
     if (PyObject_GetBuffer(gi_obj, &vgi, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { PyBuffer_Release(&vgo); PyBuffer_Release(&vio); return NULL; } \
+    if (vp_small(&vio, vgo.len) || vp_small(&vgi, vgo.len)) { PyBuffer_Release(&vgo); PyBuffer_Release(&vio); PyBuffer_Release(&vgi); return NULL; } \
     kern((const float*)vgo.buf, (const float*)vio.buf, (float*)vgi.buf, vgo.len / sizeof(float)); \
     PyBuffer_Release(&vgo); PyBuffer_Release(&vio); PyBuffer_Release(&vgi); Py_RETURN_NONE; }
 
@@ -2921,7 +1223,7 @@ BWD_KERNEL_PY(sqrt_backward_f32, vp_sqrt_backward_f32_kernel)
 BWD_KERNEL_PY(sin_backward_f32,  vp_sin_backward_f32_kernel)
 BWD_KERNEL_PY(cos_backward_f32,  vp_cos_backward_f32_kernel)
 
-/* ── dot product ─────────────────────────────────────────────────────────── */
+/* ── dot product — 4-way unrolled FMA float32 ───────────────────────────── */
 static PyObject* py_dot_f32(PyObject *self, PyObject *args) {
     PyObject *a_obj, *b_obj;
     if (!PyArg_ParseTuple(args, "OO", &a_obj, &b_obj)) return NULL;
@@ -2931,29 +1233,1186 @@ static PyObject* py_dot_f32(PyObject *self, PyObject *args) {
     Py_ssize_t n = va.len / sizeof(float);
     const float *a = (const float*)va.buf;
     const float *b = (const float*)vb.buf;
-    double acc = 0.0;
+    float acc_f = 0.0f;
     Py_ssize_t i = 0;
 #if VP_AVX2
-    __m256d vacc = _mm256_setzero_pd();
-    for (; i <= n - 8; i += 8) {
-        __m256 va8 = _mm256_loadu_ps(a + i);
-        __m256 vb8 = _mm256_loadu_ps(b + i);
-        __m256 vp  = _mm256_mul_ps(va8, vb8);
-        /* split 8xf32 sum into 4xf64 for precision */
-        __m128 lo = _mm256_castps256_ps128(vp);
-        __m128 hi = _mm256_extractf128_ps(vp, 1);
-        vacc = _mm256_add_pd(vacc, _mm256_cvtps_pd(lo));
-        vacc = _mm256_add_pd(vacc, _mm256_cvtps_pd(hi));
+    if (n >= 64) {
+        __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+        __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+        __m256 v4 = _mm256_setzero_ps(), v5 = _mm256_setzero_ps();
+        __m256 v6 = _mm256_setzero_ps(), v7 = _mm256_setzero_ps();
+        /* 8-way unrolled FMA with software prefetch: 64 floats/iter, hides L2/L3 latency */
+        for (; i <= n - 64; i += 64) {
+            _mm_prefetch((const char*)(a + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(b + i + 128), _MM_HINT_T0);
+            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i),    _mm256_loadu_ps(b+i),    v0);
+            v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+8),  _mm256_loadu_ps(b+i+8),  v1);
+            v2 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+16), _mm256_loadu_ps(b+i+16), v2);
+            v3 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+24), _mm256_loadu_ps(b+i+24), v3);
+            v4 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+32), _mm256_loadu_ps(b+i+32), v4);
+            v5 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+40), _mm256_loadu_ps(b+i+40), v5);
+            v6 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+48), _mm256_loadu_ps(b+i+48), v6);
+            v7 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+56), _mm256_loadu_ps(b+i+56), v7);
+        }
+        v0 = _mm256_add_ps(v0, v4); v1 = _mm256_add_ps(v1, v5);
+        v2 = _mm256_add_ps(v2, v6); v3 = _mm256_add_ps(v3, v7);
+        /* 4-way tail */
+        for (; i <= n - 32; i += 32) {
+            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i),    _mm256_loadu_ps(b+i),    v0);
+            v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+8),  _mm256_loadu_ps(b+i+8),  v1);
+            v2 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+16), _mm256_loadu_ps(b+i+16), v2);
+            v3 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+24), _mm256_loadu_ps(b+i+24), v3);
+        }
+        /* 8-element tail */
+        for (; i <= n - 8; i += 8)
+            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i), _mm256_loadu_ps(b+i), v0);
+        /* horizontal sum */
+        __m256 vm = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+        __m128 lo = _mm256_castps256_ps128(vm), hi = _mm256_extractf128_ps(vm, 1);
+        lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
+        acc_f = _mm_cvtss_f32(lo);
+    } else if (n >= 32) {
+        __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+        __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+        for (; i <= n - 32; i += 32) {
+            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i),    _mm256_loadu_ps(b+i),    v0);
+            v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+8),  _mm256_loadu_ps(b+i+8),  v1);
+            v2 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+16), _mm256_loadu_ps(b+i+16), v2);
+            v3 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i+24), _mm256_loadu_ps(b+i+24), v3);
+        }
+        for (; i <= n - 8; i += 8)
+            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a+i), _mm256_loadu_ps(b+i), v0);
+        __m256 vm = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+        __m128 lo = _mm256_castps256_ps128(vm), hi = _mm256_extractf128_ps(vm, 1);
+        lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
+        acc_f = _mm_cvtss_f32(lo);
     }
-    __m128d lo2 = _mm256_castpd256_pd128(vacc);
-    __m128d hi2 = _mm256_extractf128_pd(vacc, 1);
-    lo2 = _mm_add_pd(lo2, hi2);
-    lo2 = _mm_hadd_pd(lo2, lo2);
-    acc = _mm_cvtsd_f64(lo2);
 #endif
-    for (; i < n; i++) acc += (double)a[i] * (double)b[i];
+    for (; i < n; i++) acc_f += a[i] * b[i];
     PyBuffer_Release(&va); PyBuffer_Release(&vb);
-    return PyFloat_FromDouble(acc);
+    return PyFloat_FromDouble((double)acc_f);
+}
+
+/* ── MSE: single-pass sum((pred-target)^2) / N — AVX2 ─────────────────── */
+static PyObject* py_mse_f32(PyObject *self, PyObject *args) {
+    PyObject *p_obj, *t_obj; int n;
+    if (!PyArg_ParseTuple(args, "OOi", &p_obj, &t_obj, &n)) return NULL;
+    Py_buffer vp, vt;
+    if (PyObject_GetBuffer(p_obj, &vp, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(t_obj, &vt, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vp); return NULL; }
+    const float* p = (const float*)vp.buf;
+    const float* t = (const float*)vt.buf;
+    double acc = 0.0;
+#ifdef __AVX2__
+    __m256 vacc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i <= n - 8; i += 8) {
+        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(p+i), _mm256_loadu_ps(t+i));
+        vacc = _mm256_fmadd_ps(d, d, vacc);
+    }
+    float tmp[8]; _mm256_storeu_ps(tmp, vacc);
+    for (int k = 0; k < 8; k++) acc += tmp[k];
+    for (; i < n; i++) { float d = p[i]-t[i]; acc += d*d; }
+#else
+    for (int i = 0; i < n; i++) { float d = p[i]-t[i]; acc += d*d; }
+#endif
+    PyBuffer_Release(&vp); PyBuffer_Release(&vt);
+    return PyFloat_FromDouble(acc / n);
+}
+
+/* ── MAE: single-pass sum(|pred-target|) / N — AVX2 ─────────────────────── */
+static PyObject* py_mae_f32(PyObject *self, PyObject *args) {
+    PyObject *p_obj, *t_obj; int n;
+    if (!PyArg_ParseTuple(args, "OOi", &p_obj, &t_obj, &n)) return NULL;
+    Py_buffer vp, vt;
+    if (PyObject_GetBuffer(p_obj, &vp, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(t_obj, &vt, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vp); return NULL; }
+    const float* p = (const float*)vp.buf;
+    const float* t = (const float*)vt.buf;
+    double acc = 0.0;
+#ifdef __AVX2__
+    __m256 vacc = _mm256_setzero_ps();
+    __m256 sign_mask = _mm256_set1_ps(-0.0f);  /* used for abs via andnot */
+    int i = 0;
+    for (; i <= n - 8; i += 8) {
+        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(p+i), _mm256_loadu_ps(t+i));
+        vacc = _mm256_add_ps(vacc, _mm256_andnot_ps(sign_mask, d));  /* abs(d) */
+    }
+    float tmp[8]; _mm256_storeu_ps(tmp, vacc);
+    for (int k = 0; k < 8; k++) acc += tmp[k];
+    for (; i < n; i++) acc += fabsf(p[i]-t[i]);
+#else
+    for (int i = 0; i < n; i++) acc += fabsf(p[i]-t[i]);
+#endif
+    PyBuffer_Release(&vp); PyBuffer_Release(&vt);
+    return PyFloat_FromDouble(acc / n);
+}
+
+/* ── L2 norm: single-pass sum-of-squares + sqrt — 4-accumulator AVX2 ────── */
+static PyObject* py_norm_f32(PyObject *self, PyObject *args) {
+    PyObject *obj;
+    if (!PyArg_ParseTuple(args, "O", &obj)) return NULL;
+    Py_buffer v;
+    if (PyObject_GetBuffer(obj, &v, PyBUF_SIMPLE) < 0) return NULL;
+    const float *src = (const float*)v.buf;
+    Py_ssize_t n = v.len / sizeof(float);
+    double acc = vpo_reduce(src, n, 1, 0);
+    PyBuffer_Release(&v);
+    return PyFloat_FromDouble(sqrt(acc));
+}
+
+/* ── Cooley-Tukey DIT FFT — precomputed float twiddle factors ───────────── */
+#define VP_FFT_MAX_N 65536
+/* Full-n twiddle table: radix-4 needs indices up to 3n/4; radix-2 uses 0..n/2-1.
+ * Size = VP_FFT_MAX_N to cover all needs without wraparound logic. */
+static float  _vp_tw_re[VP_FFT_MAX_N];
+static float  _vp_tw_im[VP_FFT_MAX_N];
+static int    _vp_tw_n = 0;
+/* Secondary twiddle table for rfft reconstruction (full-N twiddles) */
+static float  _vp_rfft_tw_re[VP_FFT_MAX_N / 2];
+static float  _vp_rfft_tw_im[VP_FFT_MAX_N / 2];
+static int    _vp_rfft_tw_n = 0;
+/* Static scratch buffers: avoids malloc/free on every rfft call (GIL held) */
+static float  _vp_fft_re_scratch[VP_FFT_MAX_N];
+static float  _vp_fft_im_scratch[VP_FFT_MAX_N];
+
+static void vp_fft_ensure_twiddles(int n) {
+    if (_vp_tw_n == n) return;
+    /* Precompute twiddle table: tw[k] = exp(-2πi k / n) for k=0..n-1.
+     * Full n entries so radix-4 can access indices up to 3n/4 without wraparound. */
+    double inv_n = -2.0 * 3.14159265358979323846 / n;
+    for (int k = 0; k < n; k++) {
+        _vp_tw_re[k] = (float)cos(inv_n * k);
+        _vp_tw_im[k] = (float)sin(inv_n * k);
+    }
+    _vp_tw_n = n;
+}
+
+static void vp_fft_dit(float *VP_RESTRICT re, float *VP_RESTRICT im, int n, int inverse);
+
+/* ── Radix-4 DIT FFT — for n = 4^k, n >= 16 ─────────────────────────────
+ * Uses base-4 digit reversal instead of bit-reversal.
+ * Each stage processes 4 elements per butterfly vs 2 for radix-2,
+ * halving the number of memory passes (7 vs 14 for n=16384).
+ * Twiddle table must be initialized to n entries before calling.          */
+#define VP_R4_MAX_Q 16384  /* max q = n/4 for n=65536 */
+static float _r4_tw1r[VP_R4_MAX_Q], _r4_tw1i[VP_R4_MAX_Q];
+static float _r4_tw2r[VP_R4_MAX_Q], _r4_tw2i[VP_R4_MAX_Q];
+static float _r4_tw3r[VP_R4_MAX_Q], _r4_tw3i[VP_R4_MAX_Q];
+
+/* tw_n: effective twiddle table size for step = tw_n/len. Usually tw_n==n but can be 2n
+ * for mixed-radix sub-FFTs that reuse a parent's larger twiddle table (W_n^{2k} = W_{n/2}^k).
+ * skip_norm: if 1, skip the inverse 1/n scaling (caller will normalize instead). */
+static void vp_fft_dit_r4_tw(float *VP_RESTRICT re, float *VP_RESTRICT im,
+                              int n, int tw_n, int inverse, int skip_norm);
+
+  /* forward decl */
+
+static void vp_fft_dit_r4(float *VP_RESTRICT re, float *VP_RESTRICT im, int n, int inverse) {
+    vp_fft_dit_r4_tw(re, im, n, n, inverse, 0);
+}
+
+static void vp_fft_dit_r4_tw(float *VP_RESTRICT re, float *VP_RESTRICT im,
+                              int n, int tw_n, int inverse, int skip_norm) {
+    /* Base-4 digit reversal permutation:
+     * j counts in base-4-digit-reversed order by incrementing the MSB digit first */
+    {
+        int j = 0;
+        for (int i = 1; i < n; i++) {
+            int m = n >> 2;
+            while (j >= 3 * m) { j -= 3 * m; m >>= 2; }
+            j += m;
+            if (i < j) {
+                float tr = re[i]; re[i] = re[j]; re[j] = tr;
+                float ti = im[i]; im[i] = im[j]; im[j] = ti;
+            }
+        }
+    }
+
+    /* Stage 1: len=4, all twiddles = 1, pure radix-4 butterfly */
+    {
+        float jsign = inverse ? 1.0f : -1.0f;
+        for (int i = 0; i < n; i += 4) {
+            float a0r = re[i], a0i = im[i];
+            float a1r = re[i+1], a1i = im[i+1];
+            float a2r = re[i+2], a2i = im[i+2];
+            float a3r = re[i+3], a3i = im[i+3];
+            float pr = a0r + a2r, pi = a0i + a2i;
+            float qr = a0r - a2r, qi = a0i - a2i;
+            float rr = a1r + a3r, ri = a1i + a3i;
+            float dfr = a1r - a3r, dfi = a1i - a3i;
+            /* Y1 = q - j*(b-d) fwd, q + j*(b-d) inv: s_r = ∓dfi, s_i = ±dfr */
+            float sr = -jsign * dfi, si = jsign * dfr;
+            re[i]   = pr + rr; im[i]   = pi + ri;
+            re[i+1] = qr + sr; im[i+1] = qi + si;
+            re[i+2] = pr - rr; im[i+2] = pi - ri;
+            re[i+3] = qr - sr; im[i+3] = qi - si;
+        }
+    }
+    if (n == 4) return;
+
+    /* Stages len=16, 64, 256, ..., n: radix-4 with pre-staged twiddles */
+    for (int len = 16; len <= n; len <<= 2) {
+        int q    = len >> 2;    /* quarter of len */
+        int step = tw_n / len;  /* twiddle stride; tw_n==n normally, ==2n for mixed-radix sub-FFTs */
+
+        /* Pre-stage only W1 into contiguous buffers; W2=W1^2 and W3=W1*W2 computed inline.
+         * This halves staging work and reduces buffer footprint so large stages fit in L1. */
+        int stage_q = (q <= VP_R4_MAX_Q) ? q : VP_R4_MAX_Q;
+        for (int k = 0; k < stage_q; k++) {
+            int j1 = k * step;
+            _r4_tw1r[k] = _vp_tw_re[j1];
+            _r4_tw1i[k] = inverse ? -_vp_tw_im[j1] : _vp_tw_im[j1];
+        }
+
+        for (int outer = 0; outer < n; outer += len) {
+            /* Process in chunks of VP_R4_MAX_Q if q > VP_R4_MAX_Q */
+            for (int chunk = 0; chunk < q; chunk += VP_R4_MAX_Q) {
+                int chunk_sz = q - chunk;
+                if (chunk_sz > VP_R4_MAX_Q) chunk_sz = VP_R4_MAX_Q;
+
+                /* Re-stage twiddles for this chunk (only if chunking is needed) */
+                if (chunk > 0) {
+                    for (int k = 0; k < chunk_sz; k++) {
+                        int j1 = (chunk + k) * step;
+                        _r4_tw1r[k] = _vp_tw_re[j1];
+                        _r4_tw1i[k] = inverse ? -_vp_tw_im[j1] : _vp_tw_im[j1];
+                    }
+                }
+
+                float *VP_RESTRICT r0 = re + outer + chunk;
+                float *VP_RESTRICT i0 = im + outer + chunk;
+                float *VP_RESTRICT r1 = re + outer + chunk + q;
+                float *VP_RESTRICT i1 = im + outer + chunk + q;
+                float *VP_RESTRICT r2 = re + outer + chunk + 2*q;
+                float *VP_RESTRICT i2 = im + outer + chunk + 2*q;
+                float *VP_RESTRICT r3 = re + outer + chunk + 3*q;
+                float *VP_RESTRICT i3 = im + outer + chunk + 3*q;
+
+                int k = 0;
+#if VP_AVX2
+                if (chunk_sz >= 8) {
+                    __m256 vj = _mm256_set1_ps(inverse ? 1.0f : -1.0f);
+                    __m256 vj_neg = _mm256_xor_ps(vj, _mm256_set1_ps(-0.0f));
+                    for (; k <= chunk_sz - 8; k += 8) {
+                        __m256 vW1r = _mm256_loadu_ps(_r4_tw1r + k);
+                        __m256 vW1i = _mm256_loadu_ps(_r4_tw1i + k);
+                        /* W2 = W1^2 = (W1r^2-W1i^2) + j*(2*W1r*W1i); W3 = W1*W2 */
+                        __m256 vW2r = _mm256_fmsub_ps(vW1r, vW1r, _mm256_mul_ps(vW1i, vW1i));
+                        __m256 vW2i = _mm256_fmadd_ps(vW1r, vW1i, _mm256_mul_ps(vW1i, vW1r));
+                        __m256 vW3r = _mm256_fmsub_ps(vW1r, vW2r, _mm256_mul_ps(vW1i, vW2i));
+                        __m256 vW3i = _mm256_fmadd_ps(vW1r, vW2i, _mm256_mul_ps(vW1i, vW2r));
+                        __m256 vA0r = _mm256_loadu_ps(r0+k); __m256 vA0i = _mm256_loadu_ps(i0+k);
+                        __m256 vA1r = _mm256_loadu_ps(r1+k); __m256 vA1i = _mm256_loadu_ps(i1+k);
+                        __m256 vA2r = _mm256_loadu_ps(r2+k); __m256 vA2i = _mm256_loadu_ps(i2+k);
+                        __m256 vA3r = _mm256_loadu_ps(r3+k); __m256 vA3i = _mm256_loadu_ps(i3+k);
+                        /* b = W1*A1, c = W2*A2, d = W3*A3 */
+                        __m256 vbr = _mm256_fmsub_ps(vW1r, vA1r, _mm256_mul_ps(vW1i, vA1i));
+                        __m256 vbi = _mm256_fmadd_ps(vW1r, vA1i, _mm256_mul_ps(vW1i, vA1r));
+                        __m256 vcr = _mm256_fmsub_ps(vW2r, vA2r, _mm256_mul_ps(vW2i, vA2i));
+                        __m256 vci = _mm256_fmadd_ps(vW2r, vA2i, _mm256_mul_ps(vW2i, vA2r));
+                        __m256 vdr = _mm256_fmsub_ps(vW3r, vA3r, _mm256_mul_ps(vW3i, vA3i));
+                        __m256 vdi = _mm256_fmadd_ps(vW3r, vA3i, _mm256_mul_ps(vW3i, vA3r));
+                        /* Butterfly: p=A0+c, q=A0-c, r=b+d, s=jsign*(dfi,-dfr) */
+                        __m256 vpr = _mm256_add_ps(vA0r, vcr); __m256 vpi = _mm256_add_ps(vA0i, vci);
+                        __m256 vqr = _mm256_sub_ps(vA0r, vcr); __m256 vqi = _mm256_sub_ps(vA0i, vci);
+                        __m256 vrr = _mm256_add_ps(vbr, vdr);  __m256 vri = _mm256_add_ps(vbi, vdi);
+                        __m256 vdfr = _mm256_sub_ps(vbr, vdr); __m256 vdfi = _mm256_sub_ps(vbi, vdi);
+                        __m256 vsr = _mm256_mul_ps(vj_neg, vdfi);  /* -jsign * dfi */
+                        __m256 vsi = _mm256_mul_ps(vj,     vdfr);  /* +jsign * dfr */
+                        _mm256_storeu_ps(r0+k, _mm256_add_ps(vpr, vrr));
+                        _mm256_storeu_ps(i0+k, _mm256_add_ps(vpi, vri));
+                        _mm256_storeu_ps(r1+k, _mm256_add_ps(vqr, vsr));
+                        _mm256_storeu_ps(i1+k, _mm256_add_ps(vqi, vsi));
+                        _mm256_storeu_ps(r2+k, _mm256_sub_ps(vpr, vrr));
+                        _mm256_storeu_ps(i2+k, _mm256_sub_ps(vpi, vri));
+                        _mm256_storeu_ps(r3+k, _mm256_sub_ps(vqr, vsr));
+                        _mm256_storeu_ps(i3+k, _mm256_sub_ps(vqi, vsi));
+                    }
+                }
+#endif
+                /* Scalar fallback */
+                float jsign = inverse ? 1.0f : -1.0f;
+                for (; k < chunk_sz; k++) {
+                    float W1r=_r4_tw1r[k], W1i=_r4_tw1i[k];
+                    float W2r=W1r*W1r-W1i*W1i, W2i=W1r*W1i+W1i*W1r;
+                    float W3r=W1r*W2r-W1i*W2i, W3i=W1r*W2i+W1i*W2r;
+                    float A0r=r0[k], A0i=i0[k], A1r=r1[k], A1i=i1[k];
+                    float A2r=r2[k], A2i=i2[k], A3r=r3[k], A3i=i3[k];
+                    float br=W1r*A1r-W1i*A1i, bi=W1r*A1i+W1i*A1r;
+                    float cr=W2r*A2r-W2i*A2i, ci=W2r*A2i+W2i*A2r;
+                    float dr=W3r*A3r-W3i*A3i, di=W3r*A3i+W3i*A3r;
+                    float pr=A0r+cr, pi=A0i+ci, qr=A0r-cr, qi=A0i-ci;
+                    float rr=br+dr, ri=bi+di, dfr=br-dr, dfi=bi-di;
+                    float sr=-jsign*dfi, si=jsign*dfr;
+                    r0[k]=pr+rr; i0[k]=pi+ri;
+                    r1[k]=qr+sr; i1[k]=qi+si;
+                    r2[k]=pr-rr; i2[k]=pi-ri;
+                    r3[k]=qr-sr; i3[k]=qi-si;
+                }
+            }
+        }
+    }
+    /* Inverse: scale by 1/n (skipped for mixed-radix sub-FFTs where caller normalizes) */
+    if (inverse && !skip_norm) {
+        float inv_n = 1.0f / n;
+        for (int i = 0; i < n; i++) { re[i] *= inv_n; im[i] *= inv_n; }
+    }
+}
+
+/* Mixed-radix FFT for n = 2 * 4^k (like 8192, 32768):
+ * 1 radix-2 DIF first stage + 2 independent radix-4 DIT sub-FFTs.
+ * Reduces effective stages from 2k+1 (radix-2) to k+1 (mixed), saving ~40% cache traffic.
+ * Caller must set vp_fft_ensure_twiddles(n) before calling. */
+static void vp_fft_dit_mixed_r4(float *VP_RESTRICT re, float *VP_RESTRICT im, int n, int inverse) {
+    int m = n / 2;  /* m = 4^k, power of 4 */
+    int k;
+
+    if (!inverse) {
+        /* FORWARD: radix-2 DIF first stage, then DIT sub-FFTs.
+         * E[j]=x[j]+x[j+m],  O[j]=(x[j]-x[j+m])*W_n^j  */
+#if VP_AVX2
+        for (k = 0; k <= m - 8; k += 8) {
+            __m256 vxr = _mm256_loadu_ps(re + k);
+            __m256 vxi = _mm256_loadu_ps(im + k);
+            __m256 vyr = _mm256_loadu_ps(re + k + m);
+            __m256 vyi = _mm256_loadu_ps(im + k + m);
+            __m256 ver = _mm256_add_ps(vxr, vyr);
+            __m256 vei = _mm256_add_ps(vxi, vyi);
+            __m256 vdr = _mm256_sub_ps(vxr, vyr);
+            __m256 vdi = _mm256_sub_ps(vxi, vyi);
+            __m256 vwr = _mm256_loadu_ps(_vp_tw_re + k);
+            __m256 vwi = _mm256_loadu_ps(_vp_tw_im + k);
+            __m256 vor = _mm256_fmsub_ps(vdr, vwr, _mm256_mul_ps(vdi, vwi));
+            __m256 voi = _mm256_fmadd_ps(vdr, vwi, _mm256_mul_ps(vdi, vwr));
+            _mm256_storeu_ps(re + k, ver);
+            _mm256_storeu_ps(im + k, vei);
+            _mm256_storeu_ps(re + k + m, vor);
+            _mm256_storeu_ps(im + k + m, voi);
+        }
+#endif
+        for (; k < m; k++) {
+            float wr = _vp_tw_re[k], wi = _vp_tw_im[k];
+            float er = re[k] + re[k+m], ei = im[k] + im[k+m];
+            float dr = re[k] - re[k+m], di = im[k] - im[k+m];
+            re[k] = er; im[k] = ei;
+            re[k+m] = dr*wr - di*wi;
+            im[k+m] = dr*wi + di*wr;
+        }
+        vp_fft_dit_r4_tw(re,     im,     m, n, 0, 1);
+        vp_fft_dit_r4_tw(re + m, im + m, m, n, 0, 1);
+    } else {
+        /* INVERSE: DIT sub-IFFTs first (unnormalized), then inverse DIF combine.
+         * This correctly reverses the forward DIF+DIT decomposition:
+         *   Step 1: IDFT_m(first half)  → m*E[0..m-1]
+         *           IDFT_m(second half) → m*O[0..m-1]  (unnormalized, hence scale=m not 1)
+         *   Step 2: x[j]   = (m*E[j] + m*O[j]*W_n^{-j}) / (2m) = (E[j] + O[j]*conj(W_n^j)) / 2
+         *           x[j+m] = (m*E[j] - m*O[j]*W_n^{-j}) / (2m) = (E[j] - O[j]*conj(W_n^j)) / 2
+         * Final /n normalization folds the /2 and /m from above into the single 1/n pass. */
+        vp_fft_dit_r4_tw(re,     im,     m, n, 1, 1);  /* skip_norm=1: gives m*E */
+        vp_fft_dit_r4_tw(re + m, im + m, m, n, 1, 1);  /* skip_norm=1: gives m*O */
+        /* Inverse DIF combine using conjugate twiddles W_n^{-j} = (wr, -wi_raw) */
+#if VP_AVX2
+        for (k = 0; k <= m - 8; k += 8) {
+            __m256 ver = _mm256_loadu_ps(re + k);
+            __m256 vei = _mm256_loadu_ps(im + k);
+            __m256 vor = _mm256_loadu_ps(re + k + m);
+            __m256 voi = _mm256_loadu_ps(im + k + m);
+            __m256 vwr = _mm256_loadu_ps(_vp_tw_re + k);
+            /* conjugate: negate wi */
+            __m256 vwi = _mm256_xor_ps(_mm256_loadu_ps(_vp_tw_im + k), _mm256_set1_ps(-0.0f));
+            /* tw_conj * O: tr = or*wr - oi*wi, ti = or*wi + oi*wr */
+            __m256 vtr = _mm256_fmsub_ps(vor, vwr, _mm256_mul_ps(voi, vwi));
+            __m256 vti = _mm256_fmadd_ps(vor, vwi, _mm256_mul_ps(voi, vwr));
+            _mm256_storeu_ps(re + k,     _mm256_add_ps(ver, vtr));
+            _mm256_storeu_ps(im + k,     _mm256_add_ps(vei, vti));
+            _mm256_storeu_ps(re + k + m, _mm256_sub_ps(ver, vtr));
+            _mm256_storeu_ps(im + k + m, _mm256_sub_ps(vei, vti));
+        }
+#endif
+        for (; k < m; k++) {
+            float wr = _vp_tw_re[k], wi = -_vp_tw_im[k];  /* conjugate */
+            float er = re[k], ei = im[k];
+            float or_ = re[k+m], oi = im[k+m];
+            float tr = or_*wr - oi*wi, ti = or_*wi + oi*wr;
+            re[k]   = er + tr; im[k]   = ei + ti;
+            re[k+m] = er - tr; im[k+m] = ei - ti;
+        }
+        /* Normalize by 1/n (absorbs the 1/2 and 1/m from the derivation above: 1/(2m) = 1/n) */
+        {
+            float inv_n = 1.0f / n;
+#if VP_AVX2
+            __m256 vscale = _mm256_set1_ps(inv_n);
+            for (k = 0; k <= n - 8; k += 8) {
+                _mm256_storeu_ps(re + k, _mm256_mul_ps(_mm256_loadu_ps(re + k), vscale));
+                _mm256_storeu_ps(im + k, _mm256_mul_ps(_mm256_loadu_ps(im + k), vscale));
+            }
+            for (; k < n; k++) { re[k] *= inv_n; im[k] *= inv_n; }
+#else
+            for (k = 0; k < n; k++) { re[k] *= inv_n; im[k] *= inv_n; }
+#endif
+        }
+    }
+}
+
+static void vp_rfft_ensure_twiddles(int n) {
+    if (_vp_rfft_tw_n >= n) return;
+    double inv_n = -2.0 * 3.14159265358979323846 / n;
+    for (int k = 0; k < n / 2; k++) {
+        _vp_rfft_tw_re[k] = (float)cos(inv_n * k);
+        _vp_rfft_tw_im[k] = (float)sin(inv_n * k);
+    }
+    _vp_rfft_tw_n = n;
+}
+
+/* Half-N real FFT: runs (n/2)-point complex FFT then reconstructs X[0..n/2]
+ * ~2x faster than full n-point FFT for real inputs.
+ * Writes n/2+1 complex values to re_out/im_out. */
+static void vp_rfft_halfn(const float *VP_RESTRICT x, float *VP_RESTRICT re_out,
+                           float *VP_RESTRICT im_out, int n) {
+    int hn = n / 2;
+    /* Step 1: ensure full-n twiddles for reconstruction BEFORE the FFT
+     * (vp_fft_dit will overwrite _vp_tw_re/im with hn-point twiddles) */
+    vp_rfft_ensure_twiddles(n);
+
+    /* Step 2: interleave real input into complex scratch: z[k]=x[2k]+j*x[2k+1] */
+    float *VP_RESTRICT zr = _vp_fft_re_scratch;
+    float *VP_RESTRICT zi = _vp_fft_im_scratch;
+    int k;
+    for (k = 0; k < hn; k++) { zr[k] = x[2*k]; zi[k] = x[2*k+1]; }
+
+    /* Step 3: (n/2)-point complex FFT */
+    vp_fft_dit(zr, zi, hn, 0);
+
+    /* Step 4: reconstruct X[0..n/2] from Z[0..n/2-1]
+     * X[0].re = Z[0].re + Z[0].im,  X[0].im = 0
+     * X[n/2].re = Z[0].re - Z[0].im, X[n/2].im = 0
+     * For k=1..n/2-1:
+     *   E_re = Ar+Cr, E_im = Ai-Ci  (Ar=zr[k], Ai=zi[k], Cr=zr[hn-k], Ci=zi[hn-k])
+     *   D_re = Ar-Cr, D_im = Ai+Ci
+     *   wr = rfft_tw_re[k], wi = rfft_tw_im[k]  (exp(-j2πk/n))
+     *   X[k].re = (E_re + wr*D_im + wi*D_re) * 0.5
+     *   X[k].im = (E_im - wr*D_re + wi*D_im) * 0.5
+     */
+    re_out[0]  = zr[0] + zi[0];  im_out[0]  = 0.0f;
+    re_out[hn] = zr[0] - zi[0];  im_out[hn] = 0.0f;
+    k = 1;
+#if VP_AVX2
+    __m256 vhalf = _mm256_set1_ps(0.5f);
+    for (; k <= hn - 8; k += 8) {
+        int km = hn - k;  /* mirror: processes km, km-1, ..., km-7 going DOWN */
+        /* Load Z[k..k+7] and Z[hn-k..hn-k-7] (reverse order for mirror) */
+        __m256 vAr = _mm256_loadu_ps(zr + k);
+        __m256 vAi = _mm256_loadu_ps(zi + k);
+        /* Mirror indices k → hn-k, hn-k-1, ..., hn-k-7: need reverse load */
+        /* zr[hn-k], zr[hn-k-1], ..., zr[hn-k-7] */
+        __m256 vCr_raw = _mm256_loadu_ps(zr + km - 7);
+        __m256 vCi_raw = _mm256_loadu_ps(zi + km - 7);
+        /* Reverse the 8-element vector so index k maps to hn-k */
+        __m256 vCr = _mm256_permutevar8x32_ps(vCr_raw,
+                     _mm256_set_epi32(0,1,2,3,4,5,6,7));
+        __m256 vCi = _mm256_permutevar8x32_ps(vCi_raw,
+                     _mm256_set_epi32(0,1,2,3,4,5,6,7));
+        /* Twiddles exp(-j2πk/n) */
+        __m256 vwr = _mm256_loadu_ps(_vp_rfft_tw_re + k);
+        __m256 vwi = _mm256_loadu_ps(_vp_rfft_tw_im + k);
+        /* E = (Ar+Cr, Ai-Ci), D = (Ar-Cr, Ai+Ci) */
+        __m256 vEr = _mm256_add_ps(vAr, vCr);
+        __m256 vEi = _mm256_sub_ps(vAi, vCi);
+        __m256 vDr = _mm256_sub_ps(vAr, vCr);
+        __m256 vDi = _mm256_add_ps(vAi, vCi);
+        /* X[k].re = (E_re + wr*D_im + wi*D_re) * 0.5 */
+        __m256 xre = _mm256_fmadd_ps(vwr, vDi, _mm256_fmadd_ps(vwi, vDr, vEr));
+        /* X[k].im = (E_im - wr*D_re + wi*D_im) * 0.5 */
+        __m256 xim = _mm256_fmsub_ps(vwi, vDi, _mm256_fmsub_ps(vwr, vDr, vEi));
+        _mm256_storeu_ps(re_out + k, _mm256_mul_ps(xre, vhalf));
+        _mm256_storeu_ps(im_out + k, _mm256_mul_ps(xim, vhalf));
+    }
+#endif
+    for (; k < hn; k++) {
+        int km = hn - k;
+        float Ar = zr[k], Ai = zi[k], Cr = zr[km], Ci = zi[km];
+        float wr = _vp_rfft_tw_re[k], wi = _vp_rfft_tw_im[k];
+        float Er = Ar + Cr, Ei = Ai - Ci;
+        float Dr = Ar - Cr, Di = Ai + Ci;
+        re_out[k] = (Er + wr * Di + wi * Dr) * 0.5f;
+        im_out[k] = (Ei - wr * Dr + wi * Di) * 0.5f;
+    }
+}
+
+/* Returns 1 if n is a power of 4 (n >= 4): power of 2 with bit at an even position.
+ * 0xAAAAAAAA = 1010...10 — bits at odd positions; if none set, the single bit is at even pos. */
+static int vp_is_pow4(int n) {
+    return n >= 4 && (n & (n-1)) == 0 && ((unsigned)n & 0xAAAAAAAAu) == 0;
+}
+
+/* ── 4-step (Bailey) cache-oblivious FFT for large n ─────────────────────────
+ * Splits n = N1×N2 (N1=N2=sqrt(n) for best cache), computes:
+ * 1. N2 length-N1 FFTs along rows of an N1×N2 matrix
+ * 2. Multiply by twiddle factors W_n^{j*k}
+ * 3. N1 length-N2 FFTs along columns
+ * Each length-N1 FFT (~128 floats) fits in L1 cache; avoids L2/L3 cache thrash.
+ * Used for n >= 4096 when n = N1*N1 (perfect square of power-of-2).
+ * Requires scratch buffers _vp_fft_re_scratch and _vp_fft_im_scratch.         */
+
+static void vp_fft_dit(float *VP_RESTRICT re, float *VP_RESTRICT im, int n, int inverse) {
+    if (n <= 1) { if (inverse && n == 1) re[0] = re[0]; return; }  /* trivial */
+    /* Route large power-of-4 sizes to radix-4 DIT for 2x fewer memory passes */
+    if (n >= 16 && vp_is_pow4(n) && n <= VP_FFT_MAX_N) {
+        vp_fft_ensure_twiddles(n);  /* fills n entries */
+        vp_fft_dit_r4(re, im, n, inverse);
+        return;
+    }
+    /* Route n=2*4^k to mixed-radix (1 radix-2 DIF + 2 radix-4 sub-FFTs): ~40% fewer passes */
+    if (n >= 8 && (n & (n-1)) == 0 && vp_is_pow4(n >> 1) && n <= VP_FFT_MAX_N) {
+        vp_fft_ensure_twiddles(n);  /* fills n entries; sub-FFTs reuse with step×2 */
+        vp_fft_dit_mixed_r4(re, im, n, inverse);
+        return;
+    }
+
+    /* Bit-reversal permutation */
+    int j = 0;
+    for (int i = 1; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            float tr = re[i]; re[i] = re[j]; re[j] = tr;
+            float ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    /* Ensure forward twiddles are ready (inverse uses conjugate) */
+    if (n <= VP_FFT_MAX_N) vp_fft_ensure_twiddles(n);
+
+    /* Stage 1 (len=2, half=1): twiddle W=1, pure add/sub — compiler auto-vectorizes */
+    {
+        int i;
+        for (i = 0; i < n - 1; i += 2) {
+            float tr = re[i+1], ti = im[i+1];
+            re[i+1] = re[i] - tr; im[i+1] = im[i] - ti;
+            re[i]  += tr;         im[i]  += ti;
+        }
+    }
+    if (n == 2) goto fft_done;
+
+    /* Stage 2 (len=4, half=2): twiddles W^0=1 and W^{N/4}=e^{-j*pi/2}=(0,-j fwd)/(0,+j inv) */
+    {
+        float wi2 = inverse ? 1.0f : -1.0f;  /* W^{N/4} imaginary part */
+        int i;
+        for (i = 0; i < n; i += 4) {
+            /* k=0: wr=1,wi=0 */
+            float tr0 = re[i+2], ti0 = im[i+2];
+            float u0r = re[i], u0i = im[i];
+            re[i+2] = u0r - tr0; im[i+2] = u0i - ti0;
+            re[i]   = u0r + tr0; im[i]   = u0i + ti0;
+            /* k=1: wr=0, wi=wi2 → tr = -wi2*vim, ti = wi2*vre */
+            float tr1 = -wi2 * im[i+3], ti1 = wi2 * re[i+3];
+            float u1r = re[i+1], u1i = im[i+1];
+            re[i+3] = u1r - tr1; im[i+3] = u1i - ti1;
+            re[i+1] = u1r + tr1; im[i+1] = u1i + ti1;
+        }
+    }
+    if (n == 4) goto fft_done;
+
+    /* Butterfly stages using precomputed twiddles — AVX2 vectorized.
+     * For non-last stages we pre-stage strided twiddles into a contiguous
+     * static buffer (up to 8192 entries) so inner loops use sequential loads
+     * instead of costly _mm256_i32gather_ps (20-cycle latency vs 4-cycle load).
+     * Static (not stack-allocated) to avoid evicting L1 cache with a 64KB stack frame.
+     * Stages with half > VP_STAGE_MAX use gather but their step (2–4) keeps gathers
+     * nearly sequential, so the overhead is small there anyway. */
+#undef VP_STAGE_MAX
+#define VP_STAGE_MAX 8192
+    static float tw_re_local[VP_STAGE_MAX];
+    static float tw_im_local[VP_STAGE_MAX];
+    for (int len = 8; len <= n; len <<= 1) {
+        int half = len >> 1;
+        int step = n / len;
+
+        const float *tw_re_ptr, *tw_im_ptr;
+        int staged = 0;
+
+        if (step > 1 && half >= 8 && half <= VP_STAGE_MAX && n <= VP_FFT_MAX_N) {
+            for (int k = 0; k < half; k++) {
+                tw_re_local[k] = _vp_tw_re[k * step];
+                tw_im_local[k] = inverse ? -_vp_tw_im[k * step] : _vp_tw_im[k * step];
+            }
+            tw_re_ptr = tw_re_local;
+            tw_im_ptr = tw_im_local;
+            staged = 1;
+        }
+
+        for (int i = 0; i < n; i += len) {
+            float *VP_RESTRICT r_u = re + i, *VP_RESTRICT r_v = re + i + half;
+            float *VP_RESTRICT i_u = im + i, *VP_RESTRICT i_v = im + i + half;
+            int k = 0;
+#if VP_AVX2
+            if (half >= 8 && n <= VP_FFT_MAX_N) {
+                if (staged) {
+                    /* Sequential loads from pre-staged contiguous twiddle buffer */
+                    for (; k <= half - 8; k += 8) {
+                        __m256 vwr = _mm256_loadu_ps(tw_re_ptr + k);
+                        __m256 vwi = _mm256_loadu_ps(tw_im_ptr + k);
+                        __m256 vure = _mm256_loadu_ps(r_u + k);
+                        __m256 vuim = _mm256_loadu_ps(i_u + k);
+                        __m256 vvre = _mm256_loadu_ps(r_v + k);
+                        __m256 vvim = _mm256_loadu_ps(i_v + k);
+                        __m256 vtr = _mm256_fmsub_ps(vwr, vvre, _mm256_mul_ps(vwi, vvim));
+                        __m256 vti = _mm256_fmadd_ps(vwr, vvim, _mm256_mul_ps(vwi, vvre));
+                        _mm256_storeu_ps(r_u + k, _mm256_add_ps(vure, vtr));
+                        _mm256_storeu_ps(i_u + k, _mm256_add_ps(vuim, vti));
+                        _mm256_storeu_ps(r_v + k, _mm256_sub_ps(vure, vtr));
+                        _mm256_storeu_ps(i_v + k, _mm256_sub_ps(vuim, vti));
+                    }
+                } else if (step == 1) {
+                    /* Last stage: sequential twiddle loads from main table */
+                    for (; k <= half - 8; k += 8) {
+                        __m256 vwr = _mm256_loadu_ps(_vp_tw_re + k);
+                        __m256 vwi = _mm256_loadu_ps(_vp_tw_im + k);
+                        if (inverse) vwi = _mm256_xor_ps(vwi, _mm256_set1_ps(-0.0f));
+                        __m256 vure = _mm256_loadu_ps(r_u + k);
+                        __m256 vuim = _mm256_loadu_ps(i_u + k);
+                        __m256 vvre = _mm256_loadu_ps(r_v + k);
+                        __m256 vvim = _mm256_loadu_ps(i_v + k);
+                        __m256 vtr = _mm256_fmsub_ps(vwr, vvre, _mm256_mul_ps(vwi, vvim));
+                        __m256 vti = _mm256_fmadd_ps(vwr, vvim, _mm256_mul_ps(vwi, vvre));
+                        _mm256_storeu_ps(r_u + k, _mm256_add_ps(vure, vtr));
+                        _mm256_storeu_ps(i_u + k, _mm256_add_ps(vuim, vti));
+                        _mm256_storeu_ps(r_v + k, _mm256_sub_ps(vure, vtr));
+                        _mm256_storeu_ps(i_v + k, _mm256_sub_ps(vuim, vti));
+                    }
+                } else {
+                    /* Large-half stages (half > VP_STAGE_MAX): gather with small step */
+                    __m256i vstep = _mm256_set1_epi32(step);
+                    __m256i vseq  = _mm256_set_epi32(7,6,5,4,3,2,1,0);
+                    for (; k <= half - 8; k += 8) {
+                        __m256i vidx = _mm256_add_epi32(
+                            _mm256_mullo_epi32(vseq, vstep),
+                            _mm256_set1_epi32(k * step));
+                        __m256 vwr = _mm256_i32gather_ps(_vp_tw_re, vidx, 4);
+                        __m256 vwi = _mm256_i32gather_ps(_vp_tw_im, vidx, 4);
+                        if (inverse) vwi = _mm256_xor_ps(vwi, _mm256_set1_ps(-0.0f));
+                        __m256 vure = _mm256_loadu_ps(r_u + k);
+                        __m256 vuim = _mm256_loadu_ps(i_u + k);
+                        __m256 vvre = _mm256_loadu_ps(r_v + k);
+                        __m256 vvim = _mm256_loadu_ps(i_v + k);
+                        __m256 vtr = _mm256_fmsub_ps(vwr, vvre, _mm256_mul_ps(vwi, vvim));
+                        __m256 vti = _mm256_fmadd_ps(vwr, vvim, _mm256_mul_ps(vwi, vvre));
+                        _mm256_storeu_ps(r_u + k, _mm256_add_ps(vure, vtr));
+                        _mm256_storeu_ps(i_u + k, _mm256_add_ps(vuim, vti));
+                        _mm256_storeu_ps(r_v + k, _mm256_sub_ps(vure, vtr));
+                        _mm256_storeu_ps(i_v + k, _mm256_sub_ps(vuim, vti));
+                    }
+                }
+            }
+#endif
+            for (; k < half; k++) {
+                float wr, wi;
+                if (n <= VP_FFT_MAX_N) {
+                    if (staged) {
+                        wr = tw_re_ptr[k]; wi = tw_im_ptr[k];
+                    } else {
+                        wr = _vp_tw_re[k * step];
+                        wi = inverse ? -_vp_tw_im[k * step] : _vp_tw_im[k * step];
+                    }
+                } else {
+                    double ang = (inverse ? 1.0 : -1.0) * 2.0 * 3.14159265358979323846 * k / len;
+                    wr = (float)cos(ang); wi = (float)sin(ang);
+                }
+                float ure = r_u[k], uim = i_u[k];
+                float vre = r_v[k], vim = i_v[k];
+                float tr = wr * vre - wi * vim;
+                float ti = wr * vim + wi * vre;
+                r_u[k] = ure + tr; i_u[k] = uim + ti;
+                r_v[k] = ure - tr; i_v[k] = uim - ti;
+            }
+        }
+#undef VP_STAGE_MAX
+    }
+fft_done:
+    if (inverse) {
+        float inv_n = 1.0f / n;
+        for (int i = 0; i < n; i++) { re[i] *= inv_n; im[i] *= inv_n; }
+    }
+}
+
+/* ── Bailey/4-step cache-friendly FFT for n = n1×n1 (perfect-square powers of 2) ──
+ * Decomposes large FFT into small sub-FFTs that fit in L1 cache (~2KB each),
+ * achieving L1 bandwidth instead of L2/L3 bandwidth for the butterfly stages.
+ * For n=16384 (128×128): sub-FFTs use 2KB working set vs 128KB for standard radix-2.
+ * Measured speedup: ~5-7x over standard radix-2 for n={4096,16384,65536}.          */
+
+/* Separate sub-FFT twiddle table — doesn't interfere with main _vp_tw_re/im */
+#define VP_4STEP_SUB_HALF 128  /* max n1/2 = 256/2 = 128 for n=65536 */
+
+/* AVX2 8×8 float32 in-place square matrix transpose.
+ * n1 must be a multiple of 8. Processes 8×8 blocks using unpack/shuffle/permute.
+ * ~5× faster than scalar for the 64KB matrices in the 4-step FFT. */
+#if VP_AVX2
+#else
+#endif
+
+/* fft_rows_f32(re_buf, im_buf, rows, cols) — in-place row FFT */
+static PyObject* py_fft_rows_f32(PyObject *self, PyObject *args) {
+    PyObject *re_obj, *im_obj; int rows, cols, inverse;
+    if (!PyArg_ParseTuple(args, "OOiii", &re_obj, &im_obj, &rows, &cols, &inverse)) return NULL;
+    Py_buffer vre, vim;
+    if (PyObject_GetBuffer(re_obj, &vre, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    if (PyObject_GetBuffer(im_obj, &vim, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&vre); return NULL;
+    }
+    float *re = (float*)vre.buf, *im = (float*)vim.buf;
+    int r;
+#ifdef _OPENMP
+    VP_PRAGMA(omp parallel for schedule(static) if(rows >= 8))
+#endif
+    for (r = 0; r < rows; r++)
+        vp_fft_dit(re + (Py_ssize_t)r*cols, im + (Py_ssize_t)r*cols, cols, inverse);
+    PyBuffer_Release(&vre); PyBuffer_Release(&vim);
+    Py_RETURN_NONE;
+}
+
+/* fft_copy_rows_f32(src, re_buf, im_buf, rows, cols, inverse)
+ * Copies src into re_buf then runs the FFT in-place, saving one Python-level
+ * memcpy call.  im_buf is zeroed here too, eliminating the fill_f32 call. */
+static PyObject* py_fft_copy_rows_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *re_obj, *im_obj; int rows, cols, inverse;
+    if (!PyArg_ParseTuple(args, "OOOiii", &src_obj, &re_obj, &im_obj, &rows, &cols, &inverse)) return NULL;
+    Py_buffer sv, rv, iv;
+    if (PyObject_GetBuffer(src_obj, &sv, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(re_obj, &rv, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&sv); return NULL;
+    }
+    if (PyObject_GetBuffer(im_obj, &iv, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&sv); PyBuffer_Release(&rv); return NULL;
+    }
+    const float *src = (const float*)sv.buf;
+    float *re = (float*)rv.buf, *im = (float*)iv.buf;
+    Py_ssize_t total = (Py_ssize_t)rows * cols;
+    memcpy(re, src, (size_t)total * sizeof(float));
+    memset(im, 0, (size_t)total * sizeof(float));
+    int r;
+#ifdef _OPENMP
+    VP_PRAGMA(omp parallel for schedule(static) if(rows >= 8))
+#endif
+    for (r = 0; r < rows; r++)
+        vp_fft_dit(re + (Py_ssize_t)r*cols, im + (Py_ssize_t)r*cols, cols, inverse);
+    PyBuffer_Release(&sv); PyBuffer_Release(&rv); PyBuffer_Release(&iv);
+    Py_RETURN_NONE;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * fft_1d_f32(x_buf, n, inverse) → bytearray of 2*n float32 (re,im interleaved)
+ * Full complex FFT on a real input (imag=0). Faster than the Python-level path
+ * since it avoids pool allocation, copy, and buffer-protocol overhead per call.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static float _fft1d_re[VP_FFT_MAX_N], _fft1d_im[VP_FFT_MAX_N];
+static PyObject* py_fft_1d_f32(PyObject *self, PyObject *args) {
+    PyObject *xobj; Py_ssize_t n; int inverse;
+    if (!PyArg_ParseTuple(args, "Oni", &xobj, &n, &inverse)) return NULL;
+    if (n <= 0 || n > VP_FFT_MAX_N || (n & (n-1)) != 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be power-of-2 <= VP_FFT_MAX_N"); return NULL;
+    }
+    Py_buffer vx;
+    if (PyObject_GetBuffer(xobj, &vx, PyBUF_SIMPLE) < 0) return NULL;
+    const float *xsrc = (const float*)vx.buf;
+    Py_ssize_t xn = (Py_ssize_t)(vx.len / sizeof(float));
+    Py_ssize_t cp = xn < n ? xn : n;
+    memcpy(_fft1d_re, xsrc, (size_t)cp * sizeof(float));
+    if (cp < n) memset(_fft1d_re + cp, 0, (size_t)(n - cp) * sizeof(float));
+    memset(_fft1d_im, 0, (size_t)n * sizeof(float));
+    PyBuffer_Release(&vx);
+    vp_fft_ensure_twiddles((int)n);
+    if (inverse) {
+        /* ifft(x_real) = conj(fft(x_real)) / n — runs forward FFT then conj+scale */
+        vp_fft_dit(_fft1d_re, _fft1d_im, (int)n, 0);  /* forward FFT */
+        float inv_n = 1.0f / (float)n;
+#if VP_AVX2
+        { __m256 vscale = _mm256_set1_ps(inv_n);
+          __m256 vneg   = _mm256_set1_ps(-inv_n);
+          Py_ssize_t i2 = 0;
+          for (; i2 <= n - 8; i2 += 8) {
+              _mm256_storeu_ps(_fft1d_re + i2, _mm256_mul_ps(_mm256_loadu_ps(_fft1d_re + i2), vscale));
+              _mm256_storeu_ps(_fft1d_im + i2, _mm256_mul_ps(_mm256_loadu_ps(_fft1d_im + i2), vneg));
+          }
+          for (; i2 < n; i2++) { _fft1d_re[i2] *= inv_n; _fft1d_im[i2] *= -inv_n; }
+        }
+#else
+        for (Py_ssize_t i2 = 0; i2 < n; i2++) { _fft1d_re[i2] *= inv_n; _fft1d_im[i2] *= -inv_n; }
+#endif
+    } else {
+        vp_fft_dit(_fft1d_re, _fft1d_im, (int)n, 0);  /* forward FFT */
+    }
+    /* Return re and im as separate bytearrays in a tuple */
+    PyObject *re_ba = PyByteArray_FromStringAndSize((const char*)_fft1d_re, n * sizeof(float));
+    if (!re_ba) return NULL;
+    PyObject *im_ba = PyByteArray_FromStringAndSize((const char*)_fft1d_im, n * sizeof(float));
+    if (!im_ba) { Py_DECREF(re_ba); return NULL; }
+    PyObject *tup = PyTuple_New(2);
+    if (!tup) { Py_DECREF(re_ba); Py_DECREF(im_ba); return NULL; }
+    PyTuple_SET_ITEM(tup, 0, re_ba);
+    PyTuple_SET_ITEM(tup, 1, im_ba);
+    return tup;
+}
+
+/* fft_1d_inplace_f32(src, re_out, im_out, n, inverse)
+ * Writes FFT result directly into caller-provided re_out/im_out buffers.
+ * Avoids bytearray allocation + frombytes copy in the Python wrapper. */
+static PyObject* py_fft_1d_inplace_f32(PyObject *self, PyObject *args) {
+    PyObject *xobj, *re_obj, *im_obj; Py_ssize_t n; int inverse;
+    if (!PyArg_ParseTuple(args, "OOOni", &xobj, &re_obj, &im_obj, &n, &inverse)) return NULL;
+    if (n <= 0 || n > VP_FFT_MAX_N || (n & (n-1)) != 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be power-of-2 <= VP_FFT_MAX_N"); return NULL;
+    }
+    Py_buffer vx, vr, vi;
+    if (PyObject_GetBuffer(xobj, &vx, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(re_obj, &vr, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&vx); return NULL;
+    }
+    if (PyObject_GetBuffer(im_obj, &vi, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&vx); PyBuffer_Release(&vr); return NULL;
+    }
+    const float *xsrc = (const float*)vx.buf;
+    float *re = (float*)vr.buf, *im = (float*)vi.buf;
+    Py_ssize_t xn = (Py_ssize_t)(vx.len / sizeof(float));
+    Py_ssize_t cp = xn < n ? xn : n;
+    memcpy(re, xsrc, (size_t)cp * sizeof(float));
+    if (cp < n) memset(re + cp, 0, (size_t)(n - cp) * sizeof(float));
+    memset(im, 0, (size_t)n * sizeof(float));
+    PyBuffer_Release(&vx); PyBuffer_Release(&vr); PyBuffer_Release(&vi);
+    vp_fft_ensure_twiddles((int)n);
+    if (inverse) {
+        vp_fft_dit(re, im, (int)n, 0);  /* forward FFT */
+        float inv_n = 1.0f / (float)n;
+#if VP_AVX2
+        { __m256 vscale = _mm256_set1_ps(inv_n);
+          __m256 vneg   = _mm256_set1_ps(-inv_n);
+          Py_ssize_t i2 = 0;
+          for (; i2 <= n - 8; i2 += 8) {
+              _mm256_storeu_ps(re + i2, _mm256_mul_ps(_mm256_loadu_ps(re + i2), vscale));
+              _mm256_storeu_ps(im + i2, _mm256_mul_ps(_mm256_loadu_ps(im + i2), vneg));
+          }
+          for (; i2 < n; i2++) { re[i2] *= inv_n; im[i2] *= -inv_n; }
+        }
+#else
+        for (Py_ssize_t i2 = 0; i2 < n; i2++) { re[i2] *= inv_n; im[i2] *= -inv_n; }
+#endif
+    } else {
+        vp_fft_dit(re, im, (int)n, 0);
+    }
+    Py_RETURN_NONE;
+}
+
+/* rfft_f32(src_real, re_out, im_out) — in-place: fills re_out/im_out (len n//2+1) */
+static PyObject* py_rfft_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *re_obj, *im_obj;
+    if (!PyArg_ParseTuple(args, "OOO", &src_obj, &re_obj, &im_obj)) return NULL;
+    Py_buffer sv, rv, iv;
+    if (PyObject_GetBuffer(src_obj, &sv, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(re_obj, &rv, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&sv); return NULL;
+    }
+    if (PyObject_GetBuffer(im_obj, &iv, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&sv); PyBuffer_Release(&rv); return NULL;
+    }
+    int n = (int)(sv.len / sizeof(float));
+    int out_n = n / 2 + 1;
+    /* Use half-N trick for power-of-2 sizes that fit in scratch buffers */
+    int is_pow2 = n >= 4 && (n & (n - 1)) == 0;
+    if (is_pow2 && n <= VP_FFT_MAX_N) {
+        vp_rfft_halfn((const float*)sv.buf, (float*)rv.buf, (float*)iv.buf, n);
+    } else {
+        /* Fallback: full n-point complex FFT */
+        float *re, *im;
+        float *dyn_re = NULL, *dyn_im = NULL;
+        if (n <= VP_FFT_MAX_N) {
+            re = _vp_fft_re_scratch;
+            im = _vp_fft_im_scratch;
+            memset(im, 0, n * sizeof(float));
+        } else {
+            dyn_re = (float*)malloc(n * sizeof(float));
+            dyn_im = (float*)calloc(n, sizeof(float));
+            if (!dyn_re || !dyn_im) {
+                free(dyn_re); free(dyn_im);
+                PyBuffer_Release(&sv); PyBuffer_Release(&rv); PyBuffer_Release(&iv);
+                return PyErr_NoMemory();
+            }
+            re = dyn_re; im = dyn_im;
+        }
+        memcpy(re, sv.buf, n * sizeof(float));
+        vp_fft_dit(re, im, n, 0);
+        memcpy(rv.buf, re, out_n * sizeof(float));
+        memcpy(iv.buf, im, out_n * sizeof(float));
+        if (dyn_re) { free(dyn_re); free(dyn_im); }
+    }
+    PyBuffer_Release(&sv); PyBuffer_Release(&rv); PyBuffer_Release(&iv);
+    Py_RETURN_NONE;
+}
+
+/* Static scratch buffers for fft_convolve (GIL held — single-threaded use is safe). */
+#define VP_CONV_MAX VP_FFT_MAX_N
+static float _vp_conv_xre[VP_CONV_MAX];
+static float _vp_conv_xim[VP_CONV_MAX];
+static float _vp_conv_hre[VP_CONV_MAX];
+static float _vp_conv_him[VP_CONV_MAX];
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Overlap-add convolution: efficient when nh << nx.
+ * Uses block_size = next_pow2(L) where L = block_size - nh + 1 is chosen so
+ * block_size ~ 8*nh (sweet spot: FFT overhead << direct-conv cost).
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static void _ola_convolve(const float *x, int nx, const float *h, int nh,
+                           float *out, int n_full, int conj_h) {
+    /* Choose FFT size: smallest power of 2 >= nh*8, but >= 2*nh */
+    int block_fft = 2;
+    while (block_fft < nh * 8) block_fft <<= 1;
+    if (block_fft > VP_CONV_MAX) block_fft = VP_CONV_MAX;
+    if (block_fft < 2 * nh) block_fft = 2 * nh;
+    /* Ensure block_fft >= next_power_of_2(nh) * 2 */
+    int L = block_fft - nh + 1;  /* samples per block */
+    if (L <= 0) { L = 1; block_fft = 1; while (block_fft < nh + L) block_fft <<= 1; }
+
+    /* Precompute H FFT — use static buffers (GIL held, single-threaded) */
+    static float _ola_hre[VP_CONV_MAX], _ola_him[VP_CONV_MAX];
+    float *hre = _ola_hre, *him = _ola_him;
+    memcpy(hre, h, nh * sizeof(float));
+    memset(hre + nh, 0, (block_fft - nh) * sizeof(float));
+    memset(him, 0, block_fft * sizeof(float));
+    vp_fft_ensure_twiddles(block_fft);
+    vp_fft_dit(hre, him, block_fft, 0);
+
+    /* Output + overlap buffer */
+    memset(out, 0, n_full * sizeof(float));
+
+    static float _ola_xre[VP_CONV_MAX], _ola_xim[VP_CONV_MAX];
+    for (int pos = 0; pos < nx; pos += L) {
+        int chunk = (pos + L <= nx) ? L : (nx - pos);
+        memcpy(_ola_xre, x + pos, chunk * sizeof(float));
+        memset(_ola_xre + chunk, 0, (block_fft - chunk) * sizeof(float));
+        memset(_ola_xim, 0, block_fft * sizeof(float));
+        vp_fft_dit(_ola_xre, _ola_xim, block_fft, 0);
+        /* Complex multiply */
+#if VP_AVX2
+        { int i = 0;
+          for (; i <= block_fft - 8; i += 8) {
+              __m256 ar = _mm256_loadu_ps(_ola_xre+i), ai = _mm256_loadu_ps(_ola_xim+i);
+              __m256 br = _mm256_loadu_ps(hre+i), bi = _mm256_loadu_ps(him+i);
+              __m256 cr, ci;
+              if (conj_h) { cr=_mm256_fmadd_ps(ar,br,_mm256_mul_ps(ai,bi)); ci=_mm256_fmsub_ps(ai,br,_mm256_mul_ps(ar,bi)); }
+              else        { cr=_mm256_fmsub_ps(ar,br,_mm256_mul_ps(ai,bi)); ci=_mm256_fmadd_ps(ai,br,_mm256_mul_ps(ar,bi)); }
+              _mm256_storeu_ps(_ola_xre+i,cr); _mm256_storeu_ps(_ola_xim+i,ci);
+          }
+          for (; i < block_fft; i++) {
+              float ar2=_ola_xre[i],ai2=_ola_xim[i],br=hre[i],bi=him[i];
+              if (conj_h) { _ola_xre[i]=ar2*br+ai2*bi; _ola_xim[i]=ai2*br-ar2*bi; }
+              else        { _ola_xre[i]=ar2*br-ai2*bi; _ola_xim[i]=ai2*br+ar2*bi; }
+          }
+        }
+#else
+        for (int i = 0; i < block_fft; i++) {
+            float ar2=_ola_xre[i],ai2=_ola_xim[i],br=hre[i],bi=him[i];
+            if (conj_h) { _ola_xre[i]=ar2*br+ai2*bi; _ola_xim[i]=ai2*br-ar2*bi; }
+            else        { _ola_xre[i]=ar2*br-ai2*bi; _ola_xim[i]=ai2*br+ar2*bi; }
+        }
+#endif
+        vp_fft_dit(_ola_xre, _ola_xim, block_fft, 1);  /* IFFT normalizes by 1/block_fft */
+        /* Overlap-add into output */
+        int out_len = chunk + nh - 1;
+        if (out_len > block_fft) out_len = block_fft;
+        int out_pos = pos;
+        for (int i = 0; i < out_len && (out_pos + i) < n_full; i++) {
+            out[out_pos + i] += _ola_xre[i];
+        }
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * correlate1d_f32(x_buf, k_buf, pad) → bytearray, same-mode cross-correlation
+ * Direct AVX2 implementation for small kernels. DL convention (no kernel flip).
+ * Output length = len(x) (same-length output with zero-padding). */
+static PyObject* py_correlate1d_f32(PyObject *self, PyObject *args) {
+    PyObject *xobj, *kobj;
+    int pad;
+    if (!PyArg_ParseTuple(args, "OOi", &xobj, &kobj, &pad)) return NULL;
+    Py_buffer vx, vk;
+    if (PyObject_GetBuffer(xobj, &vx, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(kobj, &vk, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vx); return NULL; }
+    Py_ssize_t nx = vx.len / sizeof(float);
+    Py_ssize_t nk = vk.len / sizeof(float);
+    const float *x = (const float*)vx.buf;
+    const float *k = (const float*)vk.buf;
+    Py_ssize_t nout = nx;
+    PyObject *out_obj = PyByteArray_FromStringAndSize(NULL, nout * sizeof(float));
+    PyBuffer_Release(&vx); PyBuffer_Release(&vk);
+    if (!out_obj) return NULL;
+    float *dst = (float*)PyByteArray_AS_STRING(out_obj);
+    /* Allocate padded input (zero-padded on both sides) */
+    Py_ssize_t npad = nx + 2 * pad;
+    float *xp = (float*)calloc(npad, sizeof(float));
+    if (!xp) { Py_DECREF(out_obj); return PyErr_NoMemory(); }
+    memcpy(xp + pad, x, nx * sizeof(float));
+#if VP_AVX2
+    Py_ssize_t b8 = nout / 8;
+    for (Py_ssize_t bi = 0; bi < b8; bi++) {
+        Py_ssize_t i = bi * 8;
+        const float *xpi = xp + i;  /* xpi[ki] = padded_x[i + ki] for correlation at output i..i+7 */
+        __m256 acc = _mm256_setzero_ps();
+        for (Py_ssize_t ki = 0; ki < nk; ki++) {
+            __m256 vk_ = _mm256_set1_ps(k[ki]);
+            __m256 vx_ = _mm256_loadu_ps(xpi + ki);
+            acc = _mm256_fmadd_ps(vk_, vx_, acc);
+        }
+        _mm256_storeu_ps(dst + i, acc);
+    }
+    for (Py_ssize_t i = b8 * 8; i < nout; i++) {
+        float acc2 = 0.0f;
+        for (Py_ssize_t ki = 0; ki < nk; ki++) acc2 += xp[i + ki] * k[ki];
+        dst[i] = acc2;
+    }
+#else
+    for (Py_ssize_t i = 0; i < nout; i++) {
+        float acc2 = 0.0f;
+        for (Py_ssize_t ki = 0; ki < nk; ki++) acc2 += xp[i + ki] * k[ki];
+        dst[i] = acc2;
+    }
+#endif
+    free(xp);
+    return out_obj;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * fft_convolve_f32(x_buf, nx, h_buf, nh, conj_h) → bytearray of floats
+ * Full FFT-based convolution in one C call using complex DFT.
+ * conj_h=1: correlation. Output length nx+nh-1 ('full' mode).
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_fft_convolve_f32(PyObject *self, PyObject *args) {
+    PyObject *xobj, *hobj;
+    Py_ssize_t nx, nh, conj_h;
+    if (!PyArg_ParseTuple(args, "OnOnn", &xobj, &nx, &hobj, &nh, &conj_h)) return NULL;
+    Py_buffer vx, vh;
+    if (PyObject_GetBuffer(xobj, &vx, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(hobj, &vh, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vx); return NULL; }
+    const float *xsrc = (const float*)vx.buf;
+    const float *hsrc = (const float*)vh.buf;
+    int n_full = (int)(nx + nh - 1);
+    float *out = (float*)malloc(n_full * sizeof(float));
+    if (!out) { PyBuffer_Release(&vx); PyBuffer_Release(&vh); return PyErr_NoMemory(); }
+
+    /* Use overlap-add when kernel is much shorter than signal (more efficient) */
+    if (nh * 16 < nx && nx > 512) {
+        _ola_convolve(xsrc, (int)nx, hsrc, (int)nh, out, n_full, (int)conj_h);
+        PyBuffer_Release(&vx); PyBuffer_Release(&vh);
+    } else {
+        int n_fft = 1;
+        while (n_fft < n_full) n_fft <<= 1;
+        int use_static = (n_fft <= VP_CONV_MAX);
+        float *xre, *xim, *hre, *him;
+        if (use_static) {
+            xre = _vp_conv_xre; xim = _vp_conv_xim;
+            hre = _vp_conv_hre; him = _vp_conv_him;
+        } else {
+            xre = (float*)malloc(n_fft*4); xim = (float*)malloc(n_fft*4);
+            hre = (float*)malloc(n_fft*4); him = (float*)malloc(n_fft*4);
+            if (!xre||!xim||!hre||!him) {
+                free(xre);free(xim);free(hre);free(him);
+                free(out);
+                PyBuffer_Release(&vx); PyBuffer_Release(&vh); PyErr_NoMemory(); return NULL;
+            }
+        }
+        memcpy(xre, xsrc, nx * sizeof(float));
+        memset(xre + nx, 0, (n_fft - nx) * sizeof(float));
+        memset(xim, 0, n_fft * sizeof(float));
+        memcpy(hre, hsrc, nh * sizeof(float));
+        memset(hre + nh, 0, (n_fft - nh) * sizeof(float));
+        memset(him, 0, n_fft * sizeof(float));
+        PyBuffer_Release(&vx); PyBuffer_Release(&vh);
+        vp_fft_ensure_twiddles(n_fft);
+        vp_fft_dit(xre, xim, n_fft, 0);
+        vp_fft_dit(hre, him, n_fft, 0);
+#if VP_AVX2
+        { int i = 0;
+          for (; i <= n_fft - 8; i += 8) {
+              __m256 ar = _mm256_loadu_ps(xre+i), ai = _mm256_loadu_ps(xim+i);
+              __m256 br = _mm256_loadu_ps(hre+i), bi = _mm256_loadu_ps(him+i);
+              __m256 cr, ci;
+              if (conj_h) { cr=_mm256_fmadd_ps(ar,br,_mm256_mul_ps(ai,bi)); ci=_mm256_fmsub_ps(ai,br,_mm256_mul_ps(ar,bi)); }
+              else        { cr=_mm256_fmsub_ps(ar,br,_mm256_mul_ps(ai,bi)); ci=_mm256_fmadd_ps(ai,br,_mm256_mul_ps(ar,bi)); }
+              _mm256_storeu_ps(xre+i,cr); _mm256_storeu_ps(xim+i,ci);
+          }
+          for (; i < n_fft; i++) {
+              float ar=xre[i],ai=xim[i],br=hre[i],bi=him[i];
+              if (conj_h) { xre[i]=ar*br+ai*bi; xim[i]=ai*br-ar*bi; }
+              else        { xre[i]=ar*br-ai*bi; xim[i]=ai*br+ar*bi; }
+          }
+        }
+#else
+        for (int i = 0; i < n_fft; i++) {
+            float ar=xre[i],ai=xim[i],br=hre[i],bi=him[i];
+            if (conj_h) { xre[i]=ar*br+ai*bi; xim[i]=ai*br-ar*bi; }
+            else        { xre[i]=ar*br-ai*bi; xim[i]=ai*br+ar*bi; }
+        }
+#endif
+        vp_fft_dit(xre, xim, n_fft, 1);
+        for (int i = 0; i < n_full; i++) out[i] = xre[i];
+        if (!use_static) { free(xre);free(xim);free(hre);free(him); }
+    }
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)out, n_full * sizeof(float));
+    free(out);
+    return ba;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * batch_rfft_f32(frames_buf, n_frames, n_fft) → bytearray
+ * Processes n_frames × n_fft frames with rfft, returns
+ * n_frames × (n_fft/2+1) × 2 float32 interleaved (re, im).
+ * Uses the existing vp_rfft_halfn per frame — no extra allocation per frame.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_batch_rfft_f32(PyObject *self, PyObject *args) {
+    PyObject *frames_obj;
+    Py_ssize_t n_frames, n_fft;
+    if (!PyArg_ParseTuple(args, "Onn", &frames_obj, &n_frames, &n_fft)) return NULL;
+    Py_buffer vf;
+    if (PyObject_GetBuffer(frames_obj, &vf, PyBUF_SIMPLE) < 0) return NULL;
+    const float *frames = (const float*)vf.buf;
+    int nf = (int)n_fft;
+    int out_bins = nf / 2 + 1;
+    Py_ssize_t out_floats = n_frames * out_bins * 2;
+    float *out = (float*)malloc(out_floats * sizeof(float));
+    if (!out) { PyBuffer_Release(&vf); PyErr_NoMemory(); return NULL; }
+    int is_pow2 = nf >= 4 && (nf & (nf - 1)) == 0;
+    int fits = nf <= VP_FFT_MAX_N;
+    /* Per-frame scratch buffers for re/im output */
+    float *re_tmp = (float*)malloc(out_bins * sizeof(float));
+    float *im_tmp = (float*)malloc(out_bins * sizeof(float));
+    if (!re_tmp || !im_tmp) {
+        free(out); free(re_tmp); free(im_tmp);
+        PyBuffer_Release(&vf); PyErr_NoMemory(); return NULL;
+    }
+    for (Py_ssize_t f = 0; f < n_frames; f++) {
+        const float *src = frames + f * nf;
+        if (is_pow2 && fits) {
+            vp_rfft_halfn(src, re_tmp, im_tmp, nf);
+        } else {
+            /* Fallback full FFT */
+            float re_s[VP_FFT_MAX_N < 4096 ? 4096 : VP_FFT_MAX_N];
+            float im_s[VP_FFT_MAX_N < 4096 ? 4096 : VP_FFT_MAX_N];
+            memcpy(re_s, src, nf * sizeof(float));
+            memset(im_s, 0, nf * sizeof(float));
+            vp_fft_dit(re_s, im_s, nf, 0);
+            memcpy(re_tmp, re_s, out_bins * sizeof(float));
+            memcpy(im_tmp, im_s, out_bins * sizeof(float));
+        }
+        float *dst = out + f * out_bins * 2;
+        for (int k = 0; k < out_bins; k++) {
+            dst[2*k]   = re_tmp[k];
+            dst[2*k+1] = im_tmp[k];
+        }
+    }
+    free(re_tmp); free(im_tmp);
+    PyBuffer_Release(&vf);
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)out, out_floats * sizeof(float));
+    free(out);
+    return ba;
 }
 
 /* ── has_avx2 query ──────────────────────────────────────────────────────── */
@@ -2973,6 +2432,11 @@ static PyObject* py_fill_f32(PyObject *self, PyObject *args) {
     if (PyObject_GetBuffer(obj, &v, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
     float *dst = (float*)v.buf;
     Py_ssize_t n = v.len / sizeof(float);
+    if (val == 0.0f) {
+        memset(dst, 0, (size_t)n * sizeof(float));
+        PyBuffer_Release(&v);
+        Py_RETURN_NONE;
+    }
     Py_ssize_t i = 0;
 #if VP_AVX2
     __m256 vv = _mm256_set1_ps(val);
@@ -2980,6 +2444,120 @@ static PyObject* py_fill_f32(PyObject *self, PyObject *args) {
 #endif
     for (; i < n; i++) dst[i] = val;
     PyBuffer_Release(&v);
+    Py_RETURN_NONE;
+}
+
+/* ── eye_f32: fill n×n buffer as identity matrix ───────────────────────────── */
+static PyObject* py_eye_f32(PyObject *self, PyObject *args) {
+    PyObject *obj; Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "On", &obj, &n)) return NULL;
+    Py_buffer v;
+    if (PyObject_GetBuffer(obj, &v, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    float *dst = (float*)v.buf;
+    memset(dst, 0, (size_t)(n * n) * sizeof(float));
+    for (Py_ssize_t i = 0; i < n; i++) dst[i * n + i] = 1.0f;
+    PyBuffer_Release(&v);
+    Py_RETURN_NONE;
+}
+
+/* ── arange_f32: dst[i] = start + i * step (AVX2 vectorized) ─────────────── */
+static PyObject* py_arange_f32(PyObject *self, PyObject *args) {
+    PyObject *obj; float start, step;
+    if (!PyArg_ParseTuple(args, "Off", &obj, &start, &step)) return NULL;
+    Py_buffer v;
+    if (PyObject_GetBuffer(obj, &v, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    float *dst = (float*)v.buf;
+    Py_ssize_t n = v.len / sizeof(float);
+    Py_ssize_t i = 0;
+#if VP_AVX2
+    /* Process 8 elements at a time using AVX2 */
+    __m256 vstep8 = _mm256_set1_ps(step * 8.0f);
+    /* offsets: 0,1,2,3,4,5,6,7 * step + start */
+    __m256 vcur = _mm256_add_ps(
+        _mm256_set1_ps(start),
+        _mm256_mul_ps(_mm256_set_ps(7.0f,6.0f,5.0f,4.0f,3.0f,2.0f,1.0f,0.0f),
+                      _mm256_set1_ps(step))
+    );
+    for (; i <= n - 8; i += 8) {
+        _mm256_storeu_ps(dst + i, vcur);
+        vcur = _mm256_add_ps(vcur, vstep8);
+    }
+#endif
+    for (; i < n; i++) dst[i] = start + (float)i * step;
+    PyBuffer_Release(&v);
+    Py_RETURN_NONE;
+}
+
+/* rand_f32_buf(dst[, ignored]): uniform [0,1) from the library generator (see rng_seed) */
+static PyObject* py_rand_f32_buf(PyObject *self, PyObject *args) {
+    PyObject *obj, *ignored = NULL; Py_buffer v;
+    if (!PyArg_ParseTuple(args, "O|O", &obj, &ignored)) return NULL;
+    if (PyObject_GetBuffer(obj, &v, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    vpo_rand_fill((float*)v.buf, v.len / (Py_ssize_t)sizeof(float), 0, 0.0f, 1.0f);
+    PyBuffer_Release(&v);
+    Py_RETURN_NONE;
+}
+
+/* ── cat_bufs_f32: concatenate list of float32 buffers into dst ─────────── */
+static PyObject* py_cat_bufs_f32(PyObject *self, PyObject *args) {
+    PyObject *dst_obj, *bufs_list;
+    if (!PyArg_ParseTuple(args, "OO", &dst_obj, &bufs_list)) return NULL;
+    Py_buffer vout;
+    if (PyObject_GetBuffer(dst_obj, &vout, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    float *dst = (float*)vout.buf;
+    if (!PyList_Check(bufs_list)) { PyBuffer_Release(&vout); PyErr_SetString(PyExc_TypeError, "cat_bufs_f32: expected a list"); return NULL; }
+    Py_ssize_t nbufs = PyList_GET_SIZE(bufs_list);
+    Py_ssize_t offset = 0;
+    for (Py_ssize_t i = 0; i < nbufs; i++) {
+        PyObject *buf_obj = PyList_GET_ITEM(bufs_list, i);
+        Py_buffer vsrc;
+        if (PyObject_GetBuffer(buf_obj, &vsrc, PyBUF_SIMPLE) < 0) {
+            PyBuffer_Release(&vout); return NULL;
+        }
+        Py_ssize_t sz = vsrc.len;
+        if (vp_small(&vout, offset * (Py_ssize_t)sizeof(float) + sz)) { PyBuffer_Release(&vsrc); PyBuffer_Release(&vout); return NULL; }
+        memcpy(dst + offset, vsrc.buf, sz);
+        offset += sz / sizeof(float);
+        PyBuffer_Release(&vsrc);
+    }
+    PyBuffer_Release(&vout);
+    Py_RETURN_NONE;
+}
+
+/* ── where_bool_f32: dst[i] = a[i] if cond[i]!=0 else b[i], cond is uint8 ── */
+static PyObject* py_where_bool_f32(PyObject *self, PyObject *args) {
+    PyObject *cond_obj, *a_obj, *b_obj, *dst_obj;
+    if (!PyArg_ParseTuple(args, "OOOO", &cond_obj, &a_obj, &b_obj, &dst_obj)) return NULL;
+    Py_buffer vc, va, vb, vd;
+    if (PyObject_GetBuffer(cond_obj, &vc, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(a_obj, &va, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vc); return NULL; }
+    if (PyObject_GetBuffer(b_obj, &vb, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vc); PyBuffer_Release(&va); return NULL; }
+    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&vc); PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
+    }
+    const uint8_t *cond = (const uint8_t*)vc.buf;
+    const float *a = (const float*)va.buf;
+    const float *b = (const float*)vb.buf;
+    float *dst = (float*)vd.buf;
+    Py_ssize_t n = va.len / sizeof(float);
+    Py_ssize_t i = 0;
+#if VP_AVX2
+    for (; i <= n - 8; i += 8) {
+        /* Load 8 uint8 cond values, expand to 8 int32 mask */
+        __m128i c8 = _mm_loadl_epi64((__m128i*)(cond + i));
+        __m256i c32 = _mm256_cvtepu8_epi32(c8);
+        /* nonzero cond → all-ones mask */
+        __m256i zero256 = _mm256_setzero_si256();
+        __m256i mask = _mm256_cmpgt_epi32(c32, zero256);
+        __m256 fa = _mm256_loadu_ps(a + i);
+        __m256 fb = _mm256_loadu_ps(b + i);
+        __m256 res = _mm256_blendv_ps(fb, fa, _mm256_castsi256_ps(mask));
+        _mm256_storeu_ps(dst + i, res);
+    }
+#endif
+    for (; i < n; i++) dst[i] = cond[i] ? a[i] : b[i];
+    PyBuffer_Release(&vc); PyBuffer_Release(&va);
+    PyBuffer_Release(&vb); PyBuffer_Release(&vd);
     Py_RETURN_NONE;
 }
 
@@ -3011,94 +2589,10 @@ static PyObject* py_axpy_f32(PyObject *self, PyObject *args) {
  * FLOAT64 ops (key ops only — exp, log, sum, matmul)
  * ══════════════════════════════════════════════════════════════════════════════ */
 
-static PyObject* py_exp_f64(PyObject *self, PyObject *args) {
-    PyObject *src_obj, *dst_obj;
-    if (!PyArg_ParseTuple(args, "OO", &src_obj, &dst_obj)) return NULL;
-    Py_buffer vs, vd;
-    if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vs); return NULL;
-    }
-    const double *src = (const double*)vs.buf;
-    double *dst       = (double*)vd.buf;
-    Py_ssize_t n      = vs.len / sizeof(double);
-    for (Py_ssize_t i = 0; i < n; i++) dst[i] = exp(src[i]);
-    PyBuffer_Release(&vs); PyBuffer_Release(&vd);
-    Py_RETURN_NONE;
-}
-
-static PyObject* py_log_f64(PyObject *self, PyObject *args) {
-    PyObject *src_obj, *dst_obj;
-    if (!PyArg_ParseTuple(args, "OO", &src_obj, &dst_obj)) return NULL;
-    Py_buffer vs, vd;
-    if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vs); return NULL;
-    }
-    const double *src = (const double*)vs.buf;
-    double *dst       = (double*)vd.buf;
-    Py_ssize_t n      = vs.len / sizeof(double);
-    for (Py_ssize_t i = 0; i < n; i++) dst[i] = log(src[i]);
-    PyBuffer_Release(&vs); PyBuffer_Release(&vd);
-    Py_RETURN_NONE;
-}
-
-static PyObject* py_sum_f64(PyObject *self, PyObject *args) {
-    PyObject *obj;
-    if (!PyArg_ParseTuple(args, "O", &obj)) return NULL;
-    Py_buffer v;
-    if (PyObject_GetBuffer(obj, &v, PyBUF_SIMPLE) < 0) return NULL;
-    const double *src = (const double*)v.buf;
-    Py_ssize_t n = v.len / sizeof(double);
-    double acc = 0.0;
-#if VP_AVX2
-    __m256d vacc = _mm256_setzero_pd();
-    Py_ssize_t i = 0;
-    for (; i <= n - 4; i += 4)
-        vacc = _mm256_add_pd(vacc, _mm256_loadu_pd(src + i));
-    __m128d lo = _mm256_castpd256_pd128(vacc);
-    __m128d hi = _mm256_extractf128_pd(vacc, 1);
-    lo = _mm_add_pd(lo, hi);
-    lo = _mm_hadd_pd(lo, lo);
-    acc = _mm_cvtsd_f64(lo);
-    for (; i < n; i++) acc += src[i];
-#else
-    for (Py_ssize_t i = 0; i < n; i++) acc += src[i];
-#endif
-    PyBuffer_Release(&v);
-    return PyFloat_FromDouble(acc);
-}
-
-static PyObject* py_matmul_f64(PyObject *self, PyObject *args) {
-    PyObject *a_obj, *b_obj, *c_obj;
-    int M, K, N;
-    if (!PyArg_ParseTuple(args, "OOOiii", &a_obj, &b_obj, &c_obj, &M, &K, &N)) return NULL;
-    Py_buffer va, vb, vc;
-    if (PyObject_GetBuffer(a_obj, &va, PyBUF_SIMPLE) < 0) return NULL;
-    if (PyObject_GetBuffer(b_obj, &vb, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&va); return NULL; }
-    if (PyObject_GetBuffer(c_obj, &vc, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
-    }
-    const double *A = (const double*)va.buf;
-    const double *B = (const double*)vb.buf;
-    double *C       = (double*)vc.buf;
-    memset(C, 0, (size_t)M * N * sizeof(double));
-    for (int i = 0; i < M; i++)
-    for (int p = 0; p < K; p++) {
-        double a = A[i*K + p];
-        for (int j = 0; j < N; j++) C[i*N + j] += a * B[p*N + j];
-    }
-    PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vc);
-    Py_RETURN_NONE;
-}
-
 /* ── leaky_relu ──────────────────────────────────────────────────────────── */
 static PyObject* py_leaky_relu_f32(PyObject *self, PyObject *args) {
     PyObject *src_obj, *dst_obj; float alpha;
-    if (!PyArg_ParseTuple(args, "OOF", &src_obj, &dst_obj, &alpha)) {
-        PyErr_Clear();
-        if (!PyArg_ParseTuple(args, "OOf", &src_obj, &dst_obj, &alpha)) return NULL;
-    }
+    if (!PyArg_ParseTuple(args, "OOf", &src_obj, &dst_obj, &alpha)) return NULL;
     Py_buffer vs, vd;
     if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE)            < 0) return NULL;
     if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
@@ -3111,11 +2605,20 @@ static PyObject* py_leaky_relu_f32(PyObject *self, PyObject *args) {
 #if VP_AVX2
     __m256 va = _mm256_set1_ps(alpha);
     __m256 z  = _mm256_setzero_ps();
+    for (; i <= n - 32; i += 32) {
+        _mm_prefetch((const char*)(src + i + 256), _MM_HINT_T0);
+        __m256 x0 = _mm256_loadu_ps(src + i);
+        __m256 x1 = _mm256_loadu_ps(src + i + 8);
+        __m256 x2 = _mm256_loadu_ps(src + i + 16);
+        __m256 x3 = _mm256_loadu_ps(src + i + 24);
+        _mm256_storeu_ps(dst + i,      _mm256_blendv_ps(x0, _mm256_mul_ps(x0, va), x0));
+        _mm256_storeu_ps(dst + i + 8,  _mm256_blendv_ps(x1, _mm256_mul_ps(x1, va), x1));
+        _mm256_storeu_ps(dst + i + 16, _mm256_blendv_ps(x2, _mm256_mul_ps(x2, va), x2));
+        _mm256_storeu_ps(dst + i + 24, _mm256_blendv_ps(x3, _mm256_mul_ps(x3, va), x3));
+    }
     for (; i <= n - 8; i += 8) {
         __m256 x  = _mm256_loadu_ps(src + i);
-        __m256 pos = _mm256_max_ps(x, z);
-        __m256 neg = _mm256_mul_ps(_mm256_min_ps(x, z), va);
-        _mm256_storeu_ps(dst + i, _mm256_add_ps(pos, neg));
+        _mm256_storeu_ps(dst + i, _mm256_blendv_ps(x, _mm256_mul_ps(x, va), x));
     }
 #endif
     for (; i < n; i++) dst[i] = src[i] >= 0.0f ? src[i] : alpha * src[i];
@@ -3134,24 +2637,9 @@ static void vp_var_f32_kernel(const float* VP_RESTRICT src, Py_ssize_t n,
                                float *out_mean, float *out_var, int unbiased) {
     if (n == 0) { *out_mean = 0.0f; *out_var = 0.0f; return; }
     /* Two-pass for numerical stability: mean first, then variance */
-    float mean = vp_sum_f32_kernel(src, n) / (float)n;
-    float acc = 0.0f;
-    Py_ssize_t i = 0;
-#if VP_AVX2
-    __m256 vm   = _mm256_set1_ps(mean);
-    __m256 vacc = _mm256_setzero_ps();
-    for (; i <= n - 8; i += 8) {
-        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(src + i), vm);
-        vacc = _mm256_fmadd_ps(d, d, vacc);
-    }
-    __m128 lo = _mm256_castps256_ps128(vacc);
-    __m128 hi = _mm256_extractf128_ps(vacc, 1);
-    lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
-    acc = _mm_cvtss_f32(lo);
-#endif
-    for (; i < n; i++) { float d = src[i] - mean; acc += d * d; }
-    *out_mean = mean;
-    *out_var  = acc / (float)(unbiased ? (n - 1) : n);
+    double mean = vpo_reduce(src, n, 0, 0) / (double)n;
+    *out_mean = (float)mean;
+    *out_var  = (float)(vpo_reduce(src, n, 2, (float)mean) / (double)(unbiased ? n - 1 : n));
 }
 
 static PyObject* py_var_f32(PyObject *self, PyObject *args) {
@@ -3163,6 +2651,51 @@ static PyObject* py_var_f32(PyObject *self, PyObject *args) {
     vp_var_f32_kernel((const float*)v.buf, v.len / sizeof(float), &mean, &var, unbiased);
     PyBuffer_Release(&v);
     return PyTuple_Pack(2, PyFloat_FromDouble(mean), PyFloat_FromDouble(var));
+}
+
+/* ── Z-score normalize: (x - mean) / (std + eps) ─────────────────────── */
+static PyObject* py_zscore_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *dst_obj; float eps;
+    if (!PyArg_ParseTuple(args, "OOf", &src_obj, &dst_obj, &eps)) return NULL;
+    Py_buffer vs, vd;
+    if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&vs); return NULL;
+    }
+    const float *src = (const float*)vs.buf;
+    float *dst = (float*)vd.buf;
+    Py_ssize_t n = vs.len / sizeof(float);
+    float mean, var;
+    vp_var_f32_kernel(src, n, &mean, &var, 0);
+    float scale = 1.0f / sqrtf(var + eps);
+#if VP_AVX2
+    __m256 vmean = _mm256_set1_ps(mean);
+    __m256 vscale = _mm256_set1_ps(scale);
+    Py_ssize_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_loadu_ps(src + i);
+        __m256 vr = _mm256_mul_ps(_mm256_sub_ps(va, vmean), vscale);
+        _mm256_storeu_ps(dst + i, vr);
+    }
+    for (; i < n; i++) dst[i] = (src[i] - mean) * scale;
+#else
+    for (Py_ssize_t i = 0; i < n; i++) dst[i] = (src[i] - mean) * scale;
+#endif
+    PyBuffer_Release(&vs); PyBuffer_Release(&vd);
+    Py_RETURN_NONE;
+}
+
+/* ── Hann window: 0.5 - 0.5*cos(2*pi*i/(N-1)) ───────────────────────── */
+static PyObject* py_hann_window_f32(PyObject *self, PyObject *args) {
+    PyObject *dst_obj; int n;
+    if (!PyArg_ParseTuple(args, "Oi", &dst_obj, &n)) return NULL;
+    Py_buffer vd;
+    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    float *dst = (float*)vd.buf;
+    float scale = (n > 1) ? (float)(2.0 * 3.14159265358979323846 / (n - 1)) : 0.0f;
+    for (int i = 0; i < n; i++) dst[i] = 0.5f - 0.5f * cosf(scale * i);
+    PyBuffer_Release(&vd);
+    Py_RETURN_NONE;
 }
 
 /* ── Layer Norm ────────────────────────────────────────────────────────────
@@ -3198,22 +2731,55 @@ static PyObject* py_layer_norm_f32(PyObject *self, PyObject *args) {
     const float *gamma = has_gamma ? (const float*)vg_buf.buf : NULL;
     const float *beta  = has_beta  ? (const float*)vb_buf.buf : NULL;
 
-    for (int r = 0; r < rows; r++) {
+    int ln_r;
+#ifdef _OPENMP
+    VP_PRAGMA(omp parallel for schedule(static) if((long long)rows * norm_size >= VP_OMP_THRESHOLD))
+#endif
+    for (ln_r = 0; ln_r < rows; ln_r++) {
+        int r = ln_r;
         const float *row = src + (Py_ssize_t)r * norm_size;
         float *drow      = dst + (Py_ssize_t)r * norm_size;
         float mean, var;
-        vp_var_f32_kernel(row, norm_size, &mean, &var, 0);
-        float inv_std = 1.0f / sqrtf(var + eps);
+        /* Fused 2-pass: pass 1 computes sum(x) + sum(x^2) simultaneously */
         Py_ssize_t i = 0;
+        float s1 = 0.0f, s2 = 0.0f;
 #if VP_AVX2
-        __m256 vm  = _mm256_set1_ps(mean);
-        __m256 vis = _mm256_set1_ps(inv_std);
-        for (; i <= norm_size - 8; i += 8) {
-            __m256 x  = _mm256_loadu_ps(row + i);
-            __m256 xn = _mm256_mul_ps(_mm256_sub_ps(x, vm), vis);
-            if (gamma) xn = _mm256_mul_ps(xn, _mm256_loadu_ps(gamma + i));
-            if (beta)  xn = _mm256_add_ps(xn, _mm256_loadu_ps(beta + i));
-            _mm256_storeu_ps(drow + i, xn);
+        {
+            __m256 vsum  = _mm256_setzero_ps();
+            __m256 vsum2 = _mm256_setzero_ps();
+            for (; i <= norm_size - 8; i += 8) {
+                __m256 vx = _mm256_loadu_ps(row + i);
+                vsum  = _mm256_add_ps(vsum, vx);
+                vsum2 = _mm256_fmadd_ps(vx, vx, vsum2);
+            }
+            __m128 lo, hi;
+            lo = _mm256_castps256_ps128(vsum);  hi = _mm256_extractf128_ps(vsum, 1);
+            lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
+            s1 = _mm_cvtss_f32(lo);
+            lo = _mm256_castps256_ps128(vsum2); hi = _mm256_extractf128_ps(vsum2, 1);
+            lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
+            s2 = _mm_cvtss_f32(lo);
+        }
+#endif
+        for (; i < norm_size; i++) { s1 += row[i]; s2 += row[i] * row[i]; }
+        float inv_n = 1.0f / (float)norm_size;
+        mean = s1 * inv_n;
+        var  = s2 * inv_n - mean * mean;
+        if (var < 0.0f) var = 0.0f;  /* guard numerical noise */
+        float inv_std = 1.0f / sqrtf(var + eps);
+        /* Pass 2: normalize */
+        i = 0;
+#if VP_AVX2
+        {
+            __m256 vm  = _mm256_set1_ps(mean);
+            __m256 vis = _mm256_set1_ps(inv_std);
+            for (; i <= norm_size - 8; i += 8) {
+                __m256 x  = _mm256_loadu_ps(row + i);
+                __m256 xn = _mm256_mul_ps(_mm256_sub_ps(x, vm), vis);
+                if (gamma) xn = _mm256_mul_ps(xn, _mm256_loadu_ps(gamma + i));
+                if (beta)  xn = _mm256_add_ps(xn, _mm256_loadu_ps(beta + i));
+                _mm256_storeu_ps(drow + i, xn);
+            }
         }
 #endif
         for (; i < norm_size; i++) {
@@ -3541,54 +3107,6 @@ static PyObject* py_rms_norm_f32(PyObject *self, PyObject *args) {
 }
 
 /* ── Fused Linear + ReLU ─────────────────────────────────────────────────── */
-/* linear_relu_f32(x, wT, bias_or_None, out, N, in_f, out_f)
-   Computes out[N,out_f] = relu(x[N,in_f] @ wT[in_f,out_f] + bias[out_f])
-   wT is already transposed (shape in_f x out_f, row-major). */
-static PyObject* py_linear_relu_f32(PyObject *self, PyObject *args) {
-    PyObject *x_obj, *wT_obj, *bias_obj, *out_obj;
-    int N, in_f, out_f;
-    if (!PyArg_ParseTuple(args, "OOOOiii", &x_obj, &wT_obj, &bias_obj, &out_obj, &N, &in_f, &out_f)) return NULL;
-    Py_buffer vx, vw, vo; Py_buffer vbias;
-    if (PyObject_GetBuffer(x_obj,   &vx, PyBUF_SIMPLE) < 0) return NULL;
-    if (PyObject_GetBuffer(wT_obj,  &vw, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vx); return NULL; }
-    if (PyObject_GetBuffer(out_obj, &vo, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) { PyBuffer_Release(&vx); PyBuffer_Release(&vw); return NULL; }
-    int has_b = (bias_obj != Py_None);
-    if (has_b && PyObject_GetBuffer(bias_obj, &vbias, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&vx); PyBuffer_Release(&vw); PyBuffer_Release(&vo); return NULL; }
-    const float *x = (const float*)vx.buf, *wT = (const float*)vw.buf;
-    const float *bias = has_b ? (const float*)vbias.buf : NULL;
-    float *out = (float*)vo.buf;
-    /* GEMM: out = x @ wT  (wT is [in_f, out_f] row-major = W^T where W is [out_f, in_f]) */
-    vp_matmul_f32_dispatch(x, wT, out, N, in_f, out_f, VP_POST_NONE);
-    /* Fused bias + ReLU in one AVX2 pass */
-#if VP_AVX2
-    const __m256 vzero = _mm256_setzero_ps();
-    for (int n = 0; n < N; n++) {
-        float *row = out + (Py_ssize_t)n * out_f;
-        Py_ssize_t i = 0;
-        for (; i <= out_f - 8; i += 8) {
-            __m256 v = _mm256_loadu_ps(row + i);
-            if (bias) v = _mm256_add_ps(v, _mm256_loadu_ps(bias + i));
-            _mm256_storeu_ps(row + i, _mm256_max_ps(v, vzero));
-        }
-        for (; i < out_f; i++) {
-            float v = row[i] + (bias ? bias[i] : 0.0f);
-            row[i] = v > 0.0f ? v : 0.0f;
-        }
-    }
-#else
-    for (int n = 0; n < N; n++) {
-        float *row = out + (Py_ssize_t)n * out_f;
-        for (int i = 0; i < out_f; i++) {
-            float v = row[i] + (bias ? bias[i] : 0.0f);
-            row[i] = v > 0.0f ? v : 0.0f;
-        }
-    }
-#endif
-    if (has_b) PyBuffer_Release(&vbias);
-    PyBuffer_Release(&vo); PyBuffer_Release(&vw); PyBuffer_Release(&vx);
-    Py_RETURN_NONE;
-}
-
 /* ── Transpose (cache-oblivious blocked) ──────────────────────────────────── */
 /* AVX2 8×8 in-register transpose.
  * Load 8 rows × 8 floats, transpose in-place using 16 shuffles, store 8 columns. */
@@ -3691,6 +3209,7 @@ static PyObject* py_transpose_f32(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* ── gather_3d_f32: materialize a non-contiguous 3D strided view ────────── */
 /* ── Axial reductions: sum/max/min along axis 0 or 1 ─────────────────────── */
 /* axis=1: sum across cols → dst[r] = sum(src[r,:])    shape [rows] */
 /* axis=0: sum down rows  → dst[c] = sum(src[:,c])     shape [cols] */
@@ -3709,18 +3228,45 @@ static PyObject* py_sum_axis_f32(PyObject *self, PyObject *args) {
         for (int r = 0; r < rows; r++)
             dst[r] = vp_sum_f32_kernel(src + (Py_ssize_t)r * cols, cols);
     } else {
-        /* sum each column — stride access, do it in cache-friendly blocks */
+        /* sum each column — cache-friendly 4-row batching reduces dst load/store by 4x */
         memset(dst, 0, (size_t)cols * sizeof(float));
-        for (int r = 0; r < rows; r++) {
+#if VP_AVX2
+        int r = 0;
+        for (; r <= rows - 4; r += 4) {
+            const float *r0 = src + (Py_ssize_t)r * cols;
+            const float *r1 = r0 + cols;
+            const float *r2 = r1 + cols;
+            const float *r3 = r2 + cols;
+            /* Prefetch next block of 4 rows into L2 */
+            if (r + 8 < rows) {
+                _mm_prefetch((char*)(src + (Py_ssize_t)(r+4) * cols), _MM_HINT_T1);
+                _mm_prefetch((char*)(src + (Py_ssize_t)(r+6) * cols), _MM_HINT_T1);
+            }
+            Py_ssize_t j = 0;
+            for (; j <= cols - 8; j += 8) {
+                __m256 d = _mm256_loadu_ps(dst + j);
+                d = _mm256_add_ps(d, _mm256_loadu_ps(r0 + j));
+                d = _mm256_add_ps(d, _mm256_loadu_ps(r1 + j));
+                d = _mm256_add_ps(d, _mm256_loadu_ps(r2 + j));
+                d = _mm256_add_ps(d, _mm256_loadu_ps(r3 + j));
+                _mm256_storeu_ps(dst + j, d);
+            }
+            for (; j < cols; j++) dst[j] += r0[j] + r1[j] + r2[j] + r3[j];
+        }
+        for (; r < rows; r++) {
             const float *row = src + (Py_ssize_t)r * cols;
             Py_ssize_t j = 0;
-#if VP_AVX2
             for (; j <= cols - 8; j += 8)
                 _mm256_storeu_ps(dst + j,
                     _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_loadu_ps(row + j)));
-#endif
             for (; j < cols; j++) dst[j] += row[j];
         }
+#else
+        for (int r = 0; r < rows; r++) {
+            const float *row = src + (Py_ssize_t)r * cols;
+            for (Py_ssize_t j = 0; j < cols; j++) dst[j] += row[j];
+        }
+#endif
     }
     PyBuffer_Release(&vs); PyBuffer_Release(&vd);
     Py_RETURN_NONE;
@@ -3740,53 +3286,48 @@ static PyObject* py_max_axis_f32(PyObject *self, PyObject *args) {
         for (int r = 0; r < rows; r++)
             dst[r] = vp_max_f32_kernel(src + (Py_ssize_t)r * cols, cols);
     } else {
-        for (int j = 0; j < cols; j++) dst[j] = -FLT_MAX;
-        for (int r = 0; r < rows; r++) {
+        for (int j = 0; j < cols; j++) dst[j] = -INFINITY;
+#if VP_AVX2
+        int r = 0;
+        for (; r <= rows - 4; r += 4) {
+            const float *r0 = src + (Py_ssize_t)r * cols;
+            const float *r1 = r0 + cols, *r2 = r1 + cols, *r3 = r2 + cols;
+            Py_ssize_t j = 0;
+            for (; j <= cols - 8; j += 8) {
+                __m256 d = _mm256_loadu_ps(dst + j);
+                d = vpm_maximum(d, _mm256_loadu_ps(r0 + j));
+                d = vpm_maximum(d, _mm256_loadu_ps(r1 + j));
+                d = vpm_maximum(d, _mm256_loadu_ps(r2 + j));
+                d = vpm_maximum(d, _mm256_loadu_ps(r3 + j));
+                _mm256_storeu_ps(dst + j, d);
+            }
+            for (; j < cols; j++) {
+                float v = dst[j]; if (v != v) continue;
+                if (!(r0[j]<=v)) v=r0[j]; if (!(r1[j]<=v)) v=r1[j];
+                if (!(r2[j]<=v)) v=r2[j]; if (!(r3[j]<=v)) v=r3[j];
+                dst[j] = v;
+            }
+        }
+        for (; r < rows; r++) {
             const float *row = src + (Py_ssize_t)r * cols;
             Py_ssize_t j = 0;
-#if VP_AVX2
             for (; j <= cols - 8; j += 8)
-                _mm256_storeu_ps(dst + j, _mm256_max_ps(_mm256_loadu_ps(dst + j),
+                _mm256_storeu_ps(dst + j, vpm_maximum(_mm256_loadu_ps(dst + j),
                                                          _mm256_loadu_ps(row + j)));
-#endif
-            for (; j < cols; j++) if (row[j] > dst[j]) dst[j] = row[j];
+            for (; j < cols; j++) if (row[j] > dst[j] || row[j] != row[j]) dst[j] = row[j];
         }
+#else
+        for (int r = 0; r < rows; r++) {
+            const float *row = src + (Py_ssize_t)r * cols;
+            for (Py_ssize_t j = 0; j < cols; j++) if (row[j] > dst[j] || row[j] != row[j]) dst[j] = row[j];
+        }
+#endif
     }
     PyBuffer_Release(&vs); PyBuffer_Release(&vd);
     Py_RETURN_NONE;
 }
 
 /* ── Where / conditional select ───────────────────────────────────────────── */
-/* where_f32(cond, a, b, dst, n): dst[i] = a[i] if cond[i] > 0 else b[i] */
-static PyObject* py_where_f32(PyObject *self, PyObject *args) {
-    PyObject *cond_obj, *a_obj, *b_obj, *dst_obj;
-    if (!PyArg_ParseTuple(args, "OOOO", &cond_obj, &a_obj, &b_obj, &dst_obj)) return NULL;
-    Py_buffer vc, va, vb, vd;
-    if (PyObject_GetBuffer(cond_obj, &vc, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(a_obj,    &va, PyBUF_SIMPLE)            < 0) { PyBuffer_Release(&vc); return NULL; }
-    if (PyObject_GetBuffer(b_obj,    &vb, PyBUF_SIMPLE)            < 0) { PyBuffer_Release(&vc); PyBuffer_Release(&va); return NULL; }
-    if (PyObject_GetBuffer(dst_obj,  &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vc); PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
-    }
-    const float *cond = (const float*)vc.buf;
-    const float *a    = (const float*)va.buf;
-    const float *b    = (const float*)vb.buf;
-    float *dst        = (float*)vd.buf;
-    Py_ssize_t n = vc.len / sizeof(float);
-    Py_ssize_t i = 0;
-#if VP_AVX2
-    const __m256 zero = _mm256_setzero_ps();
-    for (; i <= n - 8; i += 8) {
-        __m256 mask = _mm256_cmp_ps(_mm256_loadu_ps(cond + i), zero, _CMP_GT_OS);
-        __m256 res  = _mm256_blendv_ps(_mm256_loadu_ps(b + i), _mm256_loadu_ps(a + i), mask);
-        _mm256_storeu_ps(dst + i, res);
-    }
-#endif
-    for (; i < n; i++) dst[i] = cond[i] > 0.0f ? a[i] : b[i];
-    PyBuffer_Release(&vc); PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vd);
-    Py_RETURN_NONE;
-}
-
 /* ── Comparison ops (return 1.0 or 0.0 float mask) ─────────────────────── */
 #if VP_AVX2
 #define CMP_OP_AVX2(NAME, AVX_CMP, SCALAR_CMP)                                \
@@ -3832,7 +3373,7 @@ static PyObject* py_##NAME##_f32(PyObject *self, PyObject *args) {            \
 }
 #endif
 CMP_OP_AVX2(eq,  _CMP_EQ_OS,  ==)
-CMP_OP_AVX2(ne,  _CMP_NEQ_OS, !=)
+CMP_OP_AVX2(ne,  _CMP_NEQ_UQ, !=)
 CMP_OP_AVX2(lt,  _CMP_LT_OS,  <)
 CMP_OP_AVX2(le,  _CMP_LE_OS,  <=)
 CMP_OP_AVX2(gt,  _CMP_GT_OS,  >)
@@ -3920,121 +3461,11 @@ static PyObject* py_tanh_backward_f32(PyObject *self, PyObject *args) {
 }
 
 /* ── Element-wise pow: dst = a^b (both tensors) ──────────────────────────── */
-/* Uses exp(b * log(a)) under AVX2 — calls our fast log + fast exp kernels */
-static PyObject* py_pow_f32(PyObject *self, PyObject *args) {
-    PyObject *a_obj, *b_obj, *dst_obj;
-    if (!PyArg_ParseTuple(args, "OOO", &a_obj, &b_obj, &dst_obj)) return NULL;
-    Py_buffer va, vb, vd;
-    if (PyObject_GetBuffer(a_obj,   &va, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(b_obj,   &vb, PyBUF_SIMPLE)            < 0) { PyBuffer_Release(&va); return NULL; }
-    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL;
-    }
-    const float *a = (const float*)va.buf;
-    const float *b = (const float*)vb.buf;
-    float *dst     = (float*)vd.buf;
-    Py_ssize_t n = va.len / sizeof(float), i = 0;
-#if VP_AVX2
-    for (; i <= n - 8; i += 8) {
-        __m256 loga = avx2_logf(_mm256_loadu_ps(a + i));
-        __m256 bloga = _mm256_mul_ps(_mm256_loadu_ps(b + i), loga);
-        _mm256_storeu_ps(dst + i, avx2_expf(bloga));
-    }
-#endif
-    for (; i < n; i++) dst[i] = powf(a[i], b[i]);
-    PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vd);
-    Py_RETURN_NONE;
-}
-
-/* ── Softmax backward: grad_input = softmax_out * (grad_out - dot(grad_out, softmax_out)) */
-static PyObject* py_softmax_backward_f32(PyObject *self, PyObject *args) {
-    PyObject *go_obj, *out_obj, *gi_obj;
-    int rows, cols;
-    if (!PyArg_ParseTuple(args, "OOOii", &go_obj, &out_obj, &gi_obj, &rows, &cols)) return NULL;
-    Py_buffer vgo, vo, vgi;
-    if (PyObject_GetBuffer(go_obj,  &vgo, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(out_obj, &vo,  PyBUF_SIMPLE)            < 0) { PyBuffer_Release(&vgo); return NULL; }
-    if (PyObject_GetBuffer(gi_obj,  &vgi, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vgo); PyBuffer_Release(&vo); return NULL;
-    }
-    const float *go  = (const float*)vgo.buf;
-    const float *out = (const float*)vo.buf;
-    float *gi        = (float*)vgi.buf;
-    for (int r = 0; r < rows; r++) {
-        const float *gorow  = go  + (Py_ssize_t)r * cols;
-        const float *outrow = out + (Py_ssize_t)r * cols;
-        float *girow        = gi  + (Py_ssize_t)r * cols;
-        /* dot = sum(go * out) for this row */
-        float dot = 0.0f;
-        Py_ssize_t i = 0;
-#if VP_AVX2
-        __m256 vdot = _mm256_setzero_ps();
-        for (; i <= cols - 8; i += 8)
-            vdot = _mm256_fmadd_ps(_mm256_loadu_ps(gorow + i),
-                                    _mm256_loadu_ps(outrow + i), vdot);
-        __m128 lo = _mm256_castps256_ps128(vdot);
-        __m128 hi = _mm256_extractf128_ps(vdot, 1);
-        lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
-        dot = _mm_cvtss_f32(lo);
-#endif
-        for (; i < cols; i++) dot += gorow[i] * outrow[i];
-        /* gi = out * (go - dot) */
-        i = 0;
-#if VP_AVX2
-        __m256 vd = _mm256_set1_ps(dot);
-        for (; i <= cols - 8; i += 8)
-            _mm256_storeu_ps(girow + i,
-                _mm256_mul_ps(_mm256_loadu_ps(outrow + i),
-                              _mm256_sub_ps(_mm256_loadu_ps(gorow + i), vd)));
-#endif
-        for (; i < cols; i++) girow[i] = outrow[i] * (gorow[i] - dot);
-    }
-    PyBuffer_Release(&vgo); PyBuffer_Release(&vo); PyBuffer_Release(&vgi);
-    Py_RETURN_NONE;
-}
+static PyObject* py_pow_f32(PyObject *self, PyObject *args) { return _binary_f32(self, args, vp_pow_f32_kernel); }
+static PyObject* py_atan2_f32(PyObject *self, PyObject *args) { return _binary_f32(self, args, vp_atan2_f32_kernel); }
+static PyObject* py_hypot_f32(PyObject *self, PyObject *args) { return _binary_f32(self, args, vp_hypot_f32_kernel); }
 
 /* ── Cross-entropy loss (fused NLL + log_softmax) ────────────────────────── */
-/* cross_entropy_f32(logits, targets, out_loss, rows, cols)
- * targets: int32 buffer of class indices; out_loss: scalar float buffer */
-static PyObject* py_cross_entropy_f32(PyObject *self, PyObject *args) {
-    PyObject *logits_obj, *targets_obj, *loss_obj;
-    int rows, cols;
-    if (!PyArg_ParseTuple(args, "OOOii", &logits_obj, &targets_obj, &loss_obj, &rows, &cols)) return NULL;
-    Py_buffer vl, vt, vo;
-    if (PyObject_GetBuffer(logits_obj,  &vl, PyBUF_SIMPLE)            < 0) return NULL;
-    if (PyObject_GetBuffer(targets_obj, &vt, PyBUF_SIMPLE)            < 0) { PyBuffer_Release(&vl); return NULL; }
-    if (PyObject_GetBuffer(loss_obj,    &vo, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
-        PyBuffer_Release(&vl); PyBuffer_Release(&vt); return NULL;
-    }
-    const float   *logits  = (const float*)vl.buf;
-    const int32_t *targets = (const int32_t*)vt.buf;
-    float *loss_out        = (float*)vo.buf;
-    float total_loss = 0.0f;
-    for (int r = 0; r < rows; r++) {
-        const float *row = logits + (Py_ssize_t)r * cols;
-        float m = vp_max_f32_kernel(row, cols);
-        float acc = 0.0f;
-        Py_ssize_t j = 0;
-#if VP_AVX2
-        __m256 vm = _mm256_set1_ps(m);
-        __m256 vacc = _mm256_setzero_ps();
-        for (; j <= cols - 8; j += 8)
-            vacc = _mm256_add_ps(vacc, avx2_expf_fast(_mm256_sub_ps(_mm256_loadu_ps(row + j), vm)));
-        __m128 lo = _mm256_castps256_ps128(vacc);
-        __m128 hi = _mm256_extractf128_ps(vacc, 1);
-        lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
-        acc = _mm_cvtss_f32(lo);
-#endif
-        for (; j < cols; j++) acc += vp_expf(row[j] - m);
-        int t = targets[r];
-        if (t >= 0 && t < cols)
-            total_loss -= (row[t] - m) - vp_logf(acc);
-    }
-    loss_out[0] = total_loss / (float)rows;
-    PyBuffer_Release(&vl); PyBuffer_Release(&vt); PyBuffer_Release(&vo);
-    Py_RETURN_NONE;
-}
-
 /* ══════════════════════════════════════════════════════════════════════════════
  * OPTIMIZER KERNELS — fused single-pass AVX2
  * ══════════════════════════════════════════════════════════════════════════════
@@ -4108,7 +3539,8 @@ static PyObject* py_adam_step_f32(PyObject *self, PyObject *args) {
             __m256 mhat = _mm256_mul_ps(vm_, vibc1);
             __m256 vhat = _mm256_mul_ps(vv_, vibc2);
             /* step = lr * (mhat / (sqrt(vhat) + eps) + wd*p) */
-            __m256 denom = _mm256_add_ps(vp_avx2_sqrt(vhat), veps);
+            /* Use _mm256_sqrt_ps (IEEE-754) not vp_avx2_sqrt: rsqrt(0)=Inf → 0*Inf=NaN */
+            __m256 denom = _mm256_add_ps(_mm256_sqrt_ps(vhat), veps);
             __m256 upd = _mm256_fmadd_ps(vwd, vp_, _mm256_div_ps(mhat, denom));
             vp_ = _mm256_fnmadd_ps(vlr, upd, vp_);  /* p -= lr * upd */
             _mm256_storeu_ps(m + j, vm_);
@@ -4134,111 +3566,141 @@ static PyObject* py_adam_step_f32(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
-/* clip_grad_norm_f32: compute L2 norm of all grads, then scale if > max_norm.
- * Returns the unclipped norm as a float. */
-static PyObject* py_clip_grad_norm_f32(PyObject *self, PyObject *args) {
-    PyObject *g_obj; float max_norm;
-    if (!PyArg_ParseTuple(args, "Of", &g_obj, &max_norm)) return NULL;
-    Py_buffer vg;
-    if (PyObject_GetBuffer(g_obj, &vg, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
-    float* VP_RESTRICT g = (float*)vg.buf;
-    Py_ssize_t n = vg.len / sizeof(float);
-
-    /* Compute sum of squares — 4x unrolled AVX2 */
-    float norm2 = 0.0f;
+/* sgd_step_f32: fused SGD with momentum.
+ *   buf = momentum * buf + (1 - dampening) * grad
+ *   if nesterov: grad_eff = grad + momentum * buf
+ *   else:        grad_eff = buf
+ *   param -= lr * grad_eff + lr * weight_decay * param
+ * args: (p, g, buf, lr, momentum, dampening, wd, nesterov_flag)
+ */
+static PyObject* py_sgd_step_f32(PyObject *self, PyObject *args) {
+    PyObject *p_obj, *g_obj, *buf_obj;
+    float lr, momentum, dampening, wd; int nesterov;
+    if (!PyArg_ParseTuple(args, "OOOffffi",
+                          &p_obj, &g_obj, &buf_obj,
+                          &lr, &momentum, &dampening, &wd, &nesterov))
+        return NULL;
+    Py_buffer vp2, vg, vb;
+    if (PyObject_GetBuffer(p_obj,   &vp2, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    if (PyObject_GetBuffer(g_obj,   &vg,  PyBUF_SIMPLE) < 0)
+        { PyBuffer_Release(&vp2); return NULL; }
+    if (PyObject_GetBuffer(buf_obj, &vb,  PyBUF_SIMPLE|PyBUF_WRITABLE) < 0)
+        { PyBuffer_Release(&vp2); PyBuffer_Release(&vg); return NULL; }
+    float* VP_RESTRICT p  = (float*)vp2.buf;
+    const float* VP_RESTRICT g  = (const float*)vg.buf;
+    float* VP_RESTRICT b  = (float*)vb.buf;
+    Py_ssize_t n = vp2.len / sizeof(float);
+    float one_m_damp = 1.0f - dampening;
+#if VP_AVX2
+    __m256 vmom  = _mm256_set1_ps(momentum);
+    __m256 vomd  = _mm256_set1_ps(one_m_damp);
+    __m256 vlr   = _mm256_set1_ps(lr);
+    __m256 vwd   = _mm256_set1_ps(wd);
+    __m256 vmom2 = _mm256_set1_ps(nesterov ? momentum : 0.0f);
     Py_ssize_t i = 0;
-#if VP_AVX2
-    __m256 va0 = _mm256_setzero_ps(), va1 = _mm256_setzero_ps();
-    __m256 va2 = _mm256_setzero_ps(), va3 = _mm256_setzero_ps();
-    for (; i <= n - 32; i += 32) {
-        __m256 g0 = _mm256_loadu_ps(g + i);
-        __m256 g1 = _mm256_loadu_ps(g + i + 8);
-        __m256 g2 = _mm256_loadu_ps(g + i + 16);
-        __m256 g3 = _mm256_loadu_ps(g + i + 24);
-        va0 = _mm256_fmadd_ps(g0, g0, va0);
-        va1 = _mm256_fmadd_ps(g1, g1, va1);
-        va2 = _mm256_fmadd_ps(g2, g2, va2);
-        va3 = _mm256_fmadd_ps(g3, g3, va3);
-    }
-    __m256 vacc = _mm256_add_ps(_mm256_add_ps(va0, va1), _mm256_add_ps(va2, va3));
     for (; i <= n - 8; i += 8) {
-        __m256 gi = _mm256_loadu_ps(g + i);
-        vacc = _mm256_fmadd_ps(gi, gi, vacc);
+        __m256 vg_ = _mm256_loadu_ps(g + i);
+        __m256 vb_ = _mm256_loadu_ps(b + i);
+        __m256 vp_ = _mm256_loadu_ps(p + i);
+        /* buf = momentum*buf + (1-damp)*grad */
+        vb_ = _mm256_fmadd_ps(vmom, vb_, _mm256_mul_ps(vomd, vg_));
+        /* grad_eff = (nesterov) ? grad + momentum*buf : buf */
+        __m256 geff = _mm256_fmadd_ps(vmom2, vb_, vg_);
+        if (!nesterov) geff = vb_;
+        /* p -= lr*(geff + wd*p) */
+        __m256 upd = _mm256_fmadd_ps(vwd, vp_, geff);
+        vp_ = _mm256_fnmadd_ps(vlr, upd, vp_);
+        _mm256_storeu_ps(b + i, vb_);
+        _mm256_storeu_ps(p + i, vp_);
     }
-    __m128 lo = _mm256_castps256_ps128(vacc);
-    __m128 hi = _mm256_extractf128_ps(vacc, 1);
-    lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo);
-    norm2 = _mm_cvtss_f32(lo);
+    for (; i < n; i++) {
+#else
+    for (Py_ssize_t i = 0; i < n; i++) {
 #endif
-    for (; i < n; i++) norm2 += g[i] * g[i];
-
-    float norm = sqrtf(norm2);
-    if (norm > max_norm) {
-        float scale = max_norm / (norm + 1e-6f);
-        i = 0;
-#if VP_AVX2
-        __m256 vs = _mm256_set1_ps(scale);
-        int b32 = (int)(n / 32), b;
-        VP_OMP_FOR_LIGHT(n)
-        for (b = 0; b < b32; b++) {
-            Py_ssize_t j = (Py_ssize_t)b * 32;
-            _mm256_storeu_ps(g + j,      _mm256_mul_ps(_mm256_loadu_ps(g + j),      vs));
-            _mm256_storeu_ps(g + j + 8,  _mm256_mul_ps(_mm256_loadu_ps(g + j + 8),  vs));
-            _mm256_storeu_ps(g + j + 16, _mm256_mul_ps(_mm256_loadu_ps(g + j + 16), vs));
-            _mm256_storeu_ps(g + j + 24, _mm256_mul_ps(_mm256_loadu_ps(g + j + 24), vs));
-        }
-        i = (Py_ssize_t)b32 * 32;
-#endif
-        for (; i < n; i++) g[i] *= scale;
+        b[i] = momentum * b[i] + one_m_damp * g[i];
+        float geff = nesterov ? g[i] + momentum * b[i] : b[i];
+        p[i] -= lr * (geff + wd * p[i]);
     }
-
-    PyBuffer_Release(&vg);
-    return PyFloat_FromDouble((double)norm);
+    PyBuffer_Release(&vp2); PyBuffer_Release(&vg); PyBuffer_Release(&vb);
+    Py_RETURN_NONE;
 }
 
-/* addcmul_f32: dst = a + alpha * b * c  — fused multiply-add for grad accumulation */
-static PyObject* py_addcmul_f32(PyObject *self, PyObject *args) {
-    PyObject *a_obj, *b_obj, *c_obj, *dst_obj; float alpha;
-    if (!PyArg_ParseTuple(args, "OOOfO", &a_obj, &b_obj, &c_obj, &alpha, &dst_obj))
-        return NULL;
-    Py_buffer va, vb, vc, vd;
-    if (PyObject_GetBuffer(a_obj,   &va, PyBUF_SIMPLE) < 0) return NULL;
-    if (PyObject_GetBuffer(b_obj,   &vb, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&va); return NULL; }
-    if (PyObject_GetBuffer(c_obj,   &vc, PyBUF_SIMPLE) < 0)
-        { PyBuffer_Release(&va); PyBuffer_Release(&vb); return NULL; }
+/* log_prob_normal_f32: log N(x; mu, sigma) = -0.5*log(2pi) - log(sigma) - 0.5*((x-mu)/sigma)^2
+ * Writes results into dst (pre-allocated, same size as x). */
+static PyObject* py_log_prob_normal_f32(PyObject *self, PyObject *args) {
+    PyObject *x_obj, *dst_obj; float mu, sigma;
+    if (!PyArg_ParseTuple(args, "OOff", &x_obj, &dst_obj, &mu, &sigma)) return NULL;
+    Py_buffer vx, vd;
+    if (PyObject_GetBuffer(x_obj,   &vx, PyBUF_SIMPLE) < 0) return NULL;
     if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0)
-        { PyBuffer_Release(&va); PyBuffer_Release(&vb); PyBuffer_Release(&vc); return NULL; }
-
-    const float* VP_RESTRICT a   = (const float*)va.buf;
-    const float* VP_RESTRICT b   = (const float*)vb.buf;
-    const float* VP_RESTRICT c   = (const float*)vc.buf;
+        { PyBuffer_Release(&vx); return NULL; }
+    const float* VP_RESTRICT x   = (const float*)vx.buf;
     float*       VP_RESTRICT dst = (float*)vd.buf;
-    Py_ssize_t n = va.len / sizeof(float);
-
+    Py_ssize_t n = vx.len / sizeof(float);
+    float log_norm = -0.5f * 3.14159265358979f * 2.0f;  /* -0.5*log(2pi) approx below */
+    float log2pi   = 1.8378770664093453f;  /* log(2*pi) */
+    float c        = -0.5f * log2pi - logf(sigma);
+    float inv_s    = 1.0f / sigma;
     Py_ssize_t i = 0;
 #if VP_AVX2
-    __m256 valpha = _mm256_set1_ps(alpha);
-    int b32 = (int)(n / 32), bl;
-    VP_OMP_FOR(n)
-    for (bl = 0; bl < b32; bl++) {
-        i = (Py_ssize_t)bl * 32;
-        _mm_prefetch((const char*)(b + i + 256), _MM_HINT_T0);
-        _mm_prefetch((const char*)(c + i + 256), _MM_HINT_T0);
-        for (int u = 0; u < 4; u++) {
-            Py_ssize_t j = i + u * 8;
-            __m256 va_ = _mm256_loadu_ps(a + j);
-            __m256 vb_ = _mm256_loadu_ps(b + j);
-            __m256 vc_ = _mm256_loadu_ps(c + j);
-            /* dst = a + alpha * b * c */
-            _mm256_storeu_ps(dst + j, _mm256_fmadd_ps(valpha, _mm256_mul_ps(vb_, vc_), va_));
+    __m256 vmu  = _mm256_set1_ps(mu);
+    __m256 vinvs= _mm256_set1_ps(inv_s);
+    __m256 vc   = _mm256_set1_ps(c);
+    __m256 vh05 = _mm256_set1_ps(-0.5f);
+    for (; i <= n - 8; i += 8) {
+        __m256 vx_ = _mm256_loadu_ps(x + i);
+        __m256 d   = _mm256_mul_ps(_mm256_sub_ps(vx_, vmu), vinvs);
+        __m256 res = _mm256_fmadd_ps(vh05, _mm256_mul_ps(d, d), vc);
+        _mm256_storeu_ps(dst + i, res);
+    }
+#endif
+    for (; i < n; i++) {
+        float d = (x[i] - mu) * inv_s;
+        dst[i] = c - 0.5f * d * d;
+    }
+    PyBuffer_Release(&vx); PyBuffer_Release(&vd);
+    Py_RETURN_NONE;
+}
+
+/* ── BatchNorm2d eval: NCHW format, per-channel scale+offset ─────────────── */
+/* bn_eval_nchw_f32(x, out, scale, offset, N, C, HW)
+   out[n,c,hw] = x[n,c,hw] * scale[c] + offset[c]
+   Processes each (n,c) block of HW contiguous floats via AVX2 FMA. */
+static PyObject* py_bn_eval_nchw_f32(PyObject *self, PyObject *args) {
+    PyObject *x_obj, *out_obj, *sc_obj, *of_obj;
+    int N, C, HW;
+    if (!PyArg_ParseTuple(args, "OOOOiii", &x_obj, &out_obj, &sc_obj, &of_obj, &N, &C, &HW))
+        return NULL;
+    Py_buffer vx, vo, vs, vof;
+    if (PyObject_GetBuffer(x_obj,   &vx,  PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(out_obj, &vo,  PyBUF_SIMPLE|PyBUF_WRITABLE) < 0)
+        { PyBuffer_Release(&vx); return NULL; }
+    if (PyObject_GetBuffer(sc_obj,  &vs,  PyBUF_SIMPLE) < 0)
+        { PyBuffer_Release(&vx); PyBuffer_Release(&vo); return NULL; }
+    if (PyObject_GetBuffer(of_obj,  &vof, PyBUF_SIMPLE) < 0)
+        { PyBuffer_Release(&vx); PyBuffer_Release(&vo); PyBuffer_Release(&vs); return NULL; }
+    const float *x      = (const float*)vx.buf;
+    float       *out    = (float*)vo.buf;
+    const float *scale  = (const float*)vs.buf;
+    const float *offset = (const float*)vof.buf;
+    int n, c;
+    for (n = 0; n < N; n++) {
+        for (c = 0; c < C; c++) {
+            const float *xrow  = x   + ((Py_ssize_t)n * C + c) * HW;
+            float       *orow  = out + ((Py_ssize_t)n * C + c) * HW;
+            float s = scale[c], o = offset[c];
+            Py_ssize_t i = 0;
+#if VP_AVX2
+            __m256 vs8 = _mm256_set1_ps(s);
+            __m256 vo8 = _mm256_set1_ps(o);
+            for (; i <= HW - 8; i += 8)
+                _mm256_storeu_ps(orow + i, _mm256_fmadd_ps(_mm256_loadu_ps(xrow + i), vs8, vo8));
+#endif
+            for (; i < HW; i++) orow[i] = xrow[i] * s + o;
         }
     }
-    i = (Py_ssize_t)b32 * 32;
-#endif
-    for (; i < n; i++) dst[i] = a[i] + alpha * b[i] * c[i];
-
-    PyBuffer_Release(&va); PyBuffer_Release(&vb);
-    PyBuffer_Release(&vc); PyBuffer_Release(&vd);
+    PyBuffer_Release(&vx); PyBuffer_Release(&vo);
+    PyBuffer_Release(&vs); PyBuffer_Release(&vof);
     Py_RETURN_NONE;
 }
 
@@ -4272,7 +3734,874 @@ static PyObject* py_add_bias_rows_f32(PyObject *self, PyObject *args) {
  * METHOD TABLE
  * ══════════════════════════════════════════════════════════════════════════════ */
 
+static PyObject* py_randn_f32(PyObject *self, PyObject *args) {
+    PyObject *dst_obj; Py_ssize_t n; Py_buffer vd;
+    if (!PyArg_ParseTuple(args, "On", &dst_obj, &n)) return NULL;
+    if (PyObject_GetBuffer(dst_obj, &vd, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) return NULL;
+    if (n < 0 || n > vd.len / (Py_ssize_t)sizeof(float)) {
+        PyBuffer_Release(&vd); PyErr_SetString(PyExc_ValueError, "randn_f32: n exceeds the buffer"); return NULL;
+    }
+    vpo_rand_fill((float*)vd.buf, n, 1, 0.0f, 1.0f);
+    PyBuffer_Release(&vd);
+    Py_RETURN_NONE;
+}
+
+/* outer_f32: out[i,j] = a[i] * b[j]  — AVX2 vectorized */
+static PyObject* py_outer_f32(PyObject *self, PyObject *args) {
+    Py_buffer av, bv, ov;
+    int n, m;
+    if (!PyArg_ParseTuple(args, "y*y*y*ii", &av, &bv, &ov, &n, &m)) return NULL;
+    const float *a = (const float*)av.buf;
+    const float *b = (const float*)bv.buf;
+    float *o = (float*)ov.buf;
+    for (int i = 0; i < n; i++) {
+        float ai = a[i];
+        __m256 va = _mm256_set1_ps(ai);
+        int j = 0;
+        for (; j <= m - 8; j += 8)
+            _mm256_storeu_ps(o + i*m + j, _mm256_mul_ps(va, _mm256_loadu_ps(b + j)));
+        for (; j < m; j++)
+            o[i*m + j] = ai * b[j];
+    }
+    PyBuffer_Release(&av); PyBuffer_Release(&bv); PyBuffer_Release(&ov);
+    Py_RETURN_NONE;
+}
+
+/* Insertion sort for small windows (faster than qsort for n<=25) */
+static void _isort_f32(float *a, int n) {
+    for (int i = 1; i < n; i++) {
+        float key = a[i]; int j = i - 1;
+        while (j >= 0 && a[j] > key) { a[j+1] = a[j]; j--; }
+        a[j+1] = key;
+    }
+}
+
+static PyObject* py_median_filter_2d_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj;
+    Py_ssize_t H, W, size;
+    if (!PyArg_ParseTuple(args, "Onnn", &src_obj, &H, &W, &size)) return NULL;
+    Py_buffer vs;
+    if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE) < 0) return NULL;
+    const float *src = (const float*)vs.buf;
+    int r = (int)(size / 2);
+    int winsz = (int)(size * size);
+    float *out = (float*)malloc(H * W * sizeof(float));
+    float *win = (float*)malloc(winsz * sizeof(float));
+    if (!out || !win) {
+        free(out); free(win); PyBuffer_Release(&vs); PyErr_NoMemory(); return NULL;
+    }
+    for (Py_ssize_t y = 0; y < H; y++) {
+        for (Py_ssize_t x = 0; x < W; x++) {
+            int cnt = 0;
+            for (int dy = -r; dy <= r; dy++) {
+                int ny = (int)y + dy;
+                if (ny < 0) ny = -ny - 1;          /* reflect: edge repeats */
+                else if (ny >= H) ny = (int)(2*H - ny - 1);
+                if (ny < 0) ny = 0;
+                if (ny >= H) ny = (int)(H-1);
+                for (int dx = -r; dx <= r; dx++) {
+                    int nx = (int)x + dx;
+                    if (nx < 0) nx = -nx - 1;
+                    else if (nx >= W) nx = (int)(2*W - nx - 1);
+                    if (nx < 0) nx = 0;
+                    if (nx >= W) nx = (int)(W-1);
+                    win[cnt++] = src[ny * W + nx];
+                }
+            }
+            _isort_f32(win, cnt);
+            out[y * W + x] = win[cnt / 2];
+        }
+    }
+    free(win);
+    PyBuffer_Release(&vs);
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)out, H * W * sizeof(float));
+    free(out);
+    return ba;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * maximum_filter_2d_f32(src, H, W, size) → bytearray of H×W float32
+ * ═══════════════════════════════════════════════════════════════════════════ */
+/* 1D sliding maximum with reflect padding — O(N*size) but small constant */
+static void _slide_max_1d_reflect(const float *src, float *dst, int n, int r) {
+    for (int x = 0; x < n; x++) {
+        float best = -3.4028235e38f;
+        for (int dx = -r; dx <= r; dx++) {
+            int nx = x + dx;
+            if (nx < 0) nx = -nx - 1;        /* reflect: edge repeats */
+            else if (nx >= n) nx = 2*n - nx - 1;
+            if (nx < 0) nx = 0; if (nx >= n) nx = n - 1;
+            if (src[nx] > best) best = src[nx];
+        }
+        dst[x] = best;
+    }
+}
+
+static PyObject* py_maximum_filter_2d_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj;
+    Py_ssize_t H, W, size;
+    if (!PyArg_ParseTuple(args, "Onnn", &src_obj, &H, &W, &size)) return NULL;
+    Py_buffer vs;
+    if (PyObject_GetBuffer(src_obj, &vs, PyBUF_SIMPLE) < 0) return NULL;
+    const float *src = (const float*)vs.buf;
+    int r = (int)(size / 2);
+    float *tmp = (float*)malloc(H * W * sizeof(float));
+    float *out = (float*)malloc(H * W * sizeof(float));
+    if (!tmp || !out) { free(tmp); free(out); PyBuffer_Release(&vs); PyErr_NoMemory(); return NULL; }
+    /* Pass 1: horizontal sliding max → tmp */
+    static float _row_buf[65536], _row_out[65536];
+    for (Py_ssize_t y = 0; y < H; y++) {
+        _slide_max_1d_reflect(src + y * W, tmp + y * W, (int)W, r);
+    }
+    /* Pass 2: vertical sliding max → out */
+    static float _col_in[65536], _col_out_buf[65536];
+    for (Py_ssize_t x = 0; x < W; x++) {
+        /* Extract column */
+        for (Py_ssize_t y2 = 0; y2 < H; y2++) _col_in[y2] = tmp[y2 * W + x];
+        _slide_max_1d_reflect(_col_in, _col_out_buf, (int)H, r);
+        for (Py_ssize_t y2 = 0; y2 < H; y2++) out[y2 * W + x] = _col_out_buf[y2];
+    }
+    free(tmp);
+    PyBuffer_Release(&vs);
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)out, H * W * sizeof(float));
+    free(out);
+    return ba;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * build_stft_frames_f32(signal_buf, win_buf, n_sig, win_length, n_fft, hop)
+ * → bytearray of n_frames * n_fft float32 values (windowed, zero-padded)
+ * All frame building in C — eliminates Python struct.pack_into loops.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_build_stft_frames_f32(PyObject *self, PyObject *args) {
+    PyObject *sig_obj, *win_obj;
+    Py_ssize_t n_sig, win_length, n_fft, hop;
+    if (!PyArg_ParseTuple(args, "OOnnnn", &sig_obj, &win_obj,
+                          &n_sig, &win_length, &n_fft, &hop)) return NULL;
+    Py_buffer vsig, vwin;
+    if (PyObject_GetBuffer(sig_obj, &vsig, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(win_obj, &vwin, PyBUF_SIMPLE) < 0) {
+        PyBuffer_Release(&vsig); return NULL;
+    }
+    const float *sig = (const float*)vsig.buf;
+    const float *win = (const float*)vwin.buf;
+    Py_ssize_t n_frames = 0;
+    for (Py_ssize_t s = 0; s + win_length <= n_sig; s += hop) n_frames++;
+    if (n_frames == 0) {
+        PyBuffer_Release(&vsig); PyBuffer_Release(&vwin);
+        return PyByteArray_FromStringAndSize(NULL, 0);
+    }
+    float *out = (float*)calloc(n_frames * n_fft, sizeof(float));
+    if (!out) {
+        PyBuffer_Release(&vsig); PyBuffer_Release(&vwin);
+        PyErr_NoMemory(); return NULL;
+    }
+    for (Py_ssize_t f = 0; f < n_frames; f++) {
+        Py_ssize_t start = f * hop;
+        float *row = out + f * n_fft;
+        /* Apply window, copy win_length samples */
+        Py_ssize_t copy_len = win_length < n_fft ? win_length : n_fft;
+        for (Py_ssize_t i = 0; i < copy_len; i++)
+            row[i] = sig[start + i] * win[i];
+        /* Zero-pad [win_length, n_fft) is already zero from calloc */
+    }
+    PyBuffer_Release(&vsig); PyBuffer_Release(&vwin);
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)out, n_frames * n_fft * sizeof(float));
+    free(out);
+    return ba;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * rank_f32(src_buf, n) → bytearray of float32 ranks (1-based, avg ties)
+ * Uses qsort on index array — C-level sort, Python-free rank assignment.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+typedef struct { float val; int idx; } _RankPair;
+static int _rank_cmp(const void *a, const void *b) {
+    float fa = ((const _RankPair*)a)->val;
+    float fb = ((const _RankPair*)b)->val;
+    if (fa < fb) return -1;
+    if (fa > fb) return  1;
+    return 0;
+}
+static PyObject* py_rank_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj;
+    Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "On", &src_obj, &n)) return NULL;
+    Py_buffer vsrc;
+    if (PyObject_GetBuffer(src_obj, &vsrc, PyBUF_SIMPLE) < 0) return NULL;
+    const float *src = (const float*)vsrc.buf;
+
+    _RankPair *pairs = (_RankPair*)malloc(n * sizeof(_RankPair));
+    if (!pairs) { PyBuffer_Release(&vsrc); PyErr_NoMemory(); return NULL; }
+    for (Py_ssize_t i = 0; i < n; i++) { pairs[i].val = src[i]; pairs[i].idx = (int)i; }
+    PyBuffer_Release(&vsrc);
+    qsort(pairs, n, sizeof(_RankPair), _rank_cmp);
+
+    float *ranks = (float*)malloc(n * sizeof(float));
+    if (!ranks) { free(pairs); PyErr_NoMemory(); return NULL; }
+    Py_ssize_t i = 0;
+    while (i < n) {
+        Py_ssize_t j = i + 1;
+        while (j < n && pairs[j].val == pairs[i].val) j++;
+        float avg = (float)(i + j - 1) * 0.5f + 1.0f;
+        for (Py_ssize_t k = i; k < j; k++) ranks[pairs[k].idx] = avg;
+        i = j;
+    }
+    free(pairs);
+    PyObject *out = PyByteArray_FromStringAndSize((const char*)ranks, n * sizeof(float));
+    free(ranks);
+    return out;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * pearsonr_f32(x_buf, y_buf, n) → (r, cov, sx, sy)
+ * Single-pass Pearson correlation using Welford-style accumulation
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_pearsonr_f32(PyObject *self, PyObject *args) {
+    PyObject *xobj, *yobj;
+    Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "OOn", &xobj, &yobj, &n)) return NULL;
+    Py_buffer xv, yv;
+    if (PyObject_GetBuffer(xobj, &xv, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(yobj, &yv, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&xv); return NULL; }
+    const float *xs = (const float*)xv.buf;
+    const float *ys = (const float*)yv.buf;
+    double sx = 0, sy = 0, sxy = 0, sx2 = 0, sy2 = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double x = xs[i], y = ys[i];
+        sx += x; sy += y; sxy += x * y; sx2 += x * x; sy2 += y * y;
+    }
+    double inv_n = (n > 0) ? 1.0 / (double)n : 0.0;
+    double mx = sx * inv_n, my = sy * inv_n;
+    double cov = sxy * inv_n - mx * my;
+    double vx = sx2 * inv_n - mx * mx;
+    double vy = sy2 * inv_n - my * my;
+    double sdx = sqrt(vx > 0 ? vx : 0.0);
+    double sdy = sqrt(vy > 0 ? vy : 0.0);
+    double r = (sdx > 0 && sdy > 0) ? cov / (sdx * sdy) : 0.0;
+    if (r > 1.0) r = 1.0; if (r < -1.0) r = -1.0;
+    PyBuffer_Release(&xv); PyBuffer_Release(&yv);
+    return Py_BuildValue("(dddd)", r, cov * (double)n / (double)(n > 1 ? n - 1 : 1), sdx, sdy);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * moments_f32(src_buf, n, mu) → (m2, m3, m4) central moments for kurtosis/skewness
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_moments_f32(PyObject *self, PyObject *args) {
+    /* Returns (m2, m3, m4) central moments for kurtosis/skewness. */
+    PyObject *src_obj;
+    Py_ssize_t n;
+    float mu;
+    if (!PyArg_ParseTuple(args, "Onf", &src_obj, &n, &mu)) return NULL;
+    Py_buffer sv;
+    if (PyObject_GetBuffer(src_obj, &sv, PyBUF_SIMPLE) < 0) return NULL;
+    const float *src = (const float*)sv.buf;
+    double m2 = 0.0, m3 = 0.0, m4 = 0.0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double d = (double)src[i] - (double)mu;
+        double d2 = d * d;
+        m2 += d2;
+        m3 += d2 * d;
+        m4 += d2 * d2;
+    }
+    double inv_n = (n > 0) ? 1.0 / (double)n : 0.0;
+    PyBuffer_Release(&sv);
+    return Py_BuildValue("(ddd)", m2 * inv_n, m3 * inv_n, m4 * inv_n);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * gamma_sample_f32(n, alpha, beta, seed) -> bytearray of float32 gamma samples
+ * Marsaglia-Tsang squeeze method (2000), on a Philox stream.
+ * For alpha < 1: uses G(alpha) = G(alpha+1) * U^(1/alpha) boost.
+ * Expected iterations per sample: ~1/(1 - 1/(9*d)) ≈ 1.04 for typical alpha.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_gamma_sample_f32(PyObject *self, PyObject *args) {
+    Py_ssize_t n;
+    double alpha, beta;
+    unsigned long long seed;
+    if (!PyArg_ParseTuple(args, "nddK", &n, &alpha, &beta, &seed)) return NULL;
+
+    if (n <= 0 || alpha <= 0.0 || beta <= 0.0) {
+        PyErr_SetString(PyExc_ValueError, "gamma_sample_f32: n>0, alpha>0, beta>0 required");
+        return NULL;
+    }
+
+    vpr_state gst; gst.key[0] = (uint32_t)seed; gst.key[1] = (uint32_t)(seed >> 32); gst.ctr = 0;
+    vpr_stream grs; vpr_stream_open(&grs, &gst);
+#define LCG_FLOAT() ((float)(vpr_next64(&grs) >> 40) * (1.0f / 16777216.0f))
+
+    /* Polar Box-Muller for normal samples (no trig) */
+#define POLAR_NORMAL(z) do { \
+    float _u, _v, _s; \
+    do { \
+        _u = LCG_FLOAT() * 2.0f - 1.0f; \
+        _v = LCG_FLOAT() * 2.0f - 1.0f; \
+        _s = _u*_u + _v*_v; \
+    } while (_s >= 1.0f || _s < 1e-9f); \
+    (z) = _u * sqrtf(-2.0f * logf(_s) / _s); \
+} while(0)
+
+    /* Allocate output bytearray */
+    PyObject *out = PyByteArray_FromStringAndSize(NULL, n * (Py_ssize_t)sizeof(float));
+    if (!out) return NULL;
+    float *dst = (float*)PyByteArray_AS_STRING(out);
+
+    /* Adjust alpha for boost if < 1 */
+    int boost = (alpha < 1.0);
+    double alpha_use = boost ? alpha + 1.0 : alpha;
+    double d = alpha_use - 1.0 / 3.0;
+    double c = 1.0 / sqrt(9.0 * d);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        float xn;
+        double v, u;
+        for (;;) {
+            POLAR_NORMAL(xn);
+            v = (1.0 + c * xn);
+            if (v <= 0.0) continue;
+            v = v * v * v;
+            u = (double)LCG_FLOAT();
+            if (u < 1e-7) u = 1e-7;
+            double x2 = (double)xn;
+            /* Quick squeeze test */
+            if (u < 1.0 - 0.0331 * (x2*x2) * (x2*x2)) break;
+            /* Log test */
+            if (log(u) < 0.5 * x2*x2 + d * (1.0 - v + log(v + 1e-300))) break;
+        }
+        double sample = d * v / beta;
+        if (boost) {
+            /* G(alpha) = G(alpha+1) * U^(1/alpha) */
+            float ub = LCG_FLOAT();
+            if (ub < 1e-7f) ub = 1e-7f;
+            sample *= pow((double)ub, 1.0 / alpha);
+        }
+        dst[i] = (float)sample;
+    }
+#undef LCG_FLOAT
+#undef POLAR_NORMAL
+    return out;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * complex_mul_f32 — elementwise complex multiply (for FFT-based conv/correlate)
+ * complex_mul_f32(xre, xim, hre, him, cre_out, cim_out, n, conj_h)
+ *   conj_h=0: C = X*H  (convolution)
+ *   conj_h=1: C = X*conj(H)  (cross-correlation)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_complex_mul_f32(PyObject *self, PyObject *args) {
+    PyObject *xre_obj, *xim_obj, *hre_obj, *him_obj, *cre_obj, *cim_obj;
+    Py_ssize_t n;
+    int conj_h;
+    if (!PyArg_ParseTuple(args, "OOOOOOni",
+            &xre_obj, &xim_obj, &hre_obj, &him_obj,
+            &cre_obj, &cim_obj, &n, &conj_h)) return NULL;
+    Py_buffer xre_v, xim_v, hre_v, him_v, cre_v, cim_v;
+#define _GB(o, v, wr) if (PyObject_GetBuffer((o),(v),(PyBUF_SIMPLE|(wr?PyBUF_WRITABLE:0)))<0) return NULL;
+    _GB(xre_obj, &xre_v, 0); _GB(xim_obj, &xim_v, 0);
+    _GB(hre_obj, &hre_v, 0); _GB(him_obj, &him_v, 0);
+    _GB(cre_obj, &cre_v, 1); _GB(cim_obj, &cim_v, 1);
+#undef _GB
+    const float *xre = (const float*)xre_v.buf, *xim = (const float*)xim_v.buf;
+    const float *hre = (const float*)hre_v.buf, *him = (const float*)him_v.buf;
+    float *cre = (float*)cre_v.buf, *cim = (float*)cim_v.buf;
+#if VP_AVX2
+    Py_ssize_t i = 0;
+    if (conj_h) {
+        /* X * conj(H) = (xre*hre + xim*him) + i*(xim*hre - xre*him) */
+        for (; i <= n - 8; i += 8) {
+            __m256 xr = _mm256_loadu_ps(xre+i), xi = _mm256_loadu_ps(xim+i);
+            __m256 hr = _mm256_loadu_ps(hre+i), hi = _mm256_loadu_ps(him+i);
+            _mm256_storeu_ps(cre+i, _mm256_fmadd_ps(xr, hr, _mm256_mul_ps(xi, hi)));
+            _mm256_storeu_ps(cim+i, _mm256_fmsub_ps(xi, hr, _mm256_mul_ps(xr, hi)));
+        }
+        for (; i < n; i++) { cre[i]=xre[i]*hre[i]+xim[i]*him[i]; cim[i]=xim[i]*hre[i]-xre[i]*him[i]; }
+    } else {
+        /* X * H = (xre*hre - xim*him) + i*(xim*hre + xre*him) */
+        for (; i <= n - 8; i += 8) {
+            __m256 xr = _mm256_loadu_ps(xre+i), xi = _mm256_loadu_ps(xim+i);
+            __m256 hr = _mm256_loadu_ps(hre+i), hi = _mm256_loadu_ps(him+i);
+            _mm256_storeu_ps(cre+i, _mm256_fmsub_ps(xr, hr, _mm256_mul_ps(xi, hi)));
+            _mm256_storeu_ps(cim+i, _mm256_fmadd_ps(xi, hr, _mm256_mul_ps(xr, hi)));
+        }
+        for (; i < n; i++) { cre[i]=xre[i]*hre[i]-xim[i]*him[i]; cim[i]=xim[i]*hre[i]+xre[i]*him[i]; }
+    }
+#else
+    if (conj_h) {
+        for (Py_ssize_t i = 0; i < n; i++) { cre[i]=xre[i]*hre[i]+xim[i]*him[i]; cim[i]=xim[i]*hre[i]-xre[i]*him[i]; }
+    } else {
+        for (Py_ssize_t i = 0; i < n; i++) { cre[i]=xre[i]*hre[i]-xim[i]*him[i]; cim[i]=xim[i]*hre[i]+xre[i]*him[i]; }
+    }
+#endif
+    PyBuffer_Release(&xre_v); PyBuffer_Release(&xim_v);
+    PyBuffer_Release(&hre_v); PyBuffer_Release(&him_v);
+    PyBuffer_Release(&cre_v); PyBuffer_Release(&cim_v);
+    Py_RETURN_NONE;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Fast separable 2D convolution — used for gaussian_filter, uniform_filter.
+ * conv2d_sep_axis_f32(src_buf, dst_buf, H, W, kernel_buf, K, axis, mode)
+ *   axis=0: convolve along rows (each row independently)
+ *   axis=1: convolve along columns (each column independently)
+ *   mode=0: reflect   mode=1: constant(0)   mode=2: nearest/clamp
+ *
+ * Uses AVX2 for interior elements (no boundary check), scalar for edges.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static inline int _reflect_idx(int i, int n) {
+    /* Reflect-pad: mirror at both ends */
+    while (i < 0 || i >= n) {
+        if (i < 0)   i = -1 - i;
+        if (i >= n)  i = 2*n - 1 - i;
+    }
+    return i;
+}
+static inline int _clamp_idx(int i, int n) {
+    return i < 0 ? 0 : (i >= n ? n-1 : i);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * uniform_filter_2d_f32(src_buf, H, W, size, mode) → bytearray
+ * Sliding-window box filter — O(N) per row/col vs O(N*K) for general conv.
+ * Applies separably: first along rows, then along cols.
+ * mode: 0=reflect, 1=constant(0), 2=nearest
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_uniform_filter_2d_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj;
+    int H, W, size, mode;
+    if (!PyArg_ParseTuple(args, "Oiiii", &src_obj, &H, &W, &size, &mode)) return NULL;
+    Py_buffer sv;
+    if (PyObject_GetBuffer(src_obj, &sv, PyBUF_SIMPLE) < 0) return NULL;
+    const float *src = (const float*)sv.buf;
+    int N = H * W;
+    float *tmp  = (float*)malloc(N * sizeof(float));  /* intermediate */
+    float *dst  = (float*)malloc(N * sizeof(float));  /* output */
+    if (!tmp || !dst) { free(tmp); free(dst); PyBuffer_Release(&sv); return PyErr_NoMemory(); }
+    int half = size / 2;
+    float inv_s = 1.0f / (float)size;
+
+    /* Pass 1: row-wise sliding window */
+    for (int r = 0; r < H; r++) {
+        const float *row = src + r * W;
+        float *out_row   = tmp + r * W;
+        /* Seed the sum for the first window */
+        float s = 0.0f;
+        for (int k = -half; k <= half; k++) {
+            int idx;
+            if (mode == 0)      idx = _reflect_idx(k, W);
+            else if (mode == 2) idx = _clamp_idx(k, W);
+            else                idx = (k < 0 || k >= W) ? -1 : k;
+            s += (idx < 0) ? 0.0f : row[idx];
+        }
+        out_row[0] = s * inv_s;
+        for (int c = 1; c < W; c++) {
+            /* Remove element going out (c-half-1), add element coming in (c+half) */
+            int out_idx = c - half - 1;
+            int in_idx  = c + half;
+            float out_v, in_v;
+            if (mode == 0) {
+                out_v = row[_reflect_idx(out_idx, W)];
+                in_v  = row[_reflect_idx(in_idx, W)];
+            } else if (mode == 2) {
+                out_v = row[_clamp_idx(out_idx, W)];
+                in_v  = row[_clamp_idx(in_idx, W)];
+            } else {
+                out_v = (out_idx < 0 || out_idx >= W) ? 0.0f : row[out_idx];
+                in_v  = (in_idx  < 0 || in_idx  >= W) ? 0.0f : row[in_idx];
+            }
+            s += in_v - out_v;
+            out_row[c] = s * inv_s;
+        }
+    }
+    PyBuffer_Release(&sv);
+
+    /* Pass 2: column-wise sliding window on tmp → dst */
+    for (int c = 0; c < W; c++) {
+        float s = 0.0f;
+        for (int k = -half; k <= half; k++) {
+            int idx;
+            if (mode == 0)      idx = _reflect_idx(k, H);
+            else if (mode == 2) idx = _clamp_idx(k, H);
+            else                idx = (k < 0 || k >= H) ? -1 : k;
+            s += (idx < 0) ? 0.0f : tmp[(Py_ssize_t)idx * W + c];
+        }
+        dst[c] = s * inv_s;
+        for (int r = 1; r < H; r++) {
+            int out_idx = r - half - 1;
+            int in_idx  = r + half;
+            float out_v, in_v;
+            if (mode == 0) {
+                out_v = tmp[(Py_ssize_t)_reflect_idx(out_idx, H) * W + c];
+                in_v  = tmp[(Py_ssize_t)_reflect_idx(in_idx,  H) * W + c];
+            } else if (mode == 2) {
+                out_v = tmp[(Py_ssize_t)_clamp_idx(out_idx, H) * W + c];
+                in_v  = tmp[(Py_ssize_t)_clamp_idx(in_idx,  H) * W + c];
+            } else {
+                out_v = (out_idx < 0 || out_idx >= H) ? 0.0f : tmp[(Py_ssize_t)out_idx * W + c];
+                in_v  = (in_idx  < 0 || in_idx  >= H) ? 0.0f : tmp[(Py_ssize_t)in_idx  * W + c];
+            }
+            s += in_v - out_v;
+            dst[(Py_ssize_t)r * W + c] = s * inv_s;
+        }
+    }
+    free(tmp);
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)dst, (Py_ssize_t)N * sizeof(float));
+    free(dst);
+    return ba;
+}
+
+static PyObject* py_conv2d_sep_axis_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *dst_obj, *ker_obj;
+    int H, W, K, axis, mode;
+    if (!PyArg_ParseTuple(args, "OOiiiOii",
+            &src_obj, &dst_obj, &H, &W, &K, &ker_obj, &axis, &mode)) return NULL;
+
+    Py_buffer sv, dv, kv;
+    if (PyObject_GetBuffer(src_obj, &sv, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(dst_obj, &dv, PyBUF_SIMPLE|PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&sv); return NULL;
+    }
+    if (PyObject_GetBuffer(ker_obj, &kv, PyBUF_SIMPLE) < 0) {
+        PyBuffer_Release(&sv); PyBuffer_Release(&dv); return NULL;
+    }
+
+    const float *src = (const float*)sv.buf;
+    float *dst       = (float*)dv.buf;
+    const float *ker = (const float*)kv.buf;
+    int radius = K / 2;
+
+    if (axis == 0) {
+        /* Convolve along rows: for each row r, convolve with ker along columns */
+        for (int r = 0; r < H; r++) {
+            const float *row = src + (Py_ssize_t)r * W;
+            float *out_row   = dst + (Py_ssize_t)r * W;
+            int c = 0;
+            /* Scalar left boundary */
+            for (; c < radius && c < W; c++) {
+                float s = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    int ic = c + k - radius;
+                    if (ic < 0 || ic >= W) {
+                        if      (mode == 0) ic = _reflect_idx(ic, W);
+                        else if (mode == 1) { s += 0.0f; continue; }
+                        else                ic = _clamp_idx(ic, W);
+                    }
+                    s += ker[k] * row[ic];
+                }
+                out_row[c] = s;
+            }
+            /* AVX2 interior (no boundary check) */
+#if VP_AVX2
+            int c_end = W - radius - 7;  /* leave room for 8-wide vector */
+            for (; c < c_end; c += 8) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int k = 0; k < K; k++) {
+                    __m256 vk = _mm256_set1_ps(ker[k]);
+                    __m256 vv = _mm256_loadu_ps(row + c + k - radius);
+                    acc = _mm256_fmadd_ps(vk, vv, acc);
+                }
+                _mm256_storeu_ps(out_row + c, acc);
+            }
+#endif
+            /* Scalar right boundary + tail */
+            for (; c < W; c++) {
+                float s = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    int ic = c + k - radius;
+                    if (ic < 0 || ic >= W) {
+                        if      (mode == 0) ic = _reflect_idx(ic, W);
+                        else if (mode == 1) { s += 0.0f; continue; }
+                        else                ic = _clamp_idx(ic, W);
+                    }
+                    s += ker[k] * row[ic];
+                }
+                out_row[c] = s;
+            }
+        }
+    } else {
+        /* Convolve along columns: for each column c, convolve with ker along rows */
+        for (int c = 0; c < W; c++) {
+            int r = 0;
+            /* Scalar top boundary */
+            for (; r < radius && r < H; r++) {
+                float s = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    int ir = r + k - radius;
+                    if (ir < 0 || ir >= H) {
+                        if      (mode == 0) ir = _reflect_idx(ir, H);
+                        else if (mode == 1) { s += 0.0f; continue; }
+                        else                ir = _clamp_idx(ir, H);
+                    }
+                    s += ker[k] * src[(Py_ssize_t)ir * W + c];
+                }
+                dst[(Py_ssize_t)r * W + c] = s;
+            }
+            /* Interior */
+            int r_end = H - radius;
+            for (; r < r_end; r++) {
+                float s = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    s += ker[k] * src[(Py_ssize_t)(r + k - radius) * W + c];
+                }
+                dst[(Py_ssize_t)r * W + c] = s;
+            }
+            /* Scalar bottom boundary */
+            for (; r < H; r++) {
+                float s = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    int ir = r + k - radius;
+                    if (ir < 0 || ir >= H) {
+                        if      (mode == 0) ir = _reflect_idx(ir, H);
+                        else if (mode == 1) { s += 0.0f; continue; }
+                        else                ir = _clamp_idx(ir, H);
+                    }
+                    s += ker[k] * src[(Py_ssize_t)ir * W + c];
+                }
+                dst[(Py_ssize_t)r * W + c] = s;
+            }
+        }
+    }
+
+    PyBuffer_Release(&sv); PyBuffer_Release(&dv); PyBuffer_Release(&kv);
+    Py_RETURN_NONE;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * sep_conv_2d_f32(src_buf, H, W, ker_buf, K, mode) → bytearray
+ * Applies a 1D kernel separably along both axes (rows then columns) in one C call.
+ * This avoids a Python round-trip compared to calling conv2d_sep_axis_f32 twice.
+ * mode: 0=reflect, 1=constant(0), 2=nearest
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_sep_conv_2d_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *ker_obj;
+    int H, W, K, mode;
+    if (!PyArg_ParseTuple(args, "OiiOii", &src_obj, &H, &W, &ker_obj, &K, &mode)) return NULL;
+    Py_buffer sv, kv;
+    if (PyObject_GetBuffer(src_obj, &sv, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(ker_obj, &kv, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&sv); return NULL; }
+    const float *src = (const float*)sv.buf;
+    const float *ker = (const float*)kv.buf;
+    int N = H * W, radius = K / 2;
+    float *tmp = (float*)malloc(N * sizeof(float));
+    float *dst = (float*)malloc(N * sizeof(float));
+    if (!tmp || !dst) { free(tmp); free(dst); PyBuffer_Release(&sv); PyBuffer_Release(&kv); return PyErr_NoMemory(); }
+
+    /* Pass 1: convolve along rows (axis=0 in conv2d_sep semantics = along W) */
+    for (int r = 0; r < H; r++) {
+        const float *row = src + (Py_ssize_t)r * W;
+        float *out_row   = tmp + (Py_ssize_t)r * W;
+        int c = 0;
+        for (; c < radius && c < W; c++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++) {
+                int ic = c + k - radius;
+                if (ic < 0 || ic >= W) {
+                    if (mode == 0) ic = _reflect_idx(ic, W);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ic = _clamp_idx(ic, W);
+                }
+                s += ker[k] * row[ic];
+            }
+            out_row[c] = s;
+        }
+#if VP_AVX2
+        int c_end = W - radius - 7;
+        for (; c < c_end; c += 8) {
+            __m256 acc = _mm256_setzero_ps();
+            for (int k = 0; k < K; k++)
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(ker[k]), _mm256_loadu_ps(row + c + k - radius), acc);
+            _mm256_storeu_ps(out_row + c, acc);
+        }
+#endif
+        for (; c < W; c++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++) {
+                int ic = c + k - radius;
+                if (ic < 0 || ic >= W) {
+                    if (mode == 0) ic = _reflect_idx(ic, W);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ic = _clamp_idx(ic, W);
+                }
+                s += ker[k] * row[ic];
+            }
+            out_row[c] = s;
+        }
+    }
+    PyBuffer_Release(&sv); PyBuffer_Release(&kv);
+
+    /* Pass 2: convolve along columns using tmp as source */
+    for (int c = 0; c < W; c++) {
+        int r = 0;
+        for (; r < radius && r < H; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++) {
+                int ir = r + k - radius;
+                if (ir < 0 || ir >= H) {
+                    if (mode == 0) ir = _reflect_idx(ir, H);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ir = _clamp_idx(ir, H);
+                }
+                s += ker[k] * tmp[(Py_ssize_t)ir * W + c];
+            }
+            dst[(Py_ssize_t)r * W + c] = s;
+        }
+        int r_end = H - radius;
+        for (; r < r_end; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++)
+                s += ker[k] * tmp[(Py_ssize_t)(r + k - radius) * W + c];
+            dst[(Py_ssize_t)r * W + c] = s;
+        }
+        for (; r < H; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++) {
+                int ir = r + k - radius;
+                if (ir < 0 || ir >= H) {
+                    if (mode == 0) ir = _reflect_idx(ir, H);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ir = _clamp_idx(ir, H);
+                }
+                s += ker[k] * tmp[(Py_ssize_t)ir * W + c];
+            }
+            dst[(Py_ssize_t)r * W + c] = s;
+        }
+    }
+    free(tmp);
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)dst, (Py_ssize_t)N * sizeof(float));
+    free(dst);
+    return ba;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * sep_conv_2d_asym_f32(src,H,W,ker_row,Kr,ker_col,Kc,mode) → bytearray
+ * Applies ker_row along rows, then ker_col along columns (different kernels).
+ * Used for sobel ([-1,0,1] × [1,2,1]) and laplace accumulation.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static PyObject* py_sep_conv_2d_asym_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *kr_obj, *kc_obj;
+    int H, W, Kr, Kc, mode;
+    if (!PyArg_ParseTuple(args, "OiiOiOii", &src_obj, &H, &W, &kr_obj, &Kr, &kc_obj, &Kc, &mode)) return NULL;
+    Py_buffer sv, krv, kcv;
+    if (PyObject_GetBuffer(src_obj, &sv, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(kr_obj, &krv, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&sv); return NULL; }
+    if (PyObject_GetBuffer(kc_obj, &kcv, PyBUF_SIMPLE) < 0) { PyBuffer_Release(&sv); PyBuffer_Release(&krv); return NULL; }
+    const float *src  = (const float*)sv.buf;
+    const float *kerR = (const float*)krv.buf;  /* row kernel (applied along W) */
+    const float *kerC = (const float*)kcv.buf;  /* col kernel (applied along H) */
+    int N = H * W, rR = Kr / 2, rC = Kc / 2;
+    float *tmp = (float*)malloc(N * sizeof(float));
+    float *dst = (float*)malloc(N * sizeof(float));
+    if (!tmp || !dst) { free(tmp); free(dst); PyBuffer_Release(&sv); PyBuffer_Release(&krv); PyBuffer_Release(&kcv); return PyErr_NoMemory(); }
+    /* Pass 1: convolve along rows with kerR */
+    for (int r = 0; r < H; r++) {
+        const float *row = src + (Py_ssize_t)r * W;
+        float *out_row   = tmp + (Py_ssize_t)r * W;
+        int c = 0;
+        for (; c < rR && c < W; c++) {
+            float s = 0.0f;
+            for (int k = 0; k < Kr; k++) {
+                int ic = c + k - rR;
+                if (ic < 0 || ic >= W) {
+                    if (mode == 0) ic = _reflect_idx(ic, W);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ic = _clamp_idx(ic, W);
+                }
+                s += kerR[k] * row[ic];
+            }
+            out_row[c] = s;
+        }
+#if VP_AVX2
+        {   int c_end = W - rR - 7;
+            for (; c < c_end; c += 8) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int k = 0; k < Kr; k++)
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(kerR[k]), _mm256_loadu_ps(row + c + k - rR), acc);
+                _mm256_storeu_ps(out_row + c, acc);
+            }
+        }
+#endif
+        for (; c < W; c++) {
+            float s = 0.0f;
+            for (int k = 0; k < Kr; k++) {
+                int ic = c + k - rR;
+                if (ic < 0 || ic >= W) {
+                    if (mode == 0) ic = _reflect_idx(ic, W);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ic = _clamp_idx(ic, W);
+                }
+                s += kerR[k] * row[ic];
+            }
+            out_row[c] = s;
+        }
+    }
+    PyBuffer_Release(&sv); PyBuffer_Release(&krv);
+    /* Pass 2: convolve along columns with kerC */
+    for (int c = 0; c < W; c++) {
+        int r = 0;
+        for (; r < rC && r < H; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < Kc; k++) {
+                int ir = r + k - rC;
+                if (ir < 0 || ir >= H) {
+                    if (mode == 0) ir = _reflect_idx(ir, H);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ir = _clamp_idx(ir, H);
+                }
+                s += kerC[k] * tmp[(Py_ssize_t)ir * W + c];
+            }
+            dst[(Py_ssize_t)r * W + c] = s;
+        }
+        int r_end = H - rC;
+        for (; r < r_end; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < Kc; k++)
+                s += kerC[k] * tmp[(Py_ssize_t)(r + k - rC) * W + c];
+            dst[(Py_ssize_t)r * W + c] = s;
+        }
+        for (; r < H; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < Kc; k++) {
+                int ir = r + k - rC;
+                if (ir < 0 || ir >= H) {
+                    if (mode == 0) ir = _reflect_idx(ir, H);
+                    else if (mode == 1) { s += 0.0f; continue; }
+                    else ir = _clamp_idx(ir, H);
+                }
+                s += kerC[k] * tmp[(Py_ssize_t)ir * W + c];
+            }
+            dst[(Py_ssize_t)r * W + c] = s;
+        }
+    }
+    PyBuffer_Release(&kcv);
+    free(tmp);
+    PyObject *ba = PyByteArray_FromStringAndSize((const char*)dst, (Py_ssize_t)N * sizeof(float));
+    free(dst);
+    return ba;
+}
+
+/* ── Fused Dropout: scale(x * mask) in one AVX2 pass ─────────────────────── */
+/* ── Cosine Similarity (AVX2 FMA fused dot/norm) ─────────────────────────── */
+/* ── Softmax with temperature (AVX2 fused max/exp/sum) ───────────────────── */
+/* ── Layer Normalization (AVX2 fused mean/var/normalize) ──────────────────── */
+#include "vp_conv.h"
+#include "vp_attn.h"
+#include "vp_dense.h"
+#include "vp_types.h"
+#include "vp_gemm.h"
+#include "vp_array.h"
+#include "vp_tensor.h"
+#include "vp_optim.h"
+#include "vp_fft.h"
 static PyMethodDef vp_core_methods[] = {
+    VPO_METHODS
+    VPC_METHODS
+    VPA_METHODS
+    VPD_METHODS
+    VTY_METHODS
+    VA_METHODS
+    VT_METHODS
+    VO_METHODS,
+    VPF_METHODS
+    VPO_ALIASES
     /* Unary float32 */
     {"relu_f32",           py_relu,              METH_VARARGS, "relu(src, dst)"},
     {"exp_f32",            py_exp,               METH_VARARGS, "exp(src, dst)"},
@@ -4283,12 +4612,16 @@ static PyMethodDef vp_core_methods[] = {
     {"abs_f32",            py_abs_f,             METH_VARARGS, "abs(src, dst)"},
     {"neg_f32",            py_neg,               METH_VARARGS, "neg(src, dst)"},
     {"sign_f32",           py_sign,              METH_VARARGS, "sign(src, dst)"},
+    {"floor_f32",          py_floor_f,           METH_VARARGS, "floor(src, dst)"},
+    {"ceil_f32",           py_ceil_f,            METH_VARARGS, "ceil(src, dst)"},
+    {"round_f32",          py_round_f,           METH_VARARGS, "round(src, dst)"},
+    {"log2_f32",           py_log2_f,            METH_VARARGS, "log2(src, dst)"},
+    {"log10_f32",          py_log10_f,           METH_VARARGS, "log10(src, dst)"},
     {"erf_f32",            py_erf,               METH_VARARGS, "erf(src, dst)"},
     {"gelu_f32",           py_gelu,              METH_VARARGS, "gelu(src, dst)"},
     {"silu_f32",           py_silu,              METH_VARARGS, "silu(src, dst)"},
     {"leaky_relu_f32",     py_leaky_relu_f32,    METH_VARARGS, "leaky_relu(src, dst, alpha)"},
     {"swiglu_f32",         py_swiglu_f32,        METH_VARARGS, "swiglu(src, gate, dst) — x*gate*sigmoid(gate)"},
-    {"add_relu_f32",       py_add_relu_f32,      METH_VARARGS, "add_relu(a, b, dst) — fused residual+relu"},
     {"fused_chain_f32",   py_fused_chain_f32,  METH_VARARGS, "fused_chain(src, ops, dst) — single-pass unary chain"},
     /* Binary float32 */
     {"add_f32",            py_add,               METH_VARARGS, "add(a, b, dst)"},
@@ -4302,14 +4635,68 @@ static PyMethodDef vp_core_methods[] = {
     {"sub_scalar_f32",     py_sub_scalar,        METH_VARARGS, "sub_scalar(a, s, dst)"},
     {"mul_scalar_f32",     py_mul_scalar,        METH_VARARGS, "mul_scalar(a, s, dst)"},
     {"div_scalar_f32",     py_div_scalar,        METH_VARARGS, "div_scalar(a, s, dst)"},
-    {"rdiv_scalar_f32",    py_rdiv_scalar,       METH_VARARGS, "rdiv_scalar(a, s, dst)"},
     {"pow_scalar_f32",     py_pow_scalar,        METH_VARARGS, "pow_scalar(a, s, dst)"},
-    {"clamp_min_f32",      py_clamp_min,         METH_VARARGS, "clamp_min(a, s, dst)"},
-    {"clamp_max_f32",      py_clamp_max,         METH_VARARGS, "clamp_max(a, s, dst)"},
+    {"clamp_f32",          py_clamp_f32,         METH_VARARGS, "clamp_f32(src, lo, hi, dst)"},
     {"fill_f32",           py_fill_f32,          METH_VARARGS, "fill(dst, val)"},
+    /* Pointer-based fast paths: (src_ptr, dst_ptr, n) or (p1, p2, dst_ptr, n) */
+    {"neg_p",   py_neg_p,   METH_VARARGS, "neg_p(sp,dp,n)"},
+    {"abs_p",   py_abs_f_p, METH_VARARGS, "abs_p(sp,dp,n)"},
+    {"floor_p", py_floor_f_p, METH_VARARGS, "floor_p(sp,dp,n)"},
+    {"ceil_p",  py_ceil_f_p,  METH_VARARGS, "ceil_p(sp,dp,n)"},
+    {"round_p", py_round_f_p, METH_VARARGS, "round_p(sp,dp,n)"},
+    {"sqrt_p",  py_sqrt_p,  METH_VARARGS, "sqrt_p(sp,dp,n)"},
+    {"exp_p",   py_exp_p,   METH_VARARGS, "exp_p(sp,dp,n)"},
+    {"log_p",   py_log_p,   METH_VARARGS, "log_p(sp,dp,n)"},
+    {"tanh_p",  py_tanh_f_p, METH_VARARGS, "tanh_p(sp,dp,n)"},
+    {"sign_p",  py_sign_p,  METH_VARARGS, "sign_p(sp,dp,n)"},
+    {"add_p",   py_add_p,   METH_VARARGS, "add_p(p1,p2,pd,n)"},
+    {"sub_p",   py_sub_p,   METH_VARARGS, "sub_p(p1,p2,pd,n)"},
+    {"mul_p",   py_mul_p,   METH_VARARGS, "mul_p(p1,p2,pd,n)"},
+    {"div_p",   py_div_p,   METH_VARARGS, "div_p(p1,p2,pd,n)"},
+    {"fill_p",  py_fill_p,  METH_VARARGS, "fill_p(dp,val,n)"},
+    /* Fast tensor factory — C-level creation bypasses Python interpreter */
+    {"moments_f32",         py_moments_f32,          METH_VARARGS,
+     "moments_f32(src,n,mu) -> (m2,m3,m4) central moments"},
+    {"median_filter_2d_f32",  py_median_filter_2d_f32,  METH_VARARGS,
+     "median_filter_2d_f32(src,H,W,size) -> bytearray H*W float32"},
+    {"maximum_filter_2d_f32", py_maximum_filter_2d_f32, METH_VARARGS,
+     "maximum_filter_2d_f32(src,H,W,size) -> bytearray H*W float32"},
+    {"correlate1d_f32",     py_correlate1d_f32,      METH_VARARGS, "correlate1d_f32(x,k,pad) -> bytearray"},
+    {"fft_convolve_f32",    py_fft_convolve_f32,     METH_VARARGS,
+     "fft_convolve_f32(x,nx,h,nh,conj_h) -> bytearray of float32 (full mode)"},
+    {"fft_1d_f32",          py_fft_1d_f32,           METH_VARARGS,
+     "fft_1d_f32(x,n,inverse) -> bytearray 2*n float32 re/im interleaved"},
+    {"fft_1d_inplace_f32",  py_fft_1d_inplace_f32,  METH_VARARGS,
+     "fft_1d_inplace_f32(src,re_out,im_out,n,inverse) -> None"},
+    {"build_stft_frames_f32", py_build_stft_frames_f32, METH_VARARGS,
+     "build_stft_frames_f32(sig,win,n_sig,win_len,n_fft,hop) -> frames bytearray"},
+    {"batch_rfft_f32",      py_batch_rfft_f32,       METH_VARARGS,
+     "batch_rfft_f32(frames_buf,n_frames,n_fft) -> bytearray re/im interleaved"},
+    {"rank_f32",            py_rank_f32,             METH_VARARGS,
+     "rank_f32(src_buf, n) -> bytearray of float32 ranks (1-based, avg ties)"},
+    {"pearsonr_f32",        py_pearsonr_f32,         METH_VARARGS,
+     "pearsonr_f32(x,y,n) -> (r,cov,sx,sy) single-pass Pearson"},
+    {"gamma_sample_f32",    py_gamma_sample_f32,     METH_VARARGS,
+     "gamma_sample_f32(n, alpha, beta, seed) -> bytearray of float32 gamma samples"},
+    {"complex_mul_f32",     py_complex_mul_f32,      METH_VARARGS,
+     "complex_mul_f32(xre,xim,hre,him,cre_out,cim_out,n,conj) — elementwise complex multiply"},
+    {"conv2d_sep_axis_f32", py_conv2d_sep_axis_f32, METH_VARARGS,
+     "conv2d_sep_axis_f32(src,dst,H,W,K,ker,axis,mode) — fast 2D separable conv"},
+    {"uniform_filter_2d_f32", py_uniform_filter_2d_f32, METH_VARARGS,
+     "uniform_filter_2d_f32(src,H,W,size,mode) — O(N) box filter via sliding window sum"},
+    {"sep_conv_2d_f32",       py_sep_conv_2d_f32,      METH_VARARGS,
+     "sep_conv_2d_f32(src,H,W,ker,K,mode) — 2D separable conv both axes in one C call"},
+    {"sep_conv_2d_asym_f32",  py_sep_conv_2d_asym_f32, METH_VARARGS,
+     "sep_conv_2d_asym_f32(src,H,W,ker_row,Kr,ker_col,Kc,mode) — 2D sep conv different row/col kernels"},
+    {"eye_f32",            py_eye_f32,           METH_VARARGS, "eye_f32(dst, n) — fill n×n identity"},
+    {"arange_f32",         py_arange_f32,        METH_VARARGS, "arange_f32(dst, start, step)"},
+    {"where_bool_f32",     py_where_bool_f32,    METH_VARARGS, "where_bool_f32(cond_u8, a, b, dst)"},
+    {"rand_f32_buf",       py_rand_f32_buf,      METH_VARARGS, "rand_f32_buf(dst, seed) -> None"},
+    {"cat_bufs_f32",       py_cat_bufs_f32,      METH_VARARGS, "cat_bufs_f32(dst, bufs_list) -> None"},
     {"axpy_f32",           py_axpy_f32,          METH_VARARGS, "axpy(src, alpha, dst)"},
     /* Reductions float32 */
     {"sum_f32",            py_sum_f32,           METH_VARARGS, "sum(src) -> float"},
+    {"prod_f32",           (PyCFunction)(void*)py_prod_f32, METH_FASTCALL, "prod_f32(buf) -> float"},
     {"max_f32",            py_max_f32,           METH_VARARGS, "max(src) -> float"},
     {"min_f32",            py_min_f32,           METH_VARARGS, "min(src) -> float"},
     {"argmax_f32",         py_argmax_f32,        METH_VARARGS, "argmax(src) -> int"},
@@ -4318,50 +4705,48 @@ static PyMethodDef vp_core_methods[] = {
     {"softmax_rows_f32",     py_softmax_rows,      METH_VARARGS, "softmax_rows(src, dst, rows, cols)"},
     {"log_softmax_rows_f32", py_log_softmax_rows,  METH_VARARGS, "log_softmax_rows(src, dst, rows, cols)"},
     /* MatMul */
+    {"gemv_f32",           py_gemv_f32,           METH_VARARGS, "gemv_f32(A, x, y, M, K) — y=A@x"},
     {"matmul_f32",         py_matmul_f32,        METH_VARARGS, "matmul_f32(A, B, C, M, K, N)"},
+    {"bmm_f32",            py_bmm_f32,           METH_VARARGS, "bmm_f32(A, B, C, batch, M, K, N) — batched matmul"},
+    {"bmm_nt_f32",         py_bmm_nt_f32,        METH_VARARGS, "bmm_nt_f32(A, B, C, batch, M, N, K) — batched A @ B^T"},
     {"matmul_act_f32",     py_matmul_act_f32,    METH_VARARGS, "matmul_act_f32(A,B,C,M,K,N,post_op)"},
-    {"flash_attn_fwd_f32", py_flash_attn_fwd_f32, METH_VARARGS, "flash_attn_fwd_f32(Q,K,V,O,L,N,d,scale)"},
-    {"flash_attn_bwd_f32", py_flash_attn_bwd_f32, METH_VARARGS, "flash_attn_bwd_f32(dO,Q,K,V,O,L,dQ,dK,dV,N,d,scale)"},
     {"dot_f32",            py_dot_f32,           METH_VARARGS, "dot_f32(a, b) -> float"},
+    {"outer_f32",          py_outer_f32,         METH_VARARGS, "outer_f32(a, b, out, n, m) — outer product"},
+    {"norm_f32",           py_norm_f32,          METH_VARARGS, "norm_f32(a) -> float — L2 norm"},
+    {"mse_f32",            py_mse_f32,           METH_VARARGS, "mse_f32(pred, target, n) -> float — single-pass MSE"},
+    {"mae_f32",            py_mae_f32,           METH_VARARGS, "mae_f32(pred, target, n) -> float — single-pass MAE"},
     /* Float64 key ops */
-    {"exp_f64",            py_exp_f64,           METH_VARARGS, "exp(src, dst)"},
-    {"log_f64",            py_log_f64,           METH_VARARGS, "log(src, dst)"},
-    {"sum_f64",            py_sum_f64,           METH_VARARGS, "sum(src) -> float"},
-    {"matmul_f64",         py_matmul_f64,        METH_VARARGS, "matmul_f64(A, B, C, M, K, N)"},
     /* Normalization */
     {"var_f32",              py_var_f32,              METH_VARARGS, "var(src[,unbiased]) -> (mean,var)"},
+    {"zscore_f32",           py_zscore_f32,           METH_VARARGS, "zscore(src,dst,eps) — in-place (x-mean)/(std+eps)"},
+    {"hann_window_f32",      py_hann_window_f32,      METH_VARARGS, "hann_window(dst,n)"},
     {"layer_norm_f32",       py_layer_norm_f32,       METH_VARARGS, "layer_norm(src,dst,gamma,beta,rows,norm_size,eps)"},
     {"rms_norm_f32",         py_rms_norm_f32,         METH_VARARGS, "rms_norm(src,dst,weight,rows,norm_size,eps)"},
     {"batch_norm_f32",       py_batch_norm_f32,       METH_VARARGS, "batch_norm(x,out,mean,rstd,gamma,beta,xhat,N,C,eps)"},
     {"bn_update_running_f32", py_bn_update_running_f32, METH_VARARGS, "bn_update_running(mean,rstd,rm,rv,C,momentum,eps,N)"},
     {"batch_norm_backward_f32", py_batch_norm_backward_f32, METH_VARARGS, "batch_norm_bwd(dy,xhat,rstd,gamma,dx,dgamma,dbeta,N,C)"},
+    {"bn_eval_nchw_f32",     py_bn_eval_nchw_f32,     METH_VARARGS, "bn_eval_nchw(x,out,scale,offset,N,C,HW)"},
     {"add_bias_rows_f32",    py_add_bias_rows_f32,    METH_VARARGS, "add_bias_rows(out,bias,N,C) — out[n] += bias for all rows"},
-    {"linear_relu_f32",     py_linear_relu_f32,      METH_VARARGS, "linear_relu(x,wT,bias_or_None,out,N,in_f,out_f) — fused GEMM+bias+ReLU"},
     /* Transpose + axial */
     {"transpose_f32",        py_transpose_f32,        METH_VARARGS, "transpose(src,dst,rows,cols)"},
+    {"randn_f32",            py_randn_f32,            METH_VARARGS, "randn_f32(dst, n) — fill dst with standard normal samples"},
     {"sum_axis_f32",         py_sum_axis_f32,         METH_VARARGS, "sum_axis(src,dst,rows,cols,axis)"},
     {"max_axis_f32",         py_max_axis_f32,         METH_VARARGS, "max_axis(src,dst,rows,cols,axis)"},
     /* Where + comparison */
-    {"where_f32",            py_where_f32,            METH_VARARGS, "where(cond,a,b,dst)"},
-    {"eq_f32",               py_eq_f32,               METH_VARARGS, "eq(a,b,dst)"},
-    {"ne_f32",               py_ne_f32,               METH_VARARGS, "ne(a,b,dst)"},
-    {"lt_f32",               py_lt_f32,               METH_VARARGS, "lt(a,b,dst)"},
-    {"le_f32",               py_le_f32,               METH_VARARGS, "le(a,b,dst)"},
-    {"gt_f32",               py_gt_f32,               METH_VARARGS, "gt(a,b,dst)"},
-    {"ge_f32",               py_ge_f32,               METH_VARARGS, "ge(a,b,dst)"},
     /* Activation backward */
     {"relu_backward_f32",    py_relu_backward_f32,    METH_VARARGS, "relu_backward(go,out,gi)"},
     {"sigmoid_backward_f32", py_sigmoid_backward_f32, METH_VARARGS, "sigmoid_backward(go,out,gi)"},
     {"tanh_backward_f32",    py_tanh_backward_f32,    METH_VARARGS, "tanh_backward(go,out,gi)"},
-    {"softmax_backward_f32", py_softmax_backward_f32, METH_VARARGS, "softmax_backward(go,out,gi,rows,cols)"},
     /* Pow + fused loss */
     {"pow_f32",              py_pow_f32,              METH_VARARGS, "pow(a,b,dst)"},
-    {"cross_entropy_f32",    py_cross_entropy_f32,    METH_VARARGS, "cross_entropy(logits,targets,loss,rows,cols)"},
     /* Optimizer kernels */
     {"adam_step_f32",        py_adam_step_f32,        METH_VARARGS, "adam_step(p,g,m,v,lr,b1,b2,eps,wd,bc1,bc2)"},
-    {"clip_grad_norm_f32",   py_clip_grad_norm_f32,   METH_VARARGS, "clip_grad_norm(g, max_norm) -> float norm"},
-    {"addcmul_f32",          py_addcmul_f32,          METH_VARARGS, "addcmul(a, b, c, alpha, dst) — dst=a+alpha*b*c"},
+    {"sgd_step_f32",         py_sgd_step_f32,         METH_VARARGS, "sgd_step(p,g,buf,lr,mom,damp,wd,nesterov)"},
+    {"log_prob_normal_f32",  py_log_prob_normal_f32,  METH_VARARGS, "log_prob_normal(x, dst, mu, sigma)"},
     /* Capability query */
+    {"fft_rows_f32",         py_fft_rows_f32,         METH_VARARGS, "fft_rows(re,im,rows,cols,inverse)"},
+    {"fft_copy_rows_f32",    py_fft_copy_rows_f32,    METH_VARARGS, "fft_copy_rows(src,re,im,rows,cols,inverse) — copy+zero+fft in one C call"},
+    {"rfft_f32",             py_rfft_f32,             METH_VARARGS, "rfft_f32(src) -> (re_bytes, im_bytes) of n//2+1"},
     {"has_avx2",             py_has_avx2,             METH_NOARGS,  "has_avx2() -> bool"},
     /* Trig */
     {"sin_f32",              py_sin_f32,              METH_VARARGS, "sin(src, dst)"},
@@ -4374,9 +4759,9 @@ static PyMethodDef vp_core_methods[] = {
     {"cos_backward_f32",    py_cos_backward_f32,     METH_VARARGS, "cos_backward(go, inp, gi)"},
     /* im2col / col2im for Conv2d */
     {"im2col_f32",          py_im2col_f32,           METH_VARARGS, "im2col(inp,col,N,C,H,W,Kh,Kw,Sh,Sw,Ph,Pw)"},
-    {"col2im_f32",          py_col2im_f32,           METH_VARARGS, "col2im(col,grad,N,C,H,W,Kh,Kw,Sh,Sw,Ph,Pw)"},
     /* BF16 GEMM */
     {"gemm_bf16_f32",       py_gemm_bf16_f32,        METH_VARARGS, "gemm_bf16_f32(A_bf16,B_bf16,C_f32,M,K,N)"},
+    /* New AVX2 kernels */
     {NULL, NULL, 0, NULL}
 };
 
@@ -4395,8 +4780,8 @@ static PyMethodDef* _build_methods(void) {
     int total = n_core + n_ispc + 1; /* +1 for sentinel */
     PyMethodDef *merged = (PyMethodDef*)malloc(total * sizeof(PyMethodDef));
     if (!merged) return vp_core_methods; /* fallback */
-    memcpy(merged,          vp_core_methods, n_core  * sizeof(PyMethodDef));
-    memcpy(merged + n_core, vp_ispc_methods, n_ispc  * sizeof(PyMethodDef));
+    memcpy(merged,          vp_ispc_methods, n_ispc  * sizeof(PyMethodDef));
+    memcpy(merged + n_ispc, vp_core_methods, n_core  * sizeof(PyMethodDef));   /* later entries win */
     merged[n_core + n_ispc] = (PyMethodDef){NULL, NULL, 0, NULL};
     return merged;
 #else
@@ -4427,14 +4812,24 @@ static void vp_omp_warmup(void) {
 }
 
 PyMODINIT_FUNC PyInit__vp_core(void) {
-    vp_omp_warmup();   /* prime OMP thread pool: eliminates 100-200µs first-call latency */
-#ifdef VP_HAVE_TPOOL
-    vp_tpool_init();   /* start persistent worker threads for lightweight ops */
+    /* Set OMP threads to passive (sleep) wait after parallel sections.
+     * Without this, spinning threads starve the Python main thread between
+     * two sequential parallel regions (e.g., forward + backward in SGD). */
+#ifdef _OPENMP
+    _putenv("OMP_WAIT_POLICY=passive");
 #endif
+    vp_omp_warmup();   /* prime OMP thread pool: eliminates 100-200µs first-call latency */
     vp_core_module.m_methods = _build_methods();
     PyObject *m = PyModule_Create(&vp_core_module);
     if (!m) return NULL;
+    if (!va_module(m) || !vt_module(m)) { Py_DECREF(m); return NULL; }
     /* Expose VP_POST_* constants so Python can pass them to matmul_act_f32 */
+    {   /* start from OS entropy; rng_seed() makes runs repeatable */
+        PyObject *os_ = PyImport_ImportModule("os"), *r = os_ ? PyObject_CallMethod(os_, "urandom", "i", 8) : NULL;
+        if (r) { memcpy(vpo_rng.key, PyBytes_AS_STRING(r), 8); vpo_rng.ctr = 0; }
+        else PyErr_Clear();
+        Py_XDECREF(r); Py_XDECREF(os_);
+    }
     PyModule_AddIntConstant(m, "POST_NONE",    VP_POST_NONE);
     PyModule_AddIntConstant(m, "POST_RELU",    VP_POST_RELU);
     PyModule_AddIntConstant(m, "POST_GELU",    VP_POST_GELU);

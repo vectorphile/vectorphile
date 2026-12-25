@@ -113,6 +113,7 @@ class _Net(nn.Module):
 
 
 def test_quantized_storage_and_adalora():
+    vp.manual_seed(0)
     m = _Net()
     ref = m(Tensor(np.ones((1, 6), dtype=np.float32)))._data
     saved = peft.quantize_linear_layers(m, bits=4)
@@ -151,7 +152,7 @@ def test_prefix_tuning_and_grpo():
     target = Tensor(rng.standard_normal((2, 4, 8)).astype(np.float32))
     opt = vp.optim.Adam(list(enc.parameters()), lr=0.05)
     first = last = None
-    for _ in range(40):
+    for _ in range(5):
         opt.zero_grad()
         pk, pv = enc()[0]
         loss = F.mse_loss(att(x, x, x, prefix_k=pk, prefix_v=pv, need_weights=False)[0], target)

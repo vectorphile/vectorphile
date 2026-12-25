@@ -184,11 +184,12 @@ class _AutoBase:
 
     def __init__(self, task: str = 'classification', time_limit: float = 60.0,
                  metric: str = 'accuracy', n_trials: int = 20,
-                 cv_folds: int = 3, random_state: int = 42):
+                 cv_folds: int = 3, random_state: int = 42,
+                 max_trials: int = None, timeout: float = None):
         self.task = task
-        self.time_limit = time_limit
+        self.time_limit = timeout if timeout is not None else time_limit
         self.metric = metric
-        self.n_trials = n_trials
+        self.n_trials = max_trials if max_trials is not None else n_trials
         self.cv_folds = cv_folds
         self.random_state = random_state
         self.best_model = None

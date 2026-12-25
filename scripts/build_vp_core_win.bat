@@ -13,10 +13,10 @@ set ISPC_FLAGS=
 
 if exist "%ISPC_EXE%" (
     echo Compiling ISPC kernels...
-    "%ISPC_EXE%" "%ISPCDIR%\vp_kernels.ispc" --target=avx2-i32x8 --arch=x86-64 --math-lib=fast --opt=fast-math -o "%ISPCDIR%\vp_kernels.obj" -h "%ISPCDIR%\vp_kernels_ispc.h"
+    "%ISPC_EXE%" "%ISPCDIR%\vp_kernels.ispc" --target=avx2-i32x8 --arch=x86-64 -o "%ISPCDIR%\vp_kernels.obj" -h "%ISPCDIR%\vp_kernels_ispc.h"
     if %ERRORLEVEL% neq 0 (
         echo ISPC svml failed, retrying with default math...
-        "%ISPC_EXE%" "%ISPCDIR%\vp_kernels.ispc" --target=avx2-i32x8 --arch=x86-64 --opt=fast-math -o "%ISPCDIR%\vp_kernels.obj" -h "%ISPCDIR%\vp_kernels_ispc.h"
+        "%ISPC_EXE%" "%ISPCDIR%\vp_kernels.ispc" --target=avx2-i32x8 --arch=x86-64 -o "%ISPCDIR%\vp_kernels.obj" -h "%ISPCDIR%\vp_kernels_ispc.h"
     )
     if %ERRORLEVEL% equ 0 (
         set ISPC_OBJ="%ISPCDIR%\vp_kernels.obj"
@@ -31,6 +31,6 @@ if exist "%ISPC_EXE%" (
 
 rem Build with AVX2 (safe default for all modern x86-64 CPUs including 12th/13th Gen Intel
 rem which disable AVX-512 in microcode). Use /arch:AVX512 only on Skylake-X/Ice Lake/Zen 4+.
-cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:fast /GL /W3 /I"%PYDIR%\include" %ISPC_FLAGS% /LD /MD "%SRCDIR%\vp_core.c" %ISPC_OBJ% /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_core.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_core.lib" /LTCG
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /GL /W3 /I"%PYDIR%\include" %ISPC_FLAGS% /LD /MD "%SRCDIR%\vp_core.c" %ISPC_OBJ% /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_core.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_core.lib" /LTCG
 
 echo Build exit code: %ERRORLEVEL%

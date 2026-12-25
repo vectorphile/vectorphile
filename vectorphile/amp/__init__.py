@@ -1,6 +1,6 @@
 """Automatic Mixed Precision (AMP) — supports BF16/FP16 autocast on CPU and CUDA."""
 from contextlib import contextmanager
-from typing import Optional
+from typing import List, Optional, Tuple
 from vectorphile.core.tensor import Tensor
 
 _AUTOCAST_ENABLED = False
@@ -158,12 +158,8 @@ def cast_to_autocast_dtype(tensor: Tensor) -> Tensor:
     if not _AUTOCAST_ENABLED:
         return tensor
     target = _AUTOCAST_DTYPE
-    if hasattr(tensor._data, 'dtype') and str(tensor._data.dtype) != target:
-        try:
-            return Tensor(tensor._data.astype(target))
-        except Exception:
-            pass
-    return tensor
+    from vectorphile.core.ops import cast
+    return cast(tensor, target) if 'float' in str(tensor._data.dtype) else tensor
 
 
 def autocast_decorator(fn):

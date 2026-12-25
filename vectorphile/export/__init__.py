@@ -31,6 +31,25 @@ from typing import Any, Dict, List, Optional, Tuple
 from vectorphile.nn.module import Module
 from vectorphile.core.tensor import Tensor
 
+try:
+    import numpy as np
+    _NP_AVAILABLE = True
+except ImportError:
+    _NP_AVAILABLE = False
+
+
+def _to_numpy(data):
+    """Convert NDArray or Tensor data to a numpy float32 array."""
+    if _NP_AVAILABLE:
+        if hasattr(data, 'numpy'):          # Tensor
+            return data.numpy().astype(np.float32)
+        if hasattr(data, 'to_flat_list'):   # NDArray
+            flat = data.to_flat_list()
+            sh = data.shape if hasattr(data, 'shape') else (len(flat),)
+            return np.array(flat, dtype=np.float32).reshape(sh)
+        return np.array(data, dtype=np.float32)
+    raise RuntimeError("numpy is required for ONNX/TorchScript export. pip install numpy")
+
 # ── Optional imports ──────────────────────────────────────────────────────────
 
 try:
@@ -97,28 +116,32 @@ def to_onnx(model: Module, input_shape: Tuple, path: str,
             def __init__(self, vp_model):
                 super().__init__()
                 self.vp_model = vp_model
-                # Copy parameters as torch parameters
                 for name, param in vp_model._parameters.items():
-                    t = torch.nn.Parameter(torch.from_numpy(param._data.copy()))
+                    arr = _to_numpy(param._data)
+                    t = torch.nn.Parameter(torch.from_numpy(arr.copy()))
                     setattr(self, name.replace('.', '_'), t)
 
             def forward(self, x):
-                # Run the original model
-                result = self.vp_model(Tensor(x.numpy() if hasattr(x, 'numpy') else x.detach().numpy()))
-                return torch.from_numpy(result._data)
+                x_np = x.detach().numpy() if hasattr(x, 'detach') else x.numpy()
+                result = self.vp_model(Tensor(x_np))
+                return torch.from_numpy(_to_numpy(result._data))
 
-        wrapper = _TorchWrapper(model)
-        dummy = torch.zeros(*input_shape)
-        torch.onnx.export(
-            wrapper, dummy, path,
-            opset_version=opset_version,
-            input_names=[input_name],
-            output_names=['output'],
-            dynamic_axes=dynamic_axes or {},
-            do_constant_folding=True,
-        )
-        print(f"Model exported to {path} via TorchScript tracing.")
-        return
+        try:
+            wrapper = _TorchWrapper(model)
+            dummy = torch.zeros(*input_shape)
+            torch.onnx.export(
+                wrapper, dummy, path,
+                opset_version=opset_version,
+                input_names=[input_name],
+                output_names=['output'],
+                dynamic_axes=dynamic_axes or {},
+                do_constant_folding=True,
+            )
+            print(f"Model exported to {path} via TorchScript tracing.")
+            return
+        except (ImportError, ModuleNotFoundError) as _e:
+            # torch.onnx may require onnxscript which may not be installed
+            print(f"torch.onnx.export unavailable ({_e}), falling back to onnx-only path.")
 
     if _ONNX_AVAILABLE:
         # Build minimal ONNX graph with weights as initializers
@@ -138,12 +161,13 @@ def to_onnx(model: Module, input_shape: Tuple, path: str,
 
         for name, arr in all_params.items():
             safe_name = name.replace('.', '_')
-            t = nph.from_array(arr.astype(np.float32), name=safe_name)
+            t = nph.from_array(_to_numpy(arr), name=safe_name)
             initializers.append(t)
 
         # Dummy input/output
         dummy_in = np.zeros(input_shape, dtype=np.float32)
-        dummy_out = model(Tensor(dummy_in))._data
+        dummy_out_t = model(Tensor(dummy_in))
+        dummy_out = _to_numpy(dummy_out_t._data if hasattr(dummy_out_t, '_data') else dummy_out_t)
 
         input_info  = helper.make_tensor_value_info(input_name, TensorProto.FLOAT, list(input_shape))
         output_info = helper.make_tensor_value_info('output', TensorProto.FLOAT, list(dummy_out.shape))
@@ -192,7 +216,7 @@ def to_torchscript(model: Module, input_shape: Tuple, path: str) -> None:
     def _forward(x_torch):
         x_np = x_torch.detach().numpy()
         result = model(Tensor(x_np))
-        return torch.from_numpy(result._data)
+        return torch.from_numpy(_to_numpy(result._data if hasattr(result, '_data') else result))
 
     dummy = torch.zeros(*input_shape)
     traced = torch.jit.trace(_forward, dummy)
@@ -222,7 +246,7 @@ def to_savedmodel(model: Module, path: str) -> None:
         def __call__(self, x):
             x_np = x.numpy()
             result = self.vp_model(Tensor(x_np))
-            return tf.constant(result._data)
+            return tf.constant(_to_numpy(result._data if hasattr(result, '_data') else result))
 
     wrapper = _TFWrapper(model)
     tf.saved_model.save(wrapper, path)
@@ -246,7 +270,8 @@ def to_coreml(model: Module, input_shape: Tuple, path: str) -> None:
     import torch, coremltools as ct
 
     def _forward(x):
-        return torch.from_numpy(model(Tensor(x.detach().numpy()))._data)
+        result = model(Tensor(x.detach().numpy()))
+        return torch.from_numpy(_to_numpy(result._data if hasattr(result, '_data') else result))
 
     dummy = torch.zeros(*input_shape)
     traced = torch.jit.trace(_forward, dummy)

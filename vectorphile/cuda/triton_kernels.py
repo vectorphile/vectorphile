@@ -25,6 +25,8 @@ except Exception:
     _TRITON_AVAILABLE = False
 
 try:
+    if not _TRITON_AVAILABLE:      # torch is only needed to drive triton
+        raise ImportError
     import torch
     _TORCH_AVAILABLE = True
 except Exception:

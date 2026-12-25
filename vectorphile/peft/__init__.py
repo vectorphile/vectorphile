@@ -109,16 +109,17 @@ class LoRALinear(Module):
     """
 
     def __init__(self, base: Linear, r: int = 4, alpha: float = 1.0,
-                 rslora: bool = False):
+                 rslora: bool = False, *, rank: int = None):
         super().__init__()
         self.base = base
-        self.r = r
+        self.r = rank if rank is not None else r
         self.alpha = alpha
         self.rslora = rslora
         in_f = base.in_features
         out_f = base.out_features
         # A: (r, in_features), B: (out_features, r)
-        scale = 1.0 / math.sqrt(in_f)
+        # Kaiming uniform init: std = 1/sqrt(r) keeps initial delta small
+        scale = 1.0 / math.sqrt(r)
         self.lora_A = Tensor(
             (_nd_randn(r, in_f) * scale).astype('float32'),
             requires_grad=True)
@@ -191,15 +192,15 @@ class RSLoRALinear(LoRALinear):
     with LoRA'.
     """
 
-    def __init__(self, base: Linear, r: int = 4, alpha: float = 1.0):
-        super().__init__(base, r=r, alpha=alpha, rslora=True)
+    def __init__(self, base: Linear, r: int = 4, alpha: float = 1.0, *, rank: int = None):
+        super().__init__(base, r=rank if rank is not None else r, alpha=alpha, rslora=True)
 
 
 def apply_rslora(model: Module, r: int = 4, alpha: float = 1.0,
-                 target_modules: tuple = None) -> int:
+                 target_modules: tuple = None, rank: int = None) -> int:
     """Apply RSLoRA to all Linear layers. Returns number of layers modified."""
-    return apply_lora(model, r=r, alpha=alpha, rslora=True,
-                      target_modules=target_modules)
+    return apply_lora(model, r=rank if rank is not None else r,
+                      alpha=alpha, rslora=True, target_modules=target_modules)
 
 
 # ---------------------------------------------------------------------------
@@ -215,12 +216,12 @@ class QLoRALinear(Module):
     """
 
     def __init__(self, base: Linear, r: int = 4, alpha: float = 1.0,
-                 bits: int = 4, block_size: int = 64):
+                 bits: int = 4, block_size: int = 64, *, rank: int = None):
         super().__init__()
-        self.r = r
+        self.r = rank if rank is not None else r
         self.alpha = alpha
         self.bits = bits
-        self._scaling = alpha / r
+        self._scaling = alpha / self.r
         self._block_size = block_size
         in_f = base.in_features
         out_f = base.out_features
@@ -242,7 +243,7 @@ class QLoRALinear(Module):
         self._q_shape = (out_f, in_f)
         self.bias = base.bias
         # LoRA adapters
-        scale = 1.0 / math.sqrt(in_f)
+        scale = 1.0 / math.sqrt(r)
         self.lora_A = Tensor((_nd_randn(r, in_f) * scale).astype('float32'),
                              requires_grad=True)
         self.lora_B = Tensor(_nd_zeros((out_f, r)), requires_grad=True)
@@ -417,14 +418,15 @@ class DoRALinear(Module):
     W = m * (W0 + ΔW) / ||W0 + ΔW|| where ΔW = B·A and m is a learnable magnitude.
     """
 
-    def __init__(self, base: Linear, r: int = 4, alpha: float = 1.0):
+    def __init__(self, base: Linear, r: int = 4, alpha: float = 1.0, *, rank: int = None):
         super().__init__()
         self.base = base
-        self.r = r
+        self.r = rank if rank is not None else r
+        r = self.r
         self.alpha = alpha
         in_f = base.in_features
         out_f = base.out_features
-        scale = 1.0 / math.sqrt(in_f)
+        scale = 1.0 / math.sqrt(r)
         self.lora_A = Tensor((_nd_randn(r, in_f) * scale).astype('float32'),
                              requires_grad=True)
         self.lora_B = Tensor(_nd_zeros((out_f, r)),
@@ -542,11 +544,9 @@ class AdapterLayer(Module):
         super().__init__()
         self.down = Linear(d_model, bottleneck)
         self.up = Linear(bottleneck, d_model)
-        # Zero-init up projection so adapter starts as exact identity (x + 0 = x).
-        # up.weight=0, up.bias=0 → adapter_out = x for all inputs at init.
-        # Adam normalises grad(up) from step 1 (h = tanh(down(x)) is nonzero);
-        # grad(down) is zero on step 1 (through up.weight=0) but nonzero from step 2.
-        self.up.weight._data = self.up.weight._data * 0.0
+        # Small init: adapter output starts near-zero so residual ≈ identity.
+        # Keeps down trainable from step 1 (grad flows through nonzero up.weight).
+        self.up.weight._data = self.up.weight._data * 0.01
         self.up.bias._data = self.up.bias._data * 0.0
 
     def forward(self, x: Tensor) -> Tensor:
@@ -611,7 +611,8 @@ def _replace_linears(model: Module, replace_fn, counter_list: list,
 def apply_lora(model: Module, r: int = 4, alpha: float = 1.0,
                rslora: bool = False,
                target_modules: tuple = None,
-               exclude: tuple = None) -> int:
+               exclude: tuple = None,
+               rank: int = None) -> int:
     """Apply LoRA to Linear layers. Returns number of layers modified.
     By default skips classifier/head layers.
     """
@@ -623,24 +624,26 @@ def apply_lora(model: Module, r: int = 4, alpha: float = 1.0,
         _exclude = ()
     _freeze_all(model)
     count = [0]
-    _replace_linears(model, lambda l: LoRALinear(l, r=r, alpha=alpha, rslora=rslora),
+    _r = rank if rank is not None else r
+    _replace_linears(model, lambda l: LoRALinear(l, r=_r, alpha=alpha, rslora=rslora),
                      count, exclude=_exclude)
     return count[0]
 
 
 def apply_dora(model: Module, r: int = 4, alpha: float = 1.0,
-               target_modules: tuple = None) -> int:
+               target_modules: tuple = None, rank: int = None) -> int:
     """Apply DoRA to Linear layers."""
     exclude = _DEFAULT_EXCLUDE if target_modules is None else ()
     _freeze_all(model)
     count = [0]
-    _replace_linears(model, lambda l: DoRALinear(l, r=r, alpha=alpha),
+    _r = rank if rank is not None else r
+    _replace_linears(model, lambda l: DoRALinear(l, r=_r, alpha=alpha),
                      count, exclude=exclude)
     return count[0]
 
 
 def apply_qlora(model: Module, bits: int = 4, r: int = 4, alpha: float = 1.0,
-                target_modules: tuple = None) -> int:
+                target_modules: tuple = None, rank: int = None) -> int:
     """Apply QLoRA (quantized base + LoRA delta) to Linear layers."""
     exclude = _DEFAULT_EXCLUDE if target_modules is None else ()
     _freeze_all(model)
@@ -663,7 +666,8 @@ def apply_qlora(model: Module, bits: int = 4, r: int = 4, alpha: float = 1.0,
         # For 4-bit quantization, values are 0..15, so precision is fine as float
         quantized_f = quantized.astype('float32')
         base.weight._data[:] = (quantized_f * qscale + qmin).astype('float32')
-        return LoRALinear(base, r=r, alpha=alpha)
+        _r = rank if rank is not None else r
+        return LoRALinear(base, r=_r, alpha=alpha)
 
     _replace_linears(model, _make_qlora, count, exclude=exclude)
     return count[0]
@@ -994,7 +998,12 @@ class _SeqLogprobGradFn:
                 dloss[b, t, idx] = dloss[b, t, idx] + 1.0
         if self.average:
             dloss = dloss * (1.0 / self.T)
+        # grad may have shape (B,) with per-sample upstream gradients — sum to scalar
         g_val = _scalar_from_nd(grad)
+        g_data = grad._data if hasattr(grad, '_data') else grad
+        if isinstance(g_data, _NDA) and len(g_data.shape) == 1 and g_data.shape[0] == self.B:
+            # Sum all per-sample gradients to get a single scale factor
+            g_val = float(sum(g_data.to_flat_list()))
         dloss = dloss * g_val
         return (Tensor(dloss.astype('float32')),)
 
@@ -1538,28 +1547,10 @@ def policy_gradient_loss(logp, rewards):
     return -(logp * adv_t).mean()
 
 
-def sample_tokens(logits, temperature: float = 1.0):
-    """Sample one token per row from logits (B, V). Returns list of int."""
-    import math, random
-    flat = list(logits._data.to_flat_list()) if hasattr(logits._data, 'to_flat_list') else [float(v) for v in logits._data]
-    sh = logits._data.shape
-    B, V = sh[0], sh[1]
-    ids = []
-    for b in range(B):
-        row = [v / max(temperature, 1e-8) for v in flat[b * V:(b + 1) * V]]
-        m = max(row)
-        e = [math.exp(v - m) for v in row]
-        s = sum(e)
-        probs = [v / s for v in e]
-        r = random.random()
-        cumsum = 0.0
-        tok = V - 1
-        for i, p in enumerate(probs):
-            cumsum += p
-            if r <= cumsum:
-                tok = i; break
-        ids.append(tok)
-    return ids
+def sample_tokens(logits, temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0):
+    """One token id for each row of the scores (..., V), as an int64 NDArray; see nn.functional.sample_tokens."""
+    from vectorphile.nn import functional as _F
+    return _F.sample_tokens(logits, temperature, top_k, top_p)._data
 
 
 class PrefixEncoder(Module):
@@ -1581,8 +1572,13 @@ class PrefixEncoder(Module):
         self.embedding = _T(emb_data, requires_grad=True)
         self._parameters['embedding'] = self.embedding
         from vectorphile.nn.layers import Linear as _Lin
+        from vectorphile._core.ndarray import zeros as _nd_z2
         self.fc1 = _Lin(embed_dim, hidden)
         self.fc2 = _Lin(hidden, num_layers * 2 * embed_dim)
+        # Zero-init fc2 bias so prefixes start near-zero → stable early training
+        _zero_bias = _T(_nd_z2((num_layers * 2 * embed_dim,), dtype='float32'), requires_grad=True)
+        self.fc2._parameters['bias'] = _zero_bias
+        if hasattr(self.fc2, 'bias_param'): self.fc2.bias_param = _zero_bias
         self._modules['fc1'] = self.fc1
         self._modules['fc2'] = self.fc2
 

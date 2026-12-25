@@ -32,111 +32,70 @@ __version__ = '0.5.0'
 __author__ = 'vectorphile'
 __license__ = 'Apache-2.0'
 
-# ── Core tensor operations ───────────────────────────────────────────────────
-from vectorphile.core.tensor import (
-    Tensor, SparseTensor,
-    tensor, zeros, ones, eye, arange, linspace, full, empty,
-    rand, randn, randint, from_numpy,
-    zeros_like, ones_like, empty_like, full_like, rand_like, randn_like,
-    cat, stack, split, chunk, squeeze, unsqueeze, flatten, transpose, permute,
-    matmul, mm, dot, where,
-    exp, log, sqrt, clamp, norm,
-    softmax, log_softmax, sigmoid, relu, tanh, gelu, silu, swish, einsum,
-    tril, triu, bmm, topk, cumsum, multinomial, isnan, isinf, isfinite, sort,
-    roll, flip, rot90, diag, trace, diff, meshgrid, cdist,
-    vmap, argsort, searchsorted, bincount,
-    lerp, addcmul, addcdiv, ger, outer, cross, kron,
-    unique, broadcast_tensors, atleast_1d, atleast_2d, atleast_3d,
-    nonzero, count_nonzero, logsumexp, fmod, remainder,
-    addmm, mv, vdot, sign, ceil, floor, std, var, prod, cumprod,
-    eq, ne, lt, le, gt, ge, maximum, minimum,
-    repeat_interleave, tile,
-    masked_select, masked_scatter, index_add,
-    tensordot, inner, gradient, histc, unique_consecutive,
-    kthvalue, mode, scatter, gather, index_put,
-    cartesian_prod, combinations,
-    cosine_similarity, pairwise_distance,
-    nan_to_num, clip, atan2, hypot, logaddexp, logaddexp2,
-    isreal,
-    sin, cos, tan, asin, acos, atan, sinh, cosh, asinh, acosh, atanh,
-    rsqrt, log2, log10,
-    reshape, argmax, argmin, unbind,
-    fmax, fmin, bernoulli,
-    fliplr, flipud, vstack, hstack, dstack, column_stack, row_stack,
-    addr, index_copy,
-    block_diag, diag_embed, scatter_add,
-    index_select, bucketize,
-)
-from vectorphile.signal import stft
-# shadow builtins only in the vp namespace
-from vectorphile.core.tensor import sum as sum
-from vectorphile.core.tensor import mean as mean
-from vectorphile.core.tensor import max as max
-from vectorphile.core.tensor import min as min
-from vectorphile.core.tensor import abs as abs
-from vectorphile.core.tensor import round as round
-from vectorphile.core.tensor import pow as pow
+# ── Tensors and operations ───────────────────────────────────────────────────
+import sys as _sys
 
-# ── Autograd ─────────────────────────────────────────────────────────────────
+import vectorphile.core.tensor
+from vectorphile.core.engine import enable_grad, inference_mode, is_grad_enabled, no_grad, set_grad_enabled
+
+# Every public name of vectorphile.core.tensor: the classes, the functions that make tensors and all operations. From here on sum, max,
+# min, abs, round, pow, all, any and complex are those of tensors; Python's own are in `_b`.
+globals().update({_k: _v for _k, _v in vars(_sys.modules['vectorphile.core.tensor']).items() if _k[0] != '_' and _k not in ('annotations', 'math', 'weakref')})
+import builtins as _b
+
+from vectorphile.core.extra import (clamp_fast, elu_fast, embedding_lookup, fmadd, fmasub, hardsigmoid_fast, hardswish_fast, l2_distance, layer_norm_fast,
+                                    normalize_l2, rms_norm_fast, rope_apply, scaled_add, scan_max, softmax_temp, swish_fast)
+
+clip = clamp
+
+# ── Autograd, networks, optimizers, data loading ─────────────────────────────
 from vectorphile import autograd
-from vectorphile.autograd import no_grad, gradcheck
-
-# ── Neural network ───────────────────────────────────────────────────────────
+from vectorphile.autograd import gradcheck
 from vectorphile import nn
 from vectorphile.nn import functional as F
-functional = F  # vp.functional is an alias for vp.F / vp.nn.functional
-
-# Install optimized layer forward passes (patches BatchNorm1d/2d, Conv, etc.)
-try:
-    from vectorphile.autograd.layers_complete import install as _install_layers
-    _install_layers()
-except Exception:
-    pass
-
-# ── Optimizers ───────────────────────────────────────────────────────────────
+functional = F
 from vectorphile import optim
-
-# linalg, stats, random, fft, signal, sparse, optimize, amp — moved to lazy registry below
-
-# ── Eagerly-imported utility submodules (always needed) ──────────────────────
 from vectorphile import utils
 from vectorphile.utils.data import Dataset, TensorDataset, DataLoader
 
-# ── File I/O (PyTorch-compatible save/load) ───────────────────────────────────
+
+# ── Files and random numbers ─────────────────────────────────────────────────
 def save(obj, path: str) -> None:
-    """Save any object to a file (pickle-based, like torch.save)."""
-    from vectorphile.checkpoint import save as _ckpt_save
-    _ckpt_save(obj, path)
+    """Writes any object to a file; see load."""
+    from vectorphile.checkpoint import save as _save
+    _save(obj, path)
+
 
 def load(path: str):
-    """Load an object saved with vp.save() (like torch.load)."""
-    from vectorphile.checkpoint import load as _ckpt_load
-    result = _ckpt_load(path)
-    return result.get('obj', result) if isinstance(result, dict) and 'obj' in result else result
+    """The object that save() wrote."""
+    from vectorphile.checkpoint import load as _load
+    r = _load(path)
+    return r.get('obj', r) if isinstance(r, dict) else r
 
-def manual_seed(seed: int) -> None:
-    """Set the random seed for reproducible results (like torch.manual_seed)."""
-    import random as _rnd
-    _rnd.seed(seed)
-    try:
-        import numpy as _np
-        _np.random.seed(seed)
-    except ImportError:
-        pass
-    # Also seed vp.random module's internal RNG if already loaded
-    try:
-        import vectorphile.random as _vp_rand
-        _vp_rand.seed(seed)
-    except Exception:
-        pass
+
+def manual_seed(seed: int) -> int:
+    """Restarts the generator that all random numbers of the library come from. Returns the seed."""
+    from vectorphile._core import rng as _rng
+    return _rng.seed(seed)
+
 
 def seed(s: int = None) -> int:
-    """Get or set global random seed."""
-    import random as _rnd
-    if s is not None:
-        manual_seed(s)
-        return s
-    return _rnd.randint(0, 2**32 - 1)
+    """manual_seed(s); without a number the generator starts from the clock. Returns the seed."""
+    from vectorphile._core import rng as _rng
+    return _rng.seed(s)
+
+
+def get_rng_state():
+    """The state of the random generator, for set_rng_state"""
+    from vectorphile._core import rng as _rng
+    return _rng.get_state()
+
+
+def set_rng_state(state) -> None:
+    """Continues the random numbers from where get_rng_state() was called"""
+    from vectorphile._core import rng as _rng
+    _rng.set_state(state)
+
 
 # ── Lazy submodule registry — imported on first attribute access ──────────────
 # This keeps `import vectorphile` fast (< 1 s) while keeping full API coverage.
@@ -228,10 +187,10 @@ _LAZY_MODULES = {
 
 # Lazy submodule attribute names that forward to a sub-attribute
 _LAZY_FROM = {
+    'stft': ('signal', 'stft'),
     # module_name → (lazy_module_key, attr_name)
     'ModelCheckpoint': ('checkpoint', 'ModelCheckpoint'),
     'EarlyStopping': ('checkpoint', 'EarlyStopping'),
-    'compile': ('export', 'compile'),
     'TensorRTExporter': ('export', 'TensorRTExporter'),
     'TorchDynamo': ('export', 'TorchDynamo'),
     'jit': ('vectorphile.jit', 'jit'),
@@ -345,262 +304,119 @@ _LAZY_FROM = {
     'MinMaxScaler': ('ml', 'MinMaxScaler'),
     'train_test_split': ('ml', 'train_test_split'),
     'accuracy_score': ('ml', 'accuracy_score'),
+    # inference
+    'PagedKVCache': ('vectorphile.nn.kv_cache', 'PagedKVCache'),
+    'KVCacheQuantized': ('vectorphile.nn.kv_cache', 'KVCacheQuantized'),
+    'ContinuousBatcher': ('vectorphile.nn.kv_cache', 'ContinuousBatcher'),
+    'SpeculativeDecoder': ('vectorphile.nn.architectures.transformer', 'SpeculativeDecoder'),
 }
 
 
 def __getattr__(name):
     import importlib as _importlib
-    # Lazy submodule
-    if name in _LAZY_MODULES:
-        mod = _importlib.import_module(_LAZY_MODULES[name])
-        globals()[name] = mod
-        return mod
-    # Lazy attribute from a submodule
-    if name in _LAZY_FROM:
-        mod_key, attr = _LAZY_FROM[name]
-        if mod_key.startswith('vectorphile.'):
-            mod = _importlib.import_module(mod_key)
-        else:
-            mod = __getattr__(mod_key)
-        val = getattr(mod, attr)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module 'vectorphile' has no attribute {name!r}")
-
-def device(dev: str) -> str:
-    return dev
+    if name == 'bool': return 'bool'                           # no variable of this module: it would hide Python's bool in this file
+    if name in _LAZY_MODULES: r = _importlib.import_module(_LAZY_MODULES[name])
+    elif name in _LAZY_FROM:
+        where, attr = _LAZY_FROM[name]
+        r = getattr(_importlib.import_module(where) if where.startswith('vectorphile.') else globals().get(where) or __getattr__(where), attr)
+    else: raise AttributeError(f"module 'vectorphile' has no attribute {name!r}")
+    globals()[name] = r
+    return r
 
 
-def compile(model, backend: str = 'vp', fullgraph: bool = False,
-            dynamic: bool = False, example_inputs=None, fuse: bool = True, **kwargs):
-    """Compile a model for faster execution (torch.compile-compatible API).
-
-    backend options:
-      'vp'        — VP symbolic trace + fusion passes + VP CUDA dispatch (default)
-      'torch'     — torch.compile with inductor backend (requires PyTorch >= 2.0)
-      'inductor'  — alias for 'torch'
-      'eager'     — no compilation (identity)
-
-    The 'vp' backend applies:
-      1. FX symbolic trace (captures the compute graph)
-      2. Op fusion passes: Linear+Act, LayerNorm, RMSNorm, QKV fusion
-      3. VP CUDA / Triton kernel dispatch for each fused op
-    """
-    if backend in ('torch', 'inductor', 'aot_eager'):
-        try:
-            import torch as _tc
-            if hasattr(_tc, 'compile'):
-                orig_forward = model.forward
-                compiled = _tc.compile(orig_forward, fullgraph=fullgraph,
-                                       dynamic=dynamic,
-                                       backend='inductor' if backend != 'aot_eager' else 'aot_eager')
-                model.forward = compiled
-                return model
-        except Exception:
-            pass
-        return model
-
-    if backend == 'vp':
-        try:
-            from vectorphile.fx import compile as _fx_compile
-            return _fx_compile(model, example_inputs=example_inputs, fuse=fuse)
-        except Exception:
-            pass
-
-    return model
+def __dir__(): return sorted({*globals(), *_LAZY_MODULES, *_LAZY_FROM})
 
 
-def no_grad():
-    """Alias for autograd.no_grad() context manager."""
-    return autograd.no_grad()
+# ── Devices ──────────────────────────────────────────────────────────────────
+from vectorphile import cuda
 
 
-def inference_mode():
-    """Alias for autograd.no_grad() (torch.inference_mode compat)."""
-    return autograd.no_grad()
+def device(dev: str) -> str: return dev
 
 
-def autocast(device_type='cpu', dtype=None, enabled=True, cache_enabled=None):
-    """Automatic mixed precision context manager."""
-    from vectorphile.amp import autocast as _ac
-    return _ac(device_type=device_type, dtype=dtype, enabled=enabled)
-
-
-class _Backends:
-    """Mock torch.backends compatibility object."""
-    class _CUDNN:
-        enabled = True
-        benchmark = False
-        deterministic = False
-        allow_tf32 = True
-
-    class _MPS:
-        is_available = staticmethod(lambda: False)
-        is_built = staticmethod(lambda: False)
-
-    cudnn = _CUDNN()
-    mps = _MPS()
-
-backends = _Backends()
-
-version = __version__
-
-
-def set_grad_enabled(enabled: bool):
-    """Enable or disable gradient computation globally."""
-    from vectorphile.autograd.engine import no_grad as _ng
-    _ng._enabled = bool(enabled)
-
-
-def enable_grad():
-    """Context manager to enable gradient computation (even inside no_grad)."""
-    from vectorphile.autograd.engine import enable_grad as _eg
-    return _eg()
-
-
-class GradScaler:
-    """Automatic Mixed Precision gradient scaler (torch.cuda.amp.GradScaler compat).
-
-    Currently a no-op since we don't have CUDA. Maintains API compatibility.
-    """
-
-    def __init__(self, init_scale: float = 2.**16, growth_factor: float = 2.0,
-                 backoff_factor: float = 0.5, growth_interval: int = 2000,
-                 enabled: bool = True):
-        self.enabled = enabled
-        self._scale = init_scale
-
-    def scale(self, loss):
-        return loss
-
-    def step(self, optimizer):
-        optimizer.step()
-
-    def update(self):
-        pass
-
-    def unscale_(self, optimizer):
-        pass
-
-    def get_scale(self):
-        return self._scale if self.enabled else 1.0
-
-# ── CUDA device namespace (Phase 5 — _vp_cuda native extension) ─────────────
-def _cuda_is_available() -> bool:
-    try:
-        from vectorphile._core import _vp_cuda as _cv
-        return _cv.device_count() > 0
-    except Exception:
-        return False
-
-def _cuda_device_count() -> int:
-    try:
-        from vectorphile._core import _vp_cuda as _cv
-        return _cv.device_count()
-    except Exception:
-        return 0
-
-def _cuda_get_device_name(i=0) -> str:
-    try:
-        from vectorphile._core import _vp_cuda as _cv
-        return _cv.device_name(i)
-    except Exception:
-        return 'no CUDA'
-
-def _cuda_synchronize() -> None:
-    try:
-        from vectorphile._core import _vp_cuda as _cv
-        _cv.synchronize()
-    except Exception:
-        pass
-
-# Use the real vectorphile.cuda module as the vp.cuda namespace so all
-# memory management, stream, and kernel APIs are accessible via vp.cuda.*
-try:
-    import vectorphile.cuda as cuda
-except Exception:
-    cuda = type('cuda', (), {
-        'is_available':   staticmethod(_cuda_is_available),
-        'device_count':   staticmethod(_cuda_device_count),
-        'get_device_name': staticmethod(_cuda_get_device_name),
-        'device_name':    staticmethod(_cuda_get_device_name),
-        'synchronize':    staticmethod(_cuda_synchronize),
-    })()
-
-def is_cuda_available() -> bool:
+def is_available() -> _b.bool:
+    """True when tensors can be moved to a GPU"""
     return cuda.is_available()
 
-def is_metal_available() -> bool:
-    """True when Apple Metal/MPS backend is available (Apple Silicon)."""
-    return backend.is_metal_available()
 
-def is_arm_neon() -> bool:
-    """True when running on an ARM processor with NEON SIMD support."""
-    return backend.is_arm_neon()
+is_cuda_available = is_available
 
-# ── Mojo/MAX backend helpers (Phase 6) ──────────────────────────────────────
-def _mojo_is_available() -> bool:
-    try:
-        from vectorphile._core.mojo_backend import is_available as _ia
-        return _ia()
-    except Exception:
-        return False
 
-mojo = type('mojo', (), {
-    'is_available': staticmethod(_mojo_is_available),
-})()
+def is_metal_available() -> _b.bool:
+    """True on Apple Silicon with the Metal backend"""
+    return __getattr__('backend').is_metal_available()
 
-def is_mojo_available() -> bool:
+
+def is_arm_neon() -> _b.bool:
+    """True on an ARM processor with NEON"""
+    return __getattr__('backend').is_arm_neon()
+
+
+def is_mojo_available() -> _b.bool:
+    """True when the Mojo toolchain is installed"""
     return mojo.is_available()
 
 
-# ── Inference acceleration ────────────────────────────────────────────────────
-def _lazy_speculative_decoder():
-    from vectorphile.nn.architectures.transformer import SpeculativeDecoder
-    return SpeculativeDecoder
+class mojo:
+    """The optional Mojo kernels"""
+    @staticmethod
+    def is_available() -> _b.bool:
+        try:
+            from vectorphile._core.mojo_backend import is_available as f
+            return f()
+        except Exception: return False
 
-def _lazy_paged_kv_cache():
-    from vectorphile.nn.kv_cache import PagedKVCache
-    return PagedKVCache
 
-def _lazy_kv_cache_quantized():
-    from vectorphile.nn.kv_cache import KVCacheQuantized
-    return KVCacheQuantized
+class backends:
+    """Settings that programs written for PyTorch look at. They have no effect here."""
+    class cudnn: enabled, benchmark, deterministic, allow_tf32 = True, False, False, True
 
-def _lazy_continuous_batcher():
-    from vectorphile.nn.kv_cache import ContinuousBatcher
-    return ContinuousBatcher
+    class mps:
+        is_available = staticmethod(lambda: is_metal_available())
+        is_built = staticmethod(lambda: False)
 
-def _lazy_flash_decode():
-    from vectorphile.cuda.triton_kernels import flash_decode
-    return flash_decode
 
-SpeculativeDecoder  = property(lambda self: _lazy_speculative_decoder())
-PagedKVCache        = _lazy_paged_kv_cache()
-KVCacheQuantized    = _lazy_kv_cache_quantized()
-ContinuousBatcher   = _lazy_continuous_batcher()
+# ── Compilation and mixed precision ──────────────────────────────────────────
+def compile(model, backend: str = 'vp', fullgraph=False, dynamic=False, example_inputs=None, fuse: _b.bool = True, **options):
+    """The model with neighbouring operations fused (Linear and activation, for example), traced by vectorphile.fx.
 
-# Type aliases
+    A model that cannot be traced is returned as it is, and so is every model for backend 'eager'."""
+    if backend == 'eager': return model
+    if backend != 'vp': raise ValueError(f"compile: unknown backend {backend!r}; there are 'vp' and 'eager'")
+    from vectorphile.fx import compile as _compile
+    try: return _compile(model, example_inputs=example_inputs, fuse=fuse)
+    except Exception:
+        if fullgraph: raise
+        return model
+
+
+def autocast(device_type='cpu', dtype=None, enabled=True, cache_enabled=None):
+    """Runs matrix products and convolutions inside the block in half precision; see vectorphile.amp."""
+    from vectorphile.amp import autocast as _autocast
+    return _autocast(device_type=device_type, dtype=dtype, enabled=enabled)
+
+
+def GradScaler(*args, **options):
+    """Scales the loss so that small float16 gradients do not vanish; see vectorphile.amp.GradScaler"""
+    from vectorphile.amp import GradScaler as _GradScaler
+    return _GradScaler(*args, **options)
+
+
+# ── Types ────────────────────────────────────────────────────────────────────
+float64 = double = 'float64'
 float32 = 'float32'
-float64 = 'float64'
-float16 = 'float16'
+float16 = half = 'float16'
 bfloat16 = 'bfloat16'
+int64 = long = 'int64'
 int32 = 'int32'
-int64 = 'int64'
-int8 = 'int8'
-int16 = 'int16'
-uint8 = 'uint8'
-uint16 = 'uint16'
-uint32 = 'uint32'
-uint64 = 'uint64'
-bool_ = 'bool'
-# PyTorch uses `torch.bool`, but we can't shadow Python's bool
-# so user should use vp.bool_ — but also expose as `vp.bool` via __getattr__ fallback
-half = 'float16'
-double = 'float64'
-long = 'int64'
-short = 'int16'
-char = 'int8'
+int16 = short = 'int16'
+int8 = char = 'int8'
+uint64, uint32, uint16, uint8 = 'uint64', 'uint32', 'uint16', 'uint8'
+complex64 = cfloat = 'complex64'
+complex128 = cdouble = 'complex128'
+bool_ = 'bool'                 # also vp.bool
+
+version = __version__
 
 __all__ = [
     'Tensor', '__version__',
@@ -610,7 +426,7 @@ __all__ = [
     'cat', 'stack', 'split', 'chunk', 'squeeze', 'unsqueeze', 'flatten',
     'transpose', 'permute', 'matmul', 'dot', 'where', 'sum', 'mean', 'max', 'min',
     'exp', 'log', 'sqrt', 'abs', 'clamp', 'softmax', 'log_softmax', 'sigmoid', 'relu', 'tanh', 'einsum',
-    'autograd', 'no_grad',
+    'autograd', 'no_grad', 'enable_grad', 'set_grad_enabled', 'is_grad_enabled', 'manual_seed', 'save', 'load',
     'nn', 'optim', 'linalg', 'stats', 'random', 'fft', 'signal', 'sparse', 'optimize', 'amp',
     'data', 'ml', 'utils',
     'integrate', 'interpolate', 'spatial', 'ndimage', 'transforms',
@@ -624,7 +440,7 @@ __all__ = [
     'RandomForestClassifier', 'RandomForestRegressor',
     'KMeans', 'PCA', 'StandardScaler', 'MinMaxScaler',
     'train_test_split', 'accuracy_score',
-    'cuda', 'device', 'is_available',
+    'cuda', 'device', 'is_available', 'GradScaler', 'autocast',
     'distributions',
     'unique', 'broadcast_tensors', 'atleast_1d', 'atleast_2d', 'atleast_3d',
     'SAM', 'Lookahead',

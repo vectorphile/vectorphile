@@ -1,4 +1,5 @@
 from vectorphile.nn.module import Module
+from vectorphile.nn import functional as F
 from vectorphile.nn.layers import (Linear, FusedLinear, Conv1d, Conv2d, ConvTranspose2d,
                                     BatchNorm1d, BatchNorm2d, LayerNorm, Dropout, Embedding, Flatten,
                                     InstanceNorm1d, InstanceNorm2d, GroupNorm,
@@ -51,6 +52,13 @@ from vectorphile.nn.kv_cache import (
 )
 from vectorphile.nn.container import (
     ModuleList, ModuleDict, ParameterList, ParameterDict,
+)
+from vectorphile.nn.layers import (
+    BatchNorm3d, Dropout1d, Dropout2d, Dropout3d, AlphaDropout, EmbeddingBag, Unflatten, ZeroPad1d, ZeroPad3d, ReflectionPad3d,
+    ReplicationPad3d, CircularPad1d, CircularPad2d, CircularPad3d,
+)
+from vectorphile.nn.losses import (
+    CosineEmbeddingLoss, MarginRankingLoss, HingeEmbeddingLoss, SoftMarginLoss, MultiMarginLoss, MultiLabelSoftMarginLoss, GaussianNLLLoss,
 )
 from vectorphile.nn.norm import (
     GroupNorm, InstanceNorm1d, InstanceNorm2d, InstanceNorm3d,
@@ -114,136 +122,26 @@ from vectorphile.nn.utils import (
     model_summary, weight_norm, spectral_norm,
     get_total_params, freeze_params, unfreeze_params,
     CheckpointedModule, checkpoint, checkpoint_sequential,
-    model_parameter_breakdown,
+    model_parameter_breakdown, GradNorm,
     PackedSequence, pad_sequence, pack_padded_sequence, pad_packed_sequence,
 )
 
 # ── Missing nn classes ────────────────────────────────────────────────────────
 
-class BatchNorm3d(Module):
-    """3D batch normalization."""
-    def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1,
-                 affine: bool = True, track_running_stats: bool = True):
-        super().__init__()
-        self.num_features = num_features
-        self.eps = eps
-        self.momentum = momentum
-        self.affine = affine
-        if affine:
-            from vectorphile.core.tensor import ones, zeros
-            self.weight = ones(num_features)
-            self.bias = zeros(num_features)
-            self.weight.requires_grad = True
-            self.bias.requires_grad = True
-
-    def forward(self, x):
-        from vectorphile.nn.functional import batch_norm
-        sh = x.shape
-        # Reshape to (B, C, L) to reuse batch_norm
-        B, C = sh[0], sh[1]
-        x2 = x.reshape((B, C, -1))
-        rm = getattr(self, 'running_mean', None)
-        rv = getattr(self, 'running_var', None)
-        w = self.weight if self.affine else None
-        b = self.bias if self.affine else None
-        out = batch_norm(x2, rm, rv, weight=w, bias=b, training=self.training, eps=self.eps)
-        return out.reshape(sh)
 
 
-class Dropout1d(Module):
-    """1D dropout (drops entire channels)."""
-    def __init__(self, p: float = 0.5, inplace: bool = False):
-        super().__init__()
-        self.p = p
-        self.inplace = inplace
-
-    def forward(self, x):
-        from vectorphile.nn.functional import dropout
-        return dropout(x, p=self.p, training=self.training, inplace=self.inplace)
 
 
-class Dropout2d(Module):
-    """2D dropout (drops entire channels)."""
-    def __init__(self, p: float = 0.5, inplace: bool = False):
-        super().__init__()
-        self.p = p
-        self.inplace = inplace
-
-    def forward(self, x):
-        from vectorphile.nn.functional import dropout2d
-        return dropout2d(x, p=self.p, training=self.training, inplace=self.inplace)
 
 
-class Dropout3d(Module):
-    """3D dropout (drops entire channels)."""
-    def __init__(self, p: float = 0.5, inplace: bool = False):
-        super().__init__()
-        self.p = p
-        self.inplace = inplace
-
-    def forward(self, x):
-        # Reuse dropout2d logic (same channel-drop semantics)
-        from vectorphile.nn.functional import dropout2d
-        return dropout2d(x, p=self.p, training=self.training, inplace=self.inplace)
 
 
-class AlphaDropout(Module):
-    """Alpha Dropout (maintains mean and variance)."""
-    def __init__(self, p: float = 0.5, inplace: bool = False):
-        super().__init__()
-        self.p = p
-        self.inplace = inplace
-
-    def forward(self, x):
-        from vectorphile.nn.functional import alpha_dropout
-        return alpha_dropout(x, p=self.p, training=self.training, inplace=self.inplace)
 
 
-class EmbeddingBag(Module):
-    """Compute sums or means of embeddings."""
-    def __init__(self, num_embeddings: int, embedding_dim: int, mode: str = 'mean',
-                 padding_idx=None):
-        super().__init__()
-        self.num_embeddings = num_embeddings
-        self.embedding_dim = embedding_dim
-        self.mode = mode
-        import math as _m
-        from vectorphile.core.tensor import randn
-        scale = _m.sqrt(1.0 / num_embeddings)
-        self.weight = randn(num_embeddings, embedding_dim) * scale
-        self.weight.requires_grad = True
-
-    def forward(self, x, offsets=None):
-        from vectorphile.nn.functional import embedding
-        emb = embedding(x, self.weight)
-        # Bag reduction: mean or sum along token dim
-        if self.mode == 'mean':
-            return emb.mean(dim=-2) if len(emb.shape) > 2 else emb
-        return emb.sum(dim=-2) if len(emb.shape) > 2 else emb
 
 
-class Unflatten(Module):
-    """Unflattens a tensor dimension."""
-    def __init__(self, dim: int, unflattened_size):
-        super().__init__()
-        self.dim = dim
-        self.unflattened_size = tuple(unflattened_size)
-
-    def forward(self, x):
-        sh = list(x.shape)
-        new_sh = sh[:self.dim] + list(self.unflattened_size) + sh[self.dim + 1:]
-        return x.reshape(tuple(new_sh))
 
 
-class L1Loss(Module):
-    """Mean absolute error loss."""
-    def __init__(self, reduction: str = 'mean'):
-        super().__init__()
-        self.reduction = reduction
-
-    def forward(self, x, target):
-        from vectorphile.nn.functional import l1_loss
-        return l1_loss(x, target, reduction=self.reduction)
 
 
 __all__ = [

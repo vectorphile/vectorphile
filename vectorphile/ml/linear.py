@@ -241,56 +241,104 @@ class LogisticRegression:
         ez = math.exp(z)
         return ez / (1.0 + ez)
 
+    @staticmethod
+    def _sigmoid_vec(z_list):
+        out = []
+        for z in z_list:
+            if z >= 0:
+                out.append(1.0 / (1.0 + math.exp(-z)))
+            else:
+                ez = math.exp(z)
+                out.append(ez / (1.0 + ez))
+        return out
+
+    @staticmethod
+    def _matvec(X_flat, w, n, p):
+        """X @ w using BLAS if available, else pure Python."""
+        import array as _a
+        try:
+            from vectorphile._core._vp_blas import sgemm as _bsgemm
+            x_buf = _a.array('f', X_flat)
+            w_buf = _a.array('f', w)
+            out_buf = _a.array('f', bytearray(4 * n))
+            if _bsgemm(x_buf, w_buf, out_buf, n, p, 1):
+                return list(out_buf)
+        except Exception:
+            pass
+        # Pure Python fallback
+        result = [0.0] * n
+        for i in range(n):
+            s = 0.0
+            base = i * p
+            for j in range(p):
+                s += X_flat[base + j] * w[j]
+            result[i] = s
+        return result
+
+    @staticmethod
+    def _vecmat(err_vec, X_flat, n, p):
+        """err^T @ X using BLAS if available → gradient of shape (p,)."""
+        import array as _a
+        try:
+            from vectorphile._core._vp_blas import sgemm as _bsgemm
+            # err is (1,n), X is (n,p) → result (1,p)
+            e_buf = _a.array('f', err_vec)
+            x_buf = _a.array('f', X_flat)
+            out_buf = _a.array('f', bytearray(4 * p))
+            if _bsgemm(e_buf, x_buf, out_buf, 1, n, p):
+                return list(out_buf)
+        except Exception:
+            pass
+        result = [0.0] * p
+        for i in range(n):
+            e = err_vec[i]
+            base = i * p
+            for j in range(p):
+                result[j] += e * X_flat[base + j]
+        return result
+
     def fit(self, X, y):
-        X2 = [[float(v) for v in row] for row in X]
+        X2_flat = []
+        for row in X:
+            for v in row:
+                X2_flat.append(float(v))
         y2 = list(y)
         self.classes_ = sorted(set(y2))
         K = len(self.classes_)
-        n, p = len(X2), len(X2[0])
+        n = len(y2)
+        p = len(X2_flat) // n
         lr = 0.1 / n
         reg = 1.0 / (self.C * n)
-        if K == 2:
-            y_bin = [1.0 if v == self.classes_[1] else 0.0 for v in y2]
+
+        def _fit_binary(y_bin):
             w = [0.0] * p
             b = 0.0
             for _ in range(self.max_iter):
-                grad_w = [0.0] * p
-                grad_b = 0.0
+                # z = X @ w + b  (vectorised via BLAS)
+                z = self._matvec(X2_flat, w, n, p)
                 for i in range(n):
-                    z = _dot(X2[i], w) + b
-                    pred = self._sigmoid(z)
-                    err = pred - y_bin[i]
-                    for j in range(p):
-                        grad_w[j] += err * X2[i][j]
-                    grad_b += err
+                    z[i] += b
+                pred = self._sigmoid_vec(z)
+                err = [pred[i] - y_bin[i] for i in range(n)]
+                # grad_w = X^T @ err  (vectorised via BLAS)
+                grad_w = self._vecmat(err, X2_flat, n, p)
+                grad_b = sum(err)
                 for j in range(p):
-                    grad_w[j] = grad_w[j] / n + reg * w[j]
-                    w[j] -= lr * grad_w[j]
+                    w[j] -= lr * (grad_w[j] / n + reg * w[j])
                 b -= lr * grad_b / n
+            return w, b
+
+        if K == 2:
+            y_bin = [1.0 if v == self.classes_[1] else 0.0 for v in y2]
+            w, b = _fit_binary(y_bin)
             self.coef_ = [w]
             self.intercept_ = [b]
         else:
-            # one-vs-rest
             self.coef_ = []
             self.intercept_ = []
             for c in self.classes_:
                 y_bin = [1.0 if v == c else 0.0 for v in y2]
-                w = [0.0] * p
-                b = 0.0
-                for _ in range(self.max_iter):
-                    grad_w = [0.0] * p
-                    grad_b = 0.0
-                    for i in range(n):
-                        z = _dot(X2[i], w) + b
-                        pred = self._sigmoid(z)
-                        err = pred - y_bin[i]
-                        for j in range(p):
-                            grad_w[j] += err * X2[i][j]
-                        grad_b += err
-                    for j in range(p):
-                        grad_w[j] = grad_w[j] / n + reg * w[j]
-                        w[j] -= lr * grad_w[j]
-                    b -= lr * grad_b / n
+                w, b = _fit_binary(y_bin)
                 self.coef_.append(w)
                 self.intercept_.append(b)
         return self

@@ -1,11 +1,9 @@
 """vectorphile.backend — Unified hardware backend abstraction.
 
-Dispatch priority (auto mode):
-  Triton fused kernels  (requires triton + torch + CUDA)
-  → PyTorch CUDA/MPS    (requires torch, fastest general-purpose path)
-  → Numba CUDA kernels  (requires numba + CUDA, no torch required)
-  → im2col + BLAS       (always available, 10-100× faster than loop conv)
-  → pure Python         (universal fallback)
+'auto' uses vectorphile's own kernels only: its CUDA extension when that is built
+and a GPU is present, otherwise its C kernels ('native').  Third-party backends
+('torch', 'metal', 'cuda', 'cupy') are used only when selected by name, and are not
+imported before that.
 """
 from __future__ import annotations
 import math
@@ -32,37 +30,38 @@ def _ensure_torch():
     except ImportError:
         pass
 
-try:
-    import cupy as _cp
-    _CUPY_AVAILABLE = True
-except ImportError:
-    _cp = None
-    _CUPY_AVAILABLE = False
+def _find(name: str) -> bool:
+    """True when a module is installed; does not import it."""
+    from importlib.util import find_spec
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
-try:
-    from numba import cuda as _numba_cuda
-    _NUMBA_AVAILABLE = True
-    _NUMBA_CUDA = _numba_cuda.is_available()
-except Exception:
-    _numba_cuda = None
-    _NUMBA_AVAILABLE = False
-    _NUMBA_CUDA = False
+_CUPY_AVAILABLE = _find('cupy')
 
-try:
-    import triton as _triton
-    _TRITON_AVAILABLE = True and _TORCH_AVAILABLE and _TORCH_CUDA
-except Exception:
-    _triton = None
-    _TRITON_AVAILABLE = False
+_numba_cuda = None
+_NUMBA_AVAILABLE = False
+_NUMBA_CUDA = False
+_NUMBA_CHECKED = False
 
-# Metal (Apple Silicon MPS) detection
-try:
-    _METAL_AVAILABLE = (_TORCH_AVAILABLE and
-                        hasattr(_torch, 'backends') and
-                        hasattr(_torch.backends, 'mps') and
-                        _torch.backends.mps.is_available())
-except Exception:
-    _METAL_AVAILABLE = False
+
+def _ensure_numba():
+    global _numba_cuda, _NUMBA_AVAILABLE, _NUMBA_CUDA, _NUMBA_CHECKED
+    if _NUMBA_CHECKED:
+        return
+    _NUMBA_CHECKED = True
+    try:
+        from numba import cuda as _nc
+        _numba_cuda = _nc
+        _NUMBA_AVAILABLE = True
+        _NUMBA_CUDA = _nc.is_available()
+    except Exception:
+        pass
+
+_TRITON_AVAILABLE = False   # set by _probe_third_party()
+
+_METAL_AVAILABLE = False    # set by _probe_third_party()
 
 # ARM NEON: detected via platform module (aarch64/arm64 CPUs)
 import platform as _platform
@@ -149,61 +148,37 @@ def _py_bn(x, w, b, rm, rv, training, momentum, eps):
 
 
 # ── Global state ──────────────────────────────────────────────────────────────
-_BACKEND: str = 'python'
+_BACKEND: str = 'native'
 _DEVICE: str  = 'cpu'
 
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
-def set_backend(name: str) -> None:
-    """Set active backend. 'auto' picks the fastest available."""
+def _probe_third_party() -> None:
+    """Find out which optional third-party backends work (imports torch)."""
+    global _TRITON_AVAILABLE, _METAL_AVAILABLE
     _ensure_torch()
-    global _BACKEND, _DEVICE, _TRITON_AVAILABLE, _METAL_AVAILABLE
-    if not _TRITON_AVAILABLE:
-        try:
-            import triton as _t2
-            _TRITON_AVAILABLE = _TORCH_AVAILABLE and _TORCH_CUDA
-        except Exception:
-            pass
-    if not _METAL_AVAILABLE and _TORCH_AVAILABLE:
-        try:
-            import torch as _t3
-            _METAL_AVAILABLE = (hasattr(_t3, 'backends') and
-                                hasattr(_t3.backends, 'mps') and
-                                _t3.backends.mps.is_available())
-        except Exception:
-            pass
+    if not _TORCH_AVAILABLE:
+        return
+    _TRITON_AVAILABLE = _TORCH_CUDA and _find('triton')
+    try:
+        _METAL_AVAILABLE = _torch.backends.mps.is_available()
+    except Exception:
+        _METAL_AVAILABLE = False
+
+
+def set_backend(name: str) -> None:
+    """Choose the backend. 'auto' and 'native' run vectorphile's own kernels."""
+    global _BACKEND, _DEVICE
+    if name in ('torch', 'metal'):
+        _probe_third_party()
+    elif name == 'cuda':
+        _ensure_numba()
     if name == 'auto':
-        # Check for vectorphile's own CUDA C extension first (fastest on NVIDIA GPU)
-        try:
-            from vectorphile._core import _vp_cuda as _vp_cu
-            if _vp_cu.device_count() > 0:
-                _BACKEND = 'vp_cuda'; _DEVICE = 'cuda'
-                return
-        except Exception:
-            pass
-        if _TORCH_AVAILABLE and _TORCH_CUDA:
-            _BACKEND = 'torch'; _DEVICE = 'cuda'
-        elif _METAL_AVAILABLE:
-            _BACKEND = 'metal'; _DEVICE = 'mps'
-        elif _TORCH_AVAILABLE:
-            _BACKEND = 'torch'; _DEVICE = 'cpu'
-        elif _NUMBA_CUDA:
-            _BACKEND = 'cuda'; _DEVICE = 'cuda'
-        elif _CUPY_AVAILABLE:
-            _BACKEND = 'cupy'; _DEVICE = 'cuda'
-        elif _ARM_NEON:
-            _BACKEND = 'neon'; _DEVICE = 'cpu'
+        if _VP_CUDA:
+            _BACKEND = 'vp_cuda'; _DEVICE = 'cuda'
         else:
-            # Try Mojo (CPU SIMD) before pure Python
-            try:
-                from vectorphile.mojo import is_mojo_available
-                if is_mojo_available():
-                    _BACKEND = 'mojo'; _DEVICE = 'cpu'
-                    return
-            except Exception:
-                pass
-            _BACKEND = 'python'; _DEVICE = 'cpu'
+            _BACKEND = 'native'; _DEVICE = 'cpu'
     elif name == 'torch':
         if not _TORCH_AVAILABLE:
             raise RuntimeError("PyTorch not installed. pip install torch")
@@ -225,14 +200,14 @@ def set_backend(name: str) -> None:
         if not _CUPY_AVAILABLE:
             raise RuntimeError("CuPy not installed.")
         _BACKEND = 'cupy'; _DEVICE = 'cuda'
-    elif name in ('numpy', 'python'):
-        _BACKEND = 'python'; _DEVICE = 'cpu'
+    elif name in ('native', 'numpy', 'python'):
+        _BACKEND = 'native'; _DEVICE = 'cpu'
     elif name == 'vp_cuda':
         _BACKEND = 'vp_cuda'; _DEVICE = 'cuda'
     elif name == 'mojo':
         _BACKEND = 'mojo'; _DEVICE = 'cpu'
     else:
-        raise ValueError(f"Unknown backend {name!r}. Valid: 'auto','torch','metal','neon','cuda','cupy','vp_cuda','mojo','python'")
+        raise ValueError(f"Unknown backend {name!r}. Valid: 'auto','native','torch','metal','neon','cuda','cupy','vp_cuda','mojo'")
 
 
 def get_backend() -> str:
@@ -257,14 +232,16 @@ def is_torch_available() -> bool:
     return _TORCH_AVAILABLE
 
 def is_triton_available() -> bool:
-    _ensure_torch()
+    _probe_third_party()
     return _TRITON_AVAILABLE
 
 def is_numba_available() -> bool:
+    _ensure_numba()
     return _NUMBA_AVAILABLE
 
 def is_metal_available() -> bool:
     """True when Apple Metal/MPS backend is available (Apple Silicon)."""
+    _probe_third_party()
     return _METAL_AVAILABLE
 
 def is_arm_neon() -> bool:
@@ -343,8 +320,22 @@ def _neon_matmul(a, b):
     return _py_matmul(a, b)
 
 
+def _nd(x):
+    """The NDArray behind a Tensor, NDArray or nested list."""
+    from vectorphile._core.ndarray import NDArray, array
+    x = getattr(x, '_data', x)
+    return x if isinstance(x, NDArray) else array(x, 'float32')
+
+
+def _native_act(name: str, x, *args):
+    from vectorphile.core.tensor import Tensor
+    return getattr(Tensor(_nd(x)), name)(*args)._data
+
+
 def matmul(a, b):
     """Matrix multiply dispatched to fastest available backend."""
+    if _BACKEND == 'native':
+        return _nd(a) @ _nd(b)
     if _BACKEND == 'torch':
         return _get_torch_be().matmul(a, b)
     if _BACKEND == 'metal':
@@ -375,6 +366,11 @@ def batch_norm(x, weight, bias, running_mean, running_var,
 
 
 def layer_norm(x, weight, bias, eps: float = 1e-5):
+    if _BACKEND == 'native':
+        from vectorphile._core.ndarray import layer_norm as _ln
+        x = _nd(x)
+        return _ln(x, (x.shape[-1],), None if weight is None else _nd(weight),
+                   None if bias is None else _nd(bias), eps)
     if _TRITON_AVAILABLE:
         try:
             return _get_triton_be().fused_layer_norm(x, weight, bias, eps)
@@ -386,6 +382,8 @@ def layer_norm(x, weight, bias, eps: float = 1e-5):
 
 
 def softmax(x, axis: int = -1):
+    if _BACKEND == 'native':
+        return _native_act('softmax', x, axis)
     if _TRITON_AVAILABLE and axis == -1:
         try:
             return _get_triton_be().fused_softmax(x)
@@ -397,16 +395,22 @@ def softmax(x, axis: int = -1):
 
 
 def relu(x):
+    if _BACKEND == 'native':
+        return _native_act('relu', x)
     if _BACKEND == 'torch':
         return _get_torch_be().relu(x)
     return _get_cuda_be().relu(x)
 
 def gelu(x):
+    if _BACKEND == 'native':
+        return _native_act('gelu', x)
     if _BACKEND == 'torch':
         return _get_torch_be().gelu(x)
     return _get_cuda_be().gelu(x)
 
 def silu(x):
+    if _BACKEND == 'native':
+        return _native_act('silu', x)
     if _BACKEND == 'torch':
         return _get_torch_be().silu(x)
     return _get_cuda_be().silu(x)
@@ -492,6 +496,11 @@ def apply_rope(qk, cos_cache, sin_cache):
     return _nd_arr(out, dtype='float32').reshape(sh)
 
 
+def _nd_rand(shape):
+    from vectorphile._core.ops import rand
+    return rand(*shape)
+
+
 def _attention_pure(q, k, v, mask=None, causal: bool = False):
     """Pure VP NDArray scaled dot-product attention fallback."""
     from vectorphile._core.ndarray import array as _nd_arr
@@ -524,6 +533,25 @@ def _attention_pure(q, k, v, mask=None, causal: bool = False):
 
 def attention(q, k, v, mask=None, causal: bool = False,
               dropout_p: float = 0.0, training: bool = False):
+    if _BACKEND == 'native':
+        q_nd, k_nd, v_nd = _nd(q), _nd(k), _nd(v)
+        axes = list(range(k_nd.ndim)); axes[-1], axes[-2] = axes[-2], axes[-1]
+        scores = (q_nd @ k_nd.transpose(axes)) * (1.0 / math.sqrt(q_nd.shape[-1]))
+        if causal:
+            T, S = scores.shape[-2:]
+            from vectorphile._core.ndarray import array as _arr_c
+            scores = scores + _arr_c([[0.0 if c <= r else -math.inf for c in range(S)]
+                                      for r in range(T)], 'float32')
+        if mask is not None:
+            m = _nd(mask)
+            if str(m.dtype) == 'bool':       # True = may attend
+                from vectorphile._core.ops import where as _where
+                m = _where(m, 0.0, -math.inf)
+            scores = scores + m
+        w = _native_act('softmax', scores, -1)
+        if training and dropout_p > 0.0:
+            w = w * ((_nd_rand(w.shape) >= dropout_p).astype('float32') * (1.0 / (1.0 - dropout_p)))
+        return w @ v_nd, w
     if _BACKEND == 'torch':
         try:
             return _get_torch_be().scaled_dot_product_attention(q, k, v, mask, dropout_p, training)
@@ -731,17 +759,6 @@ except Exception:
 def is_vp_cuda_available() -> bool:
     """True when vectorphile's own CUDA extension is built and a GPU is present."""
     return _VP_CUDA
-
-
-# Override set_backend to prefer our own CUDA ext over torch
-_orig_set_backend = set_backend
-
-def set_backend(name: str) -> None:
-    global _BACKEND, _DEVICE
-    if name == 'auto':
-        if _VP_CUDA:
-            _BACKEND = 'vp_cuda'; _DEVICE = 'cuda'; return
-    _orig_set_backend(name)
 
 
 # ── Auto-detect on import ─────────────────────────────────────────────────────

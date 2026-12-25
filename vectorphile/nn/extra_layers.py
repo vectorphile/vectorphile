@@ -7,6 +7,10 @@ from __future__ import annotations
 import math
 import random as _random_el
 from vectorphile.nn.module import Module
+from vectorphile.nn.activations import (  # noqa: F401  (these layers used to be defined here)
+    PReLU, GLU, CELU, LogSigmoid, Tanhshrink, Softshrink, Hardshrink, Hardtanh,
+    Softplus, Threshold, Swish, Softsign, Hardsigmoid, Softmin, Softmax2d)
+from vectorphile.nn.layers import ChannelShuffle, ConvTranspose1d, Fold, PixelShuffle, Unfold  # noqa: F401
 from vectorphile.core.tensor import Tensor, cat as _t_cat, stack as _t_stack
 
 
@@ -247,151 +251,6 @@ _np = _NpShim()
 
 # ── Activation layers ─────────────────────────────────────────────────────────
 
-class PReLU(Module):
-    """Parametric ReLU: max(0, x) + weight * min(0, x)."""
-    def __init__(self, num_parameters=1, init=0.25):
-        super().__init__()
-        from vectorphile._core.ndarray import full as _nd_full
-        self.weight = Tensor(_nd_full((num_parameters,), init, dtype='float32'), requires_grad=True)
-
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile._core.ndarray import array as _nd_prelu
-        xd = x._data
-        if hasattr(xd, 'to_flat_list'): xfl = xd.to_flat_list()
-        else: xfl = list(xd)
-        xsh = xd.shape if hasattr(xd, 'shape') else (len(xfl),)
-        wfl = self.weight._data.to_flat_list() if hasattr(self.weight._data, 'to_flat_list') else list(self.weight._data)
-        C = len(wfl)
-        # channel stride (xsh[1] == C for multi-channel, else 1)
-        ch_stride = 1
-        for i in range(2, len(xsh)): ch_stride *= xsh[i]
-        out = [xfl[i] if xfl[i] >= 0 else wfl[(i // ch_stride) % C] * xfl[i] for i in range(len(xfl))]
-        return Tensor(_nd_prelu(out).reshape(xsh), device=x.device, requires_grad=x.requires_grad)
-
-
-class GLU(Module):
-    """Gated Linear Unit: x[:, :d//2] * sigmoid(x[:, d//2:])"""
-    def __init__(self, dim=-1):
-        super().__init__()
-        self.dim = dim
-
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn import functional as _F
-        return _F.glu(x, dim=self.dim)
-
-
-class CELU(Module):
-    """CELU activation: max(0,x) + min(0, alpha*(exp(x/alpha)-1))"""
-    def __init__(self, alpha=1.0, inplace=False):
-        super().__init__()
-        self.alpha = alpha
-
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn import functional as _F
-        return _F.celu(x, alpha=self.alpha)
-
-
-class LogSigmoid(Module):
-    """LogSigmoid: log(sigmoid(x))"""
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn import functional as _F
-        return _F.logsigmoid(x)
-
-
-class Tanhshrink(Module):
-    """Tanhshrink: x - tanh(x)"""
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn import functional as _F
-        return _F.tanhshrink(x)
-
-
-class Softshrink(Module):
-    """Softshrink activation."""
-    def __init__(self, lambd=0.5):
-        super().__init__()
-        self.lambd = lambd
-
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn import functional as _F
-        return _F.softshrink(x, lambd=self.lambd)
-
-
-class Hardshrink(Module):
-    """Hardshrink activation."""
-    def __init__(self, lambd=0.5):
-        super().__init__()
-        self.lambd = lambd
-
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn import functional as _F
-        return _F.hardshrink(x, lambd=self.lambd)
-
-
-class Hardtanh(Module):
-    """Hardtanh activation: clamp(x, min_val, max_val)."""
-    def __init__(self, min_val=-1.0, max_val=1.0, inplace=False):
-        super().__init__()
-        self.min_val = min_val
-        self.max_val = max_val
-
-    def forward(self, x: Tensor) -> Tensor:
-        return x.clamp(self.min_val, self.max_val)
-
-
-class Softplus(Module):
-    """Softplus activation: (1/beta) * log(1 + exp(beta * x)), clamped at threshold."""
-    def __init__(self, beta=1.0, threshold=20.0):
-        super().__init__()
-        self.beta = beta
-        self.threshold = threshold
-
-    def forward(self, x: Tensor) -> Tensor:
-        import math as _m_sp
-        from vectorphile._core.ndarray import array as _nd_sp
-        flat = list(x._data.to_flat_list() if hasattr(x._data, 'to_flat_list') else x._data)
-        sh = x._data.shape
-        b, t = self.beta, self.threshold
-        out = []
-        for v in flat:
-            bv = b * v
-            if bv > t:
-                out.append(v)  # linear beyond threshold
-            else:
-                out.append(_m_sp.log1p(_m_sp.exp(bv)) / b)
-        nd = _nd_sp(out, dtype=str(x._data.dtype) if hasattr(x._data, 'dtype') else 'float32')
-        nd = nd.reshape(sh)
-        return Tensor(nd, device=x.device, requires_grad=x.requires_grad)
-
-
-class Threshold(Module):
-    """Threshold activation: x if x > threshold else value."""
-    def __init__(self, threshold: float, value: float, inplace: bool = False):
-        super().__init__()
-        self.threshold = threshold
-        self.value = value
-
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile._core.ndarray import array as _nd_thr
-        flat = list(x._data.to_flat_list() if hasattr(x._data, 'to_flat_list') else x._data)
-        sh = x._data.shape
-        t, v = self.threshold, self.value
-        out = [val if val > t else v for val in flat]
-        nd = _nd_thr(out, dtype=str(x._data.dtype) if hasattr(x._data, 'dtype') else 'float32')
-        nd = nd.reshape(sh)
-        return Tensor(nd, device=x.device, requires_grad=x.requires_grad)
-
-
-class Swish(Module):
-    """Swish activation: x * sigmoid(beta * x)."""
-    def __init__(self, beta=1.0):
-        super().__init__()
-        self.beta = beta
-
-    def forward(self, x: Tensor) -> Tensor:
-        d = _np.asarray(x._data)
-        return Tensor(d / (1 + _np.exp(-self.beta * d)))
-
-
 class Snake(Module):
     """Snake activation: x + (1/a) * sin(a*x)^2 — periodic, good for periodic signals."""
     def __init__(self, a=1.0, trainable=True):
@@ -556,44 +415,6 @@ class Mamba(Module):
 
 # ── Convolutional layers ──────────────────────────────────────────────────────
 
-class ConvTranspose1d(Module):
-    """1-D Transposed Convolution (up-convolution / deconvolution)."""
-
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
-                 output_padding=0, bias=True, dilation=1):
-        super().__init__()
-        self.in_ch = in_channels
-        self.out_ch = out_channels
-        self.ks = kernel_size
-        self.stride = stride
-        self.padding = padding
-        self.output_padding = output_padding
-        self.dilation = dilation
-        from vectorphile._core.ndarray import uniform as _nd_uniform, zeros as _nd_zeros
-        k = math.sqrt(1.0 / (in_channels * kernel_size))
-        self.weight = Tensor(_nd_uniform(-k, k, (in_channels, out_channels, kernel_size)), requires_grad=True)
-        self.bias_param = None
-        if bias:
-            self.bias_param = Tensor(_nd_zeros(out_channels, dtype='float32'), requires_grad=True)
-
-    def forward(self, x: Tensor) -> Tensor:
-        N, Ci, L = x.shape
-        Co, ks, s, p = self.out_ch, self.ks, self.stride, self.padding
-        d = self.dilation
-        L_out = (L - 1) * s - 2 * p + d * (ks - 1) + 1 + self.output_padding
-        xd = _np.asarray(x._data)
-        wd = _np.asarray(self.weight._data)  # (Ci, Co, ks)
-        out = _np.zeros((N, Co, L_out), dtype='float32')
-        for i in range(L):
-            for ki in range(ks):
-                j = i * s + ki * d - p
-                if 0 <= j < L_out:
-                    out[:, :, j] += _np.einsum('nc,cok->no', xd[:, :, i], wd[:, :, ki:ki+1]).squeeze(-1) \
-                        if False else (_np.einsum('nc,co->no', xd[:, :, i], wd[:, :, ki]))
-        result = Tensor(out)
-        if self.bias_param is not None:
-            result = result + Tensor(_np.asarray(self.bias_param._data)[None, :, None])
-        return result
 
 
 class DepthwiseSepConv2d(Module):
@@ -624,113 +445,12 @@ class DepthwiseSepConv1d(Module):
         return self.pw(self.dw(x))
 
 
-class PixelShuffle(Module):
-    """Rearrange elements in (N, C*r^2, H, W) → (N, C, H*r, W*r)."""
-
-    def __init__(self, upscale_factor: int):
-        super().__init__()
-        self.r = upscale_factor
-
-    def forward(self, x: Tensor) -> Tensor:
-        r = self.r
-        d = _np.asarray(x._data)
-        N, C, H, W = d.shape
-        Co = C // (r * r)
-        d = d.reshape(N, Co, r, r, H, W)
-        d = d.transpose(0, 1, 4, 2, 5, 3)
-        return Tensor(d.reshape(N, Co, H * r, W * r))
 
 
-class ChannelShuffle(Module):
-    """Channel shuffle for group convolutions (ShuffleNet building block)."""
-
-    def __init__(self, groups: int):
-        super().__init__()
-        self.groups = groups
-
-    def forward(self, x: Tensor) -> Tensor:
-        d = _np.asarray(x._data)
-        N, C, H, W = d.shape
-        g = self.groups
-        d = d.reshape(N, g, C // g, H, W)
-        d = d.transpose(0, 2, 1, 3, 4).reshape(N, C, H, W)
-        return Tensor(d)
 
 
-class Unfold(Module):
-    """Extract sliding local patches from a batched image tensor.
-
-    Output shape: (N, C*kh*kw, L) where L = number of patches.
-    """
-
-    def __init__(self, kernel_size, dilation=1, padding=0, stride=1):
-        super().__init__()
-        self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size)
-        self.dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation)
-        self.padding = padding if isinstance(padding, tuple) else (padding, padding)
-        self.stride = stride if isinstance(stride, tuple) else (stride, stride)
-
-    def forward(self, x: Tensor) -> Tensor:
-        d = _np.asarray(x._data)
-        N, C, H, W = d.shape
-        kh, kw = self.kernel_size
-        dh, dw = self.dilation
-        ph, pw = self.padding
-        sh, sw = self.stride
-        Ho = (H + 2*ph - dh*(kh-1) - 1) // sh + 1
-        Wo = (W + 2*pw - dw*(kw-1) - 1) // sw + 1
-        d_pad = _np.pad(d, ((0,0),(0,0),(ph,ph),(pw,pw)))
-        patches = _np.zeros((N, C*kh*kw, Ho*Wo), dtype=d.dtype)
-        for i in range(Ho):
-            for j in range(Wo):
-                for ki in range(kh):
-                    for kj in range(kw):
-                        hi = i * sh + ki * dh
-                        wj = j * sw + kj * dw
-                        col_idx = (ki * kw + kj)
-                        for c in range(C):
-                            patches[:, c * kh * kw + col_idx, i * Wo + j] = d_pad[:, c, hi, wj]
-        return Tensor(patches)
 
 
-class Fold(Module):
-    """Combine an array of sliding local blocks into a large containing tensor."""
-
-    def __init__(self, output_size, kernel_size, dilation=1, padding=0, stride=1):
-        super().__init__()
-        self.output_size = output_size if isinstance(output_size, tuple) else (output_size, output_size)
-        self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size)
-        self.dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation)
-        self.padding = padding if isinstance(padding, tuple) else (padding, padding)
-        self.stride = stride if isinstance(stride, tuple) else (stride, stride)
-
-    def forward(self, x: Tensor) -> Tensor:
-        d = _np.asarray(x._data)
-        N, CKK, L = d.shape
-        H_out, W_out = self.output_size
-        kh, kw = self.kernel_size
-        C = CKK // (kh * kw)
-        ph, pw = self.padding
-        sh, sw = self.stride
-        dh, dw = self.dilation
-        Ho = (H_out + 2*ph - dh*(kh-1) - 1) // sh + 1
-        Wo = (W_out + 2*pw - dw*(kw-1) - 1) // sw + 1
-        H_pad = H_out + 2 * ph
-        W_pad = W_out + 2 * pw
-        output = _np.zeros((N, C, H_pad, W_pad), dtype=d.dtype)
-        for i in range(Ho):
-            for j in range(Wo):
-                for ki in range(kh):
-                    for kj in range(kw):
-                        hi = i * sh + ki * dh
-                        wj = j * sw + kj * dw
-                        col_idx = ki * kw + kj
-                        for c in range(C):
-                            output[:, c, hi, wj] += d[:, c * kh * kw + col_idx, i * Wo + j]
-        # Remove padding
-        if ph > 0 or pw > 0:
-            output = output[:, :, ph:ph+H_out, pw:pw+W_out]
-        return Tensor(output)
 
 
 # ── Transformer / attention extras ────────────────────────────────────────────
@@ -1468,50 +1188,3 @@ __all__ = [
 ]
 
 
-class Softsign(Module):
-    """Softsign activation: x / (1 + |x|)."""
-    def forward(self, x: Tensor) -> Tensor:
-        flat = x._data.to_flat_list() if hasattr(x._data, 'to_flat_list') else list(x._data)
-        out = [v / (1.0 + abs(v)) for v in flat]
-        from vectorphile._core.ndarray import array as _nd
-        return Tensor(_nd(out, x._data.shape if hasattr(x._data, 'shape') else (len(out),)))
-
-    def __repr__(self): return 'Softsign()'
-
-
-class Hardsigmoid(Module):
-    """Hard sigmoid: clamp((x + 3) / 6, 0, 1)."""
-    def forward(self, x: Tensor) -> Tensor:
-        flat = x._data.to_flat_list() if hasattr(x._data, 'to_flat_list') else list(x._data)
-        out = [max(0.0, min(1.0, (v + 3.0) / 6.0)) for v in flat]
-        from vectorphile._core.ndarray import array as _nd
-        return Tensor(_nd(out, x._data.shape if hasattr(x._data, 'shape') else (len(out),)))
-
-    def __repr__(self): return 'Hardsigmoid()'
-
-
-class Softmin(Module):
-    """Softmin: softmax of negated input."""
-    def __init__(self, dim=-1):
-        super().__init__()
-        self.dim = dim
-
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn.functional import softmax as _sm
-        # Negate x then apply softmax
-        flat = x._data.to_flat_list() if hasattr(x._data, 'to_flat_list') else list(x._data)
-        neg = [-v for v in flat]
-        from vectorphile._core.ndarray import array as _nd
-        neg_t = Tensor(_nd(neg, x._data.shape if hasattr(x._data, 'shape') else (len(neg),)))
-        return _sm(neg_t, dim=self.dim)
-
-    def __repr__(self): return f'Softmin(dim={self.dim})'
-
-
-class Softmax2d(Module):
-    """Apply softmax over channels (dim=1) for 4-D (N, C, H, W) inputs."""
-    def forward(self, x: Tensor) -> Tensor:
-        from vectorphile.nn.functional import softmax as _sm
-        return _sm(x, dim=1)
-
-    def __repr__(self): return 'Softmax2d()'

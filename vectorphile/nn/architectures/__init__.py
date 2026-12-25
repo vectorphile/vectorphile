@@ -7,6 +7,7 @@ Transformers & LLMs:
     from vectorphile.nn.architectures.attention import (
         RotaryEmbedding, ALiBiPositionBias,
         GroupedQueryAttention, MultiQueryAttention, SlidingWindowAttention,
+        CrossAttention, LinearAttention, DifferentialAttention,
         causal_mask, sliding_window_mask, scaled_dot_product_attention,
     )
 
@@ -44,6 +45,7 @@ from vectorphile.nn.architectures.attention import (
     rotate_half,
     CrossAttention,
     LinearAttention,
+    DifferentialAttention,
 )
 
 from vectorphile.nn.architectures.transformer import (
@@ -148,6 +150,26 @@ from vectorphile.nn.architectures.whisper import (
     WhisperMHA, WhisperLayerNorm, WhisperLinear, WhisperConv1d,
 )
 
+from vectorphile.nn.speculative_decoding import (
+    SpeculativeDecoder as AdvancedSpeculativeDecoder,
+    SpeculativeSampler,
+    MedusaDecoder,
+    MedusaHead,
+)
+
+from vectorphile.nn.architectures.retnet import (
+    MultiScaleRetention,
+    RetNetBlock,
+    RetNet,
+)
+
+from vectorphile.nn.architectures.xlstm import (
+    sLSTMCell,
+    mLSTMCell,
+    xLSTMBlock,
+    xLSTM,
+)
+
 from vectorphile.nn.architectures.graph import (
     GCN,
     GCNLayer,
@@ -207,4 +229,12 @@ __all__ = [
     # GNN
     'GCN', 'GCNLayer', 'GAT', 'GATLayer', 'GraphSAGE', 'SAGELayer',
     'GIN', 'GINLayer',
+    # Speculative decoding
+    'AdvancedSpeculativeDecoder', 'SpeculativeSampler', 'MedusaDecoder', 'MedusaHead',
+    # Differential attention
+    'DifferentialAttention',
+    # RetNet
+    'MultiScaleRetention', 'RetNetBlock', 'RetNet',
+    # xLSTM
+    'sLSTMCell', 'mLSTMCell', 'xLSTMBlock', 'xLSTM',
 ]
