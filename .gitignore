@@ -32,3 +32,8 @@ env/
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Native build byproducts (MSVC import libs / exports / objects); the .pyd modules are built by scripts/build_vp_core_*
+vectorphile/_core/*.lib
+vectorphile/_core/*.exp
+vectorphile/_core/*.obj

@@ -1,9 +1,10 @@
 """Manifold learning — pure Python."""
+from vectorphile.ml._base import BaseEstimator
 import math
 import random as _random
 from typing import Optional
 
-from vectorphile.ml.decomposition import _power_iter_top_k, _dot, _transpose, _mat_mul, _mean_center
+from vectorphile.ml._pylinalg import _power_iter_top_k, _dot, _transpose, _mat_mul, _mean_center
 
 
 def _dist(a, b):
@@ -62,7 +63,7 @@ def _solve(A, b):
     return x
 
 
-class TSNE:
+class TSNE(BaseEstimator):
     def __init__(self, n_components=2, perplexity=30.0, learning_rate=200.0,
                  n_iter=1000, random_state=None, metric='euclidean',
                  early_exaggeration=12.0):
@@ -149,7 +150,7 @@ class TSNE:
         return self
 
 
-class MDS:
+class MDS(BaseEstimator):
     def __init__(self, n_components=2, metric=True, max_iter=300, eps=1e-3, random_state=None):
         self.n_components = n_components
         self.metric = metric
@@ -182,7 +183,7 @@ class MDS:
         return self
 
 
-class Isomap:
+class Isomap(BaseEstimator):
     def __init__(self, n_neighbors=5, n_components=2, path_method='auto'):
         self.n_neighbors = n_neighbors
         self.n_components = n_components
@@ -232,7 +233,7 @@ class Isomap:
         return self
 
 
-class LocallyLinearEmbedding:
+class LocallyLinearEmbedding(BaseEstimator):
     def __init__(self, n_neighbors=5, n_components=2, max_iter=100, random_state=None):
         self.n_neighbors = n_neighbors
         self.n_components = n_components
@@ -287,7 +288,7 @@ class LocallyLinearEmbedding:
         return self
 
 
-class SpectralEmbedding:
+class SpectralEmbedding(BaseEstimator):
     def __init__(self, n_components=2, affinity='nearest_neighbors', n_neighbors=None,
                  gamma=None, random_state=None):
         self.n_components = n_components
@@ -328,7 +329,7 @@ class SpectralEmbedding:
         return self
 
 
-class UMAP:
+class UMAP(BaseEstimator):
     """Approximate UMAP via spectral init + force-directed layout."""
 
     def __init__(self, n_components=2, n_neighbors=15, min_dist=0.1, n_epochs=200,

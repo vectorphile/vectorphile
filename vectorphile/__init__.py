@@ -60,17 +60,21 @@ from vectorphile.utils.data import Dataset, TensorDataset, DataLoader
 
 
 # ── Files and random numbers ─────────────────────────────────────────────────
-def save(obj, path: str) -> None:
-    """Writes any object to a file; see load."""
-    from vectorphile.checkpoint import save as _save
-    _save(obj, path)
+def save(obj, f, pickle_module=None, pickle_protocol=2, _use_new_zipfile_serialization=True) -> None:
+    """Writes tensors, state dicts and containers of them in the PyTorch checkpoint format (torch.load reads it); any other
+    object goes to vectorphile's own pickle checkpoint."""
+    from vectorphile import serialization as _s
+    try: _s.save(obj, f)
+    except TypeError:
+        from vectorphile.checkpoint import save as _save
+        _save(obj, f)
 
 
-def load(path: str):
-    """The object that save() wrote."""
-    from vectorphile.checkpoint import load as _load
-    r = _load(path)
-    return r.get('obj', r) if isinstance(r, dict) else r
+def load(f, map_location=None, pickle_module=None, *, weights_only=None, mmap=None, **kwargs):
+    """What save() or torch.save wrote, with vectorphile tensors. A PyTorch checkpoint is read without running code from it
+    unless weights_only=False."""
+    from vectorphile import serialization as _s
+    return _s.load(f, map_location, weights_only=weights_only, mmap=mmap)
 
 
 def manual_seed(seed: int) -> int:
@@ -83,6 +87,43 @@ def seed(s: int = None) -> int:
     """manual_seed(s); without a number the generator starts from the clock. Returns the seed."""
     from vectorphile._core import rng as _rng
     return _rng.seed(s)
+
+
+class Generator:
+    """A random-number source of its own (torch.Generator): manual_seed(s) restarts it, and functions that take
+    generator= draw from it instead of the library-wide generator."""
+    def __init__(self, device='cpu'):
+        import random as _r
+        self.device, self._seed, self._r = str(device), 67280421310721, _r.Random(67280421310721)
+
+    def manual_seed(self, seed):
+        self._seed = int(seed); self._r.seed(self._seed); return self
+
+    def seed(self):
+        import time as _t
+        return self.manual_seed(int(_t.time_ns()) & 0xFFFFFFFFFFFF)._seed
+
+    def initial_seed(self): return self._seed
+    def get_state(self): return self._r.getstate()
+    def set_state(self, state): self._r.setstate(state); return self
+
+    def randbits(self, k=63): return self._r.getrandbits(k)
+
+
+_DETERMINISTIC = {'on': False, 'warn_only': False}
+
+
+def use_deterministic_algorithms(mode: _b.bool, *, warn_only: _b.bool = False) -> None:
+    """Records the request (torch.use_deterministic_algorithms). vectorphile's CPU kernels are deterministic for a fixed seed."""
+    _DETERMINISTIC.update(on=_b.bool(mode), warn_only=_b.bool(warn_only))
+
+
+def are_deterministic_algorithms_enabled() -> _b.bool:
+    return _DETERMINISTIC['on']
+
+
+# memory formats (accepted by Tensor.contiguous / Module.to for compatibility; storage is always row-major)
+contiguous_format, channels_last, channels_last_3d, preserve_format = 'contiguous_format', 'channels_last', 'channels_last_3d', 'preserve_format'
 
 
 def get_rng_state():
@@ -173,6 +214,13 @@ _LAZY_MODULES = {
     'preprocessing': 'vectorphile.preprocessing',
     'model_selection': 'vectorphile.model_selection',
     'cluster': 'vectorphile.cluster',
+    'mixture': 'vectorphile.mixture',
+    'neural_network': 'vectorphile.neural_network',
+    'impute': 'vectorphile.impute',
+    'compose': 'vectorphile.compose',
+    'inspection': 'vectorphile.inspection',
+    'tree': 'vectorphile.tree',
+    'base': 'vectorphile.base',
     'decomposition': 'vectorphile.decomposition',
     'feature_extraction': 'vectorphile.feature_extraction',
     'manifold': 'vectorphile.manifold',
@@ -260,6 +308,8 @@ _LAZY_FROM = {
     'AdaBoostRegressor': ('ensemble', 'AdaBoostRegressor'),
     'GradientBoostingClassifier': ('ensemble', 'GradientBoostingClassifier'),
     'GradientBoostingRegressor': ('ensemble', 'GradientBoostingRegressor'),
+    'HistGradientBoostingClassifier': ('ensemble', 'HistGradientBoostingClassifier'),
+    'HistGradientBoostingRegressor': ('ensemble', 'HistGradientBoostingRegressor'),
     'StackingClassifier': ('ensemble', 'StackingClassifier'),
     'StackingRegressor': ('ensemble', 'StackingRegressor'),
     'ExtraTreesClassifier': ('ensemble', 'ExtraTreesClassifier'),
@@ -331,7 +381,24 @@ def __dir__(): return sorted({*globals(), *_LAZY_MODULES, *_LAZY_FROM})
 from vectorphile import cuda
 
 
-def device(dev: str) -> str: return dev
+class device(str):
+    """A device name that is also a string ('cpu', 'cuda', 'cuda:1'), with .type and .index as torch.device has.
+    device('cuda', 1) == 'cuda:1'; device(existing_device) returns the same name."""
+    def __new__(cls, type_or_name='cpu', index=None):
+        name = str(type_or_name)
+        if index is not None and ':' not in name:
+            name = f'{name}:{int(index)}'
+        return super().__new__(cls, name)
+
+    @property
+    def type(self): return self.split(':', 1)[0]
+
+    @property
+    def index(self):
+        part = self.split(':', 1)
+        return int(part[1]) if len(part) > 1 and part[1] else None
+
+    def __repr__(self): return f"device(type='{self.type}'" + (f", index={self.index})" if self.index is not None else ')')
 
 
 def is_available() -> _b.bool:
@@ -370,6 +437,10 @@ class mojo:
 class backends:
     """Settings that programs written for PyTorch look at. They have no effect here."""
     class cudnn: enabled, benchmark, deterministic, allow_tf32 = True, False, False, True
+
+    class cuda:
+        class matmul: allow_tf32, allow_fp16_reduced_precision_reduction, allow_bf16_reduced_precision_reduction = False, True, True
+        is_built = staticmethod(lambda: False)
 
     class mps:
         is_available = staticmethod(lambda: is_metal_available())

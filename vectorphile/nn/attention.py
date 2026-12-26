@@ -65,57 +65,82 @@ class MultiHeadAttention(Module):
 # ── PyTorch-compatible MultiheadAttention (6-parameter design) ───────────────
 # This class has exactly 6 trainable parameters: q/k/v/out weights + 2 biases.
 class MultiheadAttention(Module):
-    """PyTorch-compatible MHA with separate Q/K/V projection parameters."""
-    def __init__(self, embed_dim: int, num_heads: int,
-                 dropout: float = 0.0, bias: bool = True,
-                 batch_first: bool = True, **kwargs):
+    """torch.nn.MultiheadAttention: the same arguments, defaults (batch_first=False) and parameter names (in_proj_weight,
+    in_proj_bias, out_proj.weight, out_proj.bias; q/k/v_proj_weight when kdim or vdim differ; bias_k, bias_v)."""
+    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.0, bias: bool = True, add_bias_kv: bool = False,
+                 add_zero_attn: bool = False, kdim=None, vdim=None, batch_first: bool = False, device=None, dtype=None):
         super().__init__()
-        self.embed_dim = embed_dim
-        self.num_heads = num_heads
-        self.head_dim  = embed_dim // num_heads
-        self.dropout_p = dropout
-        self.batch_first = batch_first
-        k = math.sqrt(1.0 / embed_dim)
-        self.q_proj_weight = Tensor(_nd_uniform_fn(-k, k, (embed_dim, embed_dim)), requires_grad=True)
-        self.k_proj_weight = Tensor(_nd_uniform_fn(-k, k, (embed_dim, embed_dim)), requires_grad=True)
-        self.v_proj_weight = Tensor(_nd_uniform_fn(-k, k, (embed_dim, embed_dim)), requires_grad=True)
-        self.out_proj_weight = Tensor(_nd_uniform_fn(-k, k, (embed_dim, embed_dim)), requires_grad=True)
-        if bias:
-            self.in_proj_bias  = Tensor(_nd_zeros(3 * embed_dim, dtype='float32'), requires_grad=True)
-            self.out_proj_bias = Tensor(_nd_zeros(embed_dim, dtype='float32'), requires_grad=True)
+        from vectorphile.nn import init
+        if embed_dim <= 0 or num_heads <= 0: raise ValueError('embed_dim and num_heads must be greater than 0')
+        if embed_dim % num_heads: raise ValueError('embed_dim must be divisible by num_heads')
+        self.embed_dim, self.num_heads, self.dropout, self.batch_first = embed_dim, num_heads, dropout, batch_first
+        self.kdim = kdim if kdim is not None else embed_dim; self.vdim = vdim if vdim is not None else embed_dim
+        self._qkv_same_embed_dim = self.kdim == embed_dim and self.vdim == embed_dim
+        self.head_dim = embed_dim // num_heads; self.add_zero_attn = add_zero_attn
+        new = lambda *sh: Tensor(_zeros(sh), requires_grad=True)
+        if self._qkv_same_embed_dim:
+            self.in_proj_weight = new(3 * embed_dim, embed_dim)
+            for n in ('q_proj_weight', 'k_proj_weight', 'v_proj_weight'): self.register_parameter(n, None)
         else:
-            object.__setattr__(self, 'in_proj_bias', None)
-            object.__setattr__(self, 'out_proj_bias', None)
+            self.q_proj_weight, self.k_proj_weight, self.v_proj_weight = new(embed_dim, embed_dim), new(embed_dim, self.kdim), new(embed_dim, self.vdim)
+            self.register_parameter('in_proj_weight', None)
+        if bias: self.in_proj_bias = new(3 * embed_dim)
+        else: self.register_parameter('in_proj_bias', None)
+        self.out_proj = Linear(embed_dim, embed_dim, bias=bias)
+        if add_bias_kv: self.bias_k, self.bias_v = new(1, 1, embed_dim), new(1, 1, embed_dim)
+        else: self.bias_k = self.bias_v = None
+        if self._qkv_same_embed_dim: init.xavier_uniform_(self.in_proj_weight)
+        else:
+            for w in (self.q_proj_weight, self.k_proj_weight, self.v_proj_weight): init.xavier_uniform_(w)
+        if bias: init.zeros_(self.in_proj_bias); init.zeros_(self.out_proj.bias)
+        if add_bias_kv: init.xavier_normal_(self.bias_k); init.xavier_normal_(self.bias_v)
 
-    def forward(self, query: Tensor, key: Tensor = None, value: Tensor = None, attn_mask=None, key_padding_mask=None, need_weights: bool = True,
-                prefix_k=None, prefix_v=None, is_causal: bool = False, average_attn_weights: bool = True, **_):
+    @property
+    def dropout_p(self): return self.dropout
+
+    def _weights(self):
+        E = self.embed_dim
+        if self._qkv_same_embed_dim: w = self.in_proj_weight; return w[:E], w[E:2 * E], w[2 * E:]
+        return self.q_proj_weight, self.k_proj_weight, self.v_proj_weight
+
+    def forward(self, query: Tensor, key: Tensor = None, value: Tensor = None, key_padding_mask=None, need_weights: bool = True, attn_mask=None,
+                average_attn_weights: bool = True, is_causal: bool = False, prefix_k=None, prefix_v=None, **_):
         """(output, weights or None). In a boolean mask True marks what is left out; a floating mask is added to the scores.
 
         prefix_k and prefix_v, of shape (P, E), are put before the projected keys and values (prefix tuning)."""
         key = query if key is None else key; value = key if value is None else value; E, h = self.embed_dim, self.num_heads
-        if query.ndim == 2: query, key, value = (t.unsqueeze(0) for t in (query, key, value)); one = True
-        else: one = False
-        if not self.batch_first and not one: query, key, value = (t.transpose(0, 1) for t in (query, key, value))
+        one = query.ndim == 2
+        if one: query, key, value = (t.unsqueeze(0) for t in (query, key, value))
+        elif not self.batch_first: query, key, value = (t.transpose(0, 1) for t in (query, key, value))
+        if one and key_padding_mask is not None and getattr(key_padding_mask, 'ndim', 2) == 1: key_padding_mask = key_padding_mask.unsqueeze(0)
         N, T = query.shape[:2]; b = self.in_proj_bias; bs = (None,) * 3 if b is None else (b[:E], b[E:2 * E], b[2 * E:])
-        q, k, v = (F.linear(t, w, c) for t, w, c in zip((query, key, value), (self.q_proj_weight, self.k_proj_weight, self.v_proj_weight), bs)); P = 0
+        q, k, v = (F.linear(t, w, c) for t, w, c in zip((query, key, value), self._weights(), bs)); P = 0
         if prefix_k is not None:
             P = prefix_k.shape[0]; k, v = (_t_cat([p.unsqueeze(0).expand(N, P, E), t], 1) for p, t in ((prefix_k, k), (prefix_v, v)))
-        q, k, v = (t.reshape((N, -1, h, self.head_dim)).transpose(1, 2) for t in (q, k, v)); mask = None
+        extra = 0
+        if self.bias_k is not None:
+            k, v = (_t_cat([t, bb.expand(N, 1, E)], 1) for t, bb in ((k, self.bias_k), (v, self.bias_v))); extra += 1
+        q, k, v = (t.reshape((N, -1, h, self.head_dim)).transpose(1, 2) for t in (q, k, v))
+        if self.add_zero_attn:
+            z = Tensor(_zeros((N, h, 1, self.head_dim), dtype=str(k.dtype))); k, v = _t_cat([k, z], 2), _t_cat([v, z], 2); extra += 1
+        mask = None
         for m, sh in ((attn_mask, None), (key_padding_mask, (N, 1, 1, -1))):
             if m is None: continue
             m = _ops._nd(m) if isinstance(m, Tensor) else _array(m)
             m = Tensor(_zeros(m.shape)).masked_fill(Tensor(m), -math.inf)._data if m.dtype == 'bool' else m.astype('float32')
             if sh is None: sh = (1, 1) + m.shape if m.ndim == 2 else (N, h) + m.shape[1:] if m.ndim == 3 and m.shape[0] == N * h else (N, 1) + m.shape[1:] if m.ndim == 3 else m.shape
-            m = Tensor(m.reshape(sh)); m = F.pad(m, (P, 0)) if P else m; mask = m if mask is None else mask + m
-        p = self.dropout_p if self.training else 0.0; is_causal = is_causal and attn_mask is None
+            m = Tensor(m.reshape(sh)); m = F.pad(m, (P, extra)) if P or extra else m; mask = m if mask is None else mask + m
+        p = self.dropout if self.training else 0.0; is_causal = is_causal and attn_mask is None
         out, w = F._attention(q, k, v, mask, p, is_causal, None) if need_weights else (F.scaled_dot_product_attention(q, k, v, mask, p, is_causal), None)
-        out = F.linear(out.transpose(1, 2).reshape((N, T, E)), self.out_proj_weight, self.out_proj_bias)
+        out = self.out_proj(out.transpose(1, 2).reshape((N, T, E)))
         w = None if not need_weights else w.mean(dim=1) if average_attn_weights else w
         if one: return out.squeeze(0), None if w is None else w.squeeze(0)
         return out if self.batch_first else out.transpose(0, 1), w
 
+    def extra_repr(self): return ''
+
     def __repr__(self):
-        return f'MultiheadAttention(embed_dim={self.embed_dim}, num_heads={self.num_heads})'
+        return f'MultiheadAttention(\n  (out_proj): NonDynamicallyQuantizableLinear(in_features={self.embed_dim}, out_features={self.embed_dim}, bias={self.in_proj_bias is not None})\n)'
 
 
 # ── Transformer building blocks ─────────────────────────────────────────────
@@ -153,11 +178,15 @@ class TransformerEncoderLayer(Module):
 
 
 class TransformerEncoder(Module):
-    def __init__(self, encoder_layer: TransformerEncoderLayer, num_layers: int, norm=None):
+    """A stack of num_layers copies of encoder_layer (parameter names layers.0..., as in PyTorch). enable_nested_tensor and
+    mask_check are accepted for compatibility; padding masks are always applied exactly."""
+    def __init__(self, encoder_layer: TransformerEncoderLayer, num_layers: int, norm=None, enable_nested_tensor: bool = True,
+                 mask_check: bool = True):
         super().__init__()
         import copy
-        self.layers = [copy.deepcopy(encoder_layer) for _ in range(num_layers)]; self.norm = norm
-        for i, lyr in enumerate(self.layers): self._modules[str(i)] = lyr
+        from vectorphile.nn.container import ModuleList
+        self.layers = ModuleList([copy.deepcopy(encoder_layer) for _ in range(num_layers)]); self.norm = norm
+        self.num_layers = num_layers
 
     def forward(self, x: Tensor, mask=None, src_key_padding_mask=None, is_causal: bool = False) -> Tensor:
         for lyr in self.layers: x = lyr(x, src_mask=mask, src_key_padding_mask=src_key_padding_mask, is_causal=is_causal)
@@ -170,7 +199,7 @@ class TransformerDecoderLayer(Module):
                  batch_first: bool = False, norm_first: bool = False, layer_norm_eps: float = 1e-5, **kwargs):
         super().__init__()
         from vectorphile.nn.layers import Linear, LayerNorm
-        self.self_attn, self.cross_attn = (MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=batch_first) for _ in range(2))
+        self.self_attn, self.multihead_attn = (MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=batch_first) for _ in range(2))
         self.linear1, self.linear2 = Linear(d_model, dim_feedforward), Linear(dim_feedforward, d_model)
         self.norm1, self.norm2, self.norm3 = (LayerNorm(d_model, layer_norm_eps) for _ in range(3))
         self._act, self.dropout_p, self.norm_first = activation, dropout, norm_first
@@ -180,42 +209,55 @@ class TransformerDecoderLayer(Module):
     def forward(self, x: Tensor, memory: Tensor, tgt_mask=None, memory_mask=None, tgt_key_padding_mask=None, memory_key_padding_mask=None,
                 tgt_is_causal: bool = False) -> Tensor:
         own = lambda t: self._drop(self.self_attn(t, t, t, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask, need_weights=False, is_causal=tgt_is_causal)[0])
-        other = lambda t: self._drop(self.cross_attn(t, memory, memory, attn_mask=memory_mask, key_padding_mask=memory_key_padding_mask, need_weights=False)[0])
+        other = lambda t: self._drop(self.multihead_attn(t, memory, memory, attn_mask=memory_mask, key_padding_mask=memory_key_padding_mask, need_weights=False)[0])
         if self.norm_first: x = x + own(self.norm1(x)); x = x + other(self.norm2(x)); return x + self._ff(self.norm3(x))
         x = self.norm1(x + own(x)); x = self.norm2(x + other(x)); return self.norm3(x + self._ff(x))
 
 
 class TransformerDecoder(Module):
-    def __init__(self, decoder_layer: TransformerDecoderLayer, num_layers: int):
+    def __init__(self, decoder_layer: TransformerDecoderLayer, num_layers: int, norm=None):
         super().__init__()
         import copy
-        self.layers = [copy.deepcopy(decoder_layer) for _ in range(num_layers)]
-        for i, lyr in enumerate(self.layers): self._modules[str(i)] = lyr
+        from vectorphile.nn.container import ModuleList
+        self.layers = ModuleList([copy.deepcopy(decoder_layer) for _ in range(num_layers)]); self.norm = norm
+        self.num_layers = num_layers
 
-    def forward(self, x: Tensor, memory: Tensor, tgt_mask=None, memory_mask=None,
-                tgt_key_padding_mask=None, memory_key_padding_mask=None) -> Tensor:
+    def forward(self, x: Tensor, memory: Tensor, tgt_mask=None, memory_mask=None, tgt_key_padding_mask=None,
+                memory_key_padding_mask=None, tgt_is_causal=None, memory_is_causal=False) -> Tensor:
         for lyr in self.layers:
-            x = lyr(x, memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
-                    tgt_key_padding_mask=tgt_key_padding_mask,
-                    memory_key_padding_mask=memory_key_padding_mask)
-        return x
+            x = lyr(x, memory, tgt_mask=tgt_mask, memory_mask=memory_mask, tgt_key_padding_mask=tgt_key_padding_mask,
+                    memory_key_padding_mask=memory_key_padding_mask, tgt_is_causal=bool(tgt_is_causal))
+        return x if self.norm is None else self.norm(x)
 
 
 class Transformer(Module):
-    def __init__(self, d_model: int = 512, nhead: int = 8,
-                 num_encoder_layers: int = 6, num_decoder_layers: int = 6,
-                 dim_feedforward: int = 2048, dropout: float = 0.1):
+    """torch.nn.Transformer: an encoder and a decoder stack, each ending in a LayerNorm."""
+    def __init__(self, d_model: int = 512, nhead: int = 8, num_encoder_layers: int = 6, num_decoder_layers: int = 6,
+                 dim_feedforward: int = 2048, dropout: float = 0.1, activation='relu', custom_encoder=None, custom_decoder=None,
+                 layer_norm_eps: float = 1e-5, batch_first: bool = False, norm_first: bool = False, bias: bool = True, device=None, dtype=None):
         super().__init__()
-        self.encoder = TransformerEncoder(
-            TransformerEncoderLayer(d_model, nhead, dim_feedforward, dropout),
-            num_encoder_layers)
-        self.decoder = TransformerDecoder(
-            TransformerDecoderLayer(d_model, nhead, dim_feedforward, dropout),
-            num_decoder_layers)
+        from vectorphile.nn.layers import LayerNorm
+        kw = dict(dropout=dropout, activation=activation, batch_first=batch_first, norm_first=norm_first, layer_norm_eps=layer_norm_eps)
+        self.encoder = custom_encoder if custom_encoder is not None else TransformerEncoder(
+            TransformerEncoderLayer(d_model, nhead, dim_feedforward, **kw), num_encoder_layers, LayerNorm(d_model, eps=layer_norm_eps))
+        self.decoder = custom_decoder if custom_decoder is not None else TransformerDecoder(
+            TransformerDecoderLayer(d_model, nhead, dim_feedforward, **kw), num_decoder_layers, LayerNorm(d_model, eps=layer_norm_eps))
+        self.d_model, self.nhead, self.batch_first = d_model, nhead, batch_first
+        from vectorphile.nn import init
+        for p in self.parameters():
+            if p.ndim > 1: init.xavier_uniform_(p)
 
-    def forward(self, src: Tensor, tgt: Tensor) -> Tensor:
-        memory = self.encoder(src)
-        return self.decoder(tgt, memory)
+    def forward(self, src: Tensor, tgt: Tensor, src_mask=None, tgt_mask=None, memory_mask=None, src_key_padding_mask=None,
+                tgt_key_padding_mask=None, memory_key_padding_mask=None, src_is_causal=None, tgt_is_causal=None, memory_is_causal=False) -> Tensor:
+        memory = self.encoder(src, mask=src_mask, src_key_padding_mask=src_key_padding_mask, is_causal=bool(src_is_causal))
+        return self.decoder(tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask, tgt_key_padding_mask=tgt_key_padding_mask,
+                            memory_key_padding_mask=memory_key_padding_mask, tgt_is_causal=bool(tgt_is_causal))
+
+    @staticmethod
+    def generate_square_subsequent_mask(sz, device=None, dtype=None):
+        """A float (sz, sz) mask: 0 on and below the diagonal, -inf above it."""
+        from vectorphile._core.ndarray import array
+        return Tensor(array([[0.0 if j <= i else -math.inf for j in range(sz)] for i in range(sz)], dtype='float32'))
 
 
 # ── ALiBi slopes ─────────────────────────────────────────────────────────────

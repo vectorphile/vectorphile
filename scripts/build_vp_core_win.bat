@@ -34,3 +34,31 @@ rem which disable AVX-512 in microcode). Use /arch:AVX512 only on Skylake-X/Ice 
 cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /GL /W3 /I"%PYDIR%\include" %ISPC_FLAGS% /LD /MD "%SRCDIR%\vp_core.c" %ISPC_OBJ% /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_core.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_core.lib" /LTCG
 
 echo Build exit code: %ERRORLEVEL%
+
+rem Native decision trees (vectorphile.ml.tree)
+cl.exe /nologo /O2 /arch:AVX2 /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_tree.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_tree.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_tree.lib"
+echo vp_tree exit code: %ERRORLEVEL%
+
+rem Native solvers: logistic regression (L-BFGS), SVM (SMO)
+cl.exe /nologo /O2 /arch:AVX2 /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_ml.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_ml.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_ml.lib"
+echo vp_ml exit code: %ERRORLEVEL%
+
+echo Building native boosting engine (_vp_hgb)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_hgb.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_hgb.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_hgb.lib"
+echo vp_hgb exit code: %ERRORLEVEL%
+
+echo Building native neighbours / kernels / SPD linear algebra (_vp_kern)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_kern.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_kern.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_kern.lib"
+echo vp_kern exit code: %ERRORLEVEL%
+echo Building native linear-model solvers (_vp_lin)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_lin.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_lin.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_lin.lib"
+echo vp_lin exit code: %ERRORLEVEL%
+echo Building native clustering kernels (_vp_clu)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_clu.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_clu.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_clu.lib"
+echo vp_clu exit code: %ERRORLEVEL%
+echo Building native neural-network kernels (_vp_nn)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_nn.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_nn.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_nn.lib"
+echo vp_nn exit code: %ERRORLEVEL%
+echo Building native preprocessing kernels (_vp_prep)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_prep.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_prep.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_prep.lib"
+echo vp_prep exit code: %ERRORLEVEL%

@@ -72,7 +72,7 @@ class RotaryEmbedding(Module):
     def _table(self, end):
         if end > self._n:
             n = max(end, min(2 * self._n, self.max_seq_len), 64); f = [self.base ** (-2.0 * i / self.dim) / self.scaling_factor for i in range(self.dim // 2)]
-            self._tables = tuple(Tensor(_o._dense(_array.array('f', [g(p * w) for p in range(n) for w in f]), (n, self.dim // 2), 'float32')) for g in (_math.cos, _math.sin)); self._n = n
+            self._tables = tuple(Tensor(_NDA(_array.array('f', [g(p * w) for p in range(n) for w in f]), (n, self.dim // 2), (self.dim // 2, 1), 'float32')) for g in (_math.cos, _math.sin)); self._n = n
         return self._tables
 
     def rotate(self, x: Tensor, offset: int = 0) -> Tensor:

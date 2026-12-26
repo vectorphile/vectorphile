@@ -21,16 +21,42 @@ class Sequential(Module):
         return x
 
     def append(self, module: Module) -> 'Sequential':
-        idx = str(len(self._modules))
-        self._modules[idx] = module
-        object.__setattr__(self, idx, module)
+        self.add_module(str(len(self._modules)), module)
         return self
+
+    def _renumber(self, mods):
+        for k in list(self._modules): self.__dict__.pop(k, None)
+        self._modules.clear()
+        for i, m in enumerate(mods): self.add_module(str(i), m)
+
+    def extend(self, modules) -> 'Sequential':
+        for m in modules: self.append(m)
+        return self
+
+    def insert(self, index: int, module: Module) -> 'Sequential':
+        mods = list(self._modules.values()); mods.insert(index, module); self._renumber(mods); return self
+
+    def pop(self, index=-1):
+        mods = list(self._modules.values()); m = mods.pop(index); self._renumber(mods); return m
 
     def __getitem__(self, idx):
         if isinstance(idx, slice):
             keys = list(self._modules.keys())[idx]
             return Sequential(OrderedDict((k, self._modules[k]) for k in keys))
         return list(self._modules.values())[idx]
+
+    def __setitem__(self, idx, module):
+        key = list(self._modules.keys())[idx]
+        self.add_module(key, module)
+
+    def __delitem__(self, idx):
+        keys = list(self._modules.keys())
+        for k in (keys[idx] if isinstance(idx, slice) else [keys[idx]]):
+            del self._modules[k]; self.__dict__.pop(k, None)
+        if all(k.isdigit() for k in self._modules): self._renumber(list(self._modules.values()))
+
+    def __add__(self, other):
+        return Sequential(*self, *other)
 
     def __len__(self):
         return len(self._modules)

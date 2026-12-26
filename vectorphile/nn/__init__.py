@@ -12,7 +12,8 @@ from vectorphile.nn.layers import (Linear, FusedLinear, Conv1d, Conv2d, ConvTran
                                     UpsamplingNearest2d, UpsamplingBilinear2d,
                                     ConvTranspose3d,
                                     AdaptiveMaxPool1d, AdaptiveMaxPool3d)
-from vectorphile.core.tensor import Tensor as Parameter
+from vectorphile.nn.parameter import Parameter, Buffer, UninitializedParameter
+from vectorphile.nn import parameter
 from vectorphile.nn.activations import (
     ReLU, LeakyReLU, ELU, GELU, Sigmoid, Tanh, Softmax, LogSoftmax,
     SELU, SiLU, Mish, Hardswish, ReLU6, Identity,
@@ -224,3 +225,5 @@ __all__ = [
     'register_forward_hook', 'register_backward_hook',
     'FeatureExtractor', 'GradientRecorder',
 ]
+
+from vectorphile.nn import modules  # noqa: E402,F401  (torch.nn.modules.* paths)

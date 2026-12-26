@@ -19,6 +19,7 @@ class LRScheduler:
         self.optimizer, self.last_epoch, self.verbose = optimizer, last_epoch, verbose
         for g in optimizer.param_groups: g.setdefault('initial_lr', g['lr'])
         self.base_lrs = [g['initial_lr'] for g in optimizer.param_groups]
+        self._step_count = -1   # the first step below sets the starting rate; calls after it are counted
         self.step()
 
     def factor(self, t: int) -> float: raise NotImplementedError
@@ -28,12 +29,19 @@ class LRScheduler:
     _last_lr = property(get_last_lr)
 
     def step(self, epoch: int = None):
+        self._step_count = getattr(self, '_step_count', -1) + 1
         self.last_epoch = self.last_epoch + 1 if epoch is None else epoch; lrs = self.get_lr()
         for g, lr in zip(self.optimizer.param_groups, lrs): g['lr'] = lr
         if self.verbose: print(f'{type(self).__name__}: epoch {self.last_epoch}, learning rate {lrs[0]:.6g}')
 
-    def state_dict(self) -> dict: return {k: v for k, v in self.__dict__.items() if k != 'optimizer' and not callable(v)}
-    def load_state_dict(self, d: dict): self.__dict__.update(d)
+    def state_dict(self) -> dict:
+        d = {k: v for k, v in self.__dict__.items() if k != 'optimizer' and not callable(v)}
+        d['step_count'] = self._step_count
+        return d
+
+    def load_state_dict(self, d: dict):
+        d = dict(d); n = d.pop('step_count', None); self.__dict__.update(d)
+        if n is not None: self._step_count = n
 
 
 _LRScheduler = LRScheduler

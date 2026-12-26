@@ -57,6 +57,11 @@ Homepage = "https://github.com/vectorphile/vectorphile"
 [tool.setuptools.packages.find]
 exclude = ["tests*", "examples*", "docs*", "csrc*"]
 
+[tool.setuptools.package-data]
+# compiled native modules and the bundled toy datasets travel with the package
+"vectorphile._core" = ["*.pyd", "*.so", "*.ptx"]
+"vectorphile.ml" = ["_datasets/*.csv", "_datasets/*.csv.gz", "_datasets/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]

@@ -7,7 +7,19 @@ from vectorphile._core.ndarray import NDArray, array
 from vectorphile.core.tensor import Tensor
 
 
+class _Handle:
+    """What register_*_hook returns: remove() detaches the hook; usable as a context manager."""
+    def __init__(self, table, key): self._table, self.id = table, key
+    def remove(self): self._table.pop(self.id, None)
+    def __enter__(self): return self
+    def __exit__(self, *exc): self.remove()
+
+
 class Module:
+    call_super_init = False
+    dump_patches = False
+    T_destination = dict
+
     def __init__(self):
         self._parameters: OrderedDict = OrderedDict()
         self._modules: OrderedDict = OrderedDict()
@@ -15,7 +27,9 @@ class Module:
         self.training: bool = True
 
     def __setattr__(self, name: str, value):
-        if isinstance(value, Tensor) and (value.requires_grad or name in self.__dict__.get('_parameters', ())):
+        if isinstance(value, Tensor) and type(value).__name__ == 'Buffer':
+            self._buffers[name] = value
+        elif isinstance(value, Tensor) and (value.requires_grad or type(value).__name__ == 'Parameter' or name in self.__dict__.get('_parameters', ())):
             self._parameters[name] = value
         elif isinstance(value, Module):
             self._modules[name] = value
@@ -24,25 +38,26 @@ class Module:
             if name in self._buffers: self._buffers[name] = value
         super().__setattr__(name, value)
 
-    def parameters(self) -> Iterator:
-        for _, p in self.named_parameters(): yield p
+    def parameters(self, recurse=True) -> Iterator:
+        for _, p in self.named_parameters(recurse=recurse): yield p
 
-    def _named(self, table, prefix, seen):
-        """The entries of the table of this module and of all modules in it, each object once."""
+    def _named(self, table, prefix, seen, recurse=True, dedup=True):
+        """The entries of the table of this module and, with recurse, of all modules in it, each object once."""
         for name, p in getattr(self, table).items():
-            if p is not None and id(p) not in seen:
+            if p is not None and (not dedup or id(p) not in seen):
                 seen.add(id(p)); yield (f'{prefix}.{name}' if prefix else name), p
-        for name, m in self._modules.items():
-            if m is not None: yield from m._named(table, f'{prefix}.{name}' if prefix else name, seen)
+        if recurse:
+            for name, m in self._modules.items():
+                if m is not None: yield from m._named(table, f'{prefix}.{name}' if prefix else name, seen, True, dedup)
 
-    def named_parameters(self, prefix='') -> Iterator[Tuple[str, Any]]:
-        yield from self._named('_parameters', prefix, set())
+    def named_parameters(self, prefix='', recurse=True, remove_duplicate=True) -> Iterator[Tuple[str, Any]]:
+        yield from self._named('_parameters', prefix, set(), recurse, remove_duplicate)
 
-    def buffers(self) -> Iterator:
-        for _, b in self.named_buffers(): yield b
+    def buffers(self, recurse=True) -> Iterator:
+        for _, b in self.named_buffers(recurse=recurse): yield b
 
-    def named_buffers(self, prefix='') -> Iterator[Tuple[str, Any]]:
-        yield from self._named('_buffers', prefix, set())
+    def named_buffers(self, prefix='', recurse=True, remove_duplicate=True) -> Iterator[Tuple[str, Any]]:
+        yield from self._named('_buffers', prefix, set(), recurse, remove_duplicate)
 
     def children(self) -> Iterator['Module']:
         yield from self._modules.values()
@@ -74,7 +89,8 @@ class Module:
 
     def load_state_dict(self, state_dict: dict, strict=True):
         """Copy the values into the parameters and buffers. Arrays, tensors and nested lists are accepted."""
-        own = dict(self._entries()); missing = [k for k in own if k not in state_dict]; unexpected = [k for k in state_dict if k not in own]
+        own = dict(self._entries()); unexpected = [k for k in state_dict if k not in own]
+        missing = [k for k in own if k not in state_dict and not k.endswith('num_batches_tracked')]   # older BatchNorm checkpoints lack it, as torch allows
         if strict and unexpected: raise KeyError(f'Unexpected key "{unexpected[0]}" in state_dict')
         if strict and missing: raise KeyError(f'Missing key "{missing[0]}" in state_dict')
         new = {}
@@ -82,7 +98,7 @@ class Module:
             if k not in own: continue
             d = own[k]._data if isinstance(own[k], Tensor) else own[k]; v = v._data if isinstance(v, Tensor) else v
             if hasattr(v, '_ensure_cpu'): v = v._ensure_cpu()
-            if not isinstance(v, NDArray): v = array(v.tolist() if hasattr(v, 'tolist') else v, dtype=str(d.dtype))
+            if not isinstance(v, NDArray): v = array(v, dtype=str(d.dtype))
             if v.size != d.size or (v.ndim == d.ndim and v.shape != d.shape): raise ValueError(f'"{k}" has the shape {v.shape}, the model expects {tuple(d.shape)}')
             new[k] = v.astype(str(d.dtype)).reshape(tuple(d.shape)).copy()
         for k, v in new.items():                                # only after every value has been checked
@@ -100,57 +116,140 @@ class Module:
     def eval(self) -> 'Module':
         return self.train(False)
 
-    def zero_grad(self):
+    def zero_grad(self, set_to_none: bool = True):
         for p in self.parameters():
-            p.grad = None
+            if set_to_none or p.grad is None: p.grad = None
+            else: p.grad = p.grad * 0.0
 
     def forward(self, *args, **kwargs):
         raise NotImplementedError
 
-    def register_forward_hook(self, hook):
-        """Register a hook called after forward(). Returns a handle with .remove()."""
-        if not hasattr(self, '_forward_hooks'):
-            self._forward_hooks = {}
-        h_id = id(hook)
-        self._forward_hooks[h_id] = hook
-        class _Handle:
-            def __init__(self, hooks, key):
-                self._hooks = hooks; self._key = key
-            def remove(self):
-                self._hooks.pop(self._key, None)
-        return _Handle(self._forward_hooks, h_id)
+    # ---------------------------------------------------------------- hooks
 
-    def register_backward_hook(self, hook):
-        """Register a hook called after backward(). Returns a handle with .remove()."""
-        if not hasattr(self, '_backward_hooks'):
-            self._backward_hooks = {}
-        h_id = id(hook)
-        self._backward_hooks[h_id] = hook
-        class _Handle:
-            def __init__(self, hooks, key):
-                self._hooks = hooks; self._key = key
-            def remove(self):
-                self._hooks.pop(self._key, None)
-        return _Handle(self._backward_hooks, h_id)
+    def _hook_table(self, name):
+        t = self.__dict__.get(name)
+        if t is None: t = OrderedDict(); object.__setattr__(self, name, t)
+        return t
+
+    def _add_hook(self, table, hook, prepend=False, **flags):
+        t = self._hook_table(table); key = object()
+        t[key] = (hook, flags)
+        if prepend: t.move_to_end(key, last=False)
+        return _Handle(t, key)
+
+    def register_forward_pre_hook(self, hook, *, prepend=False, with_kwargs=False):
+        """hook(module, args) -> None or new args (hook(module, args, kwargs) -> None or (args, kwargs) with with_kwargs)."""
+        return self._add_hook('_forward_pre_hooks', hook, prepend, with_kwargs=with_kwargs)
+
+    def register_forward_hook(self, hook, *, prepend=False, with_kwargs=False, always_call=False):
+        """hook(module, args, output) -> None or a replacement output (hook(module, args, kwargs, output) with with_kwargs)."""
+        return self._add_hook('_forward_hooks', hook, prepend, with_kwargs=with_kwargs)
+
+    def register_full_backward_hook(self, hook, prepend=False):
+        """hook(module, grad_input, grad_output) is called when the gradient of the output is known. grad_input holds
+        the gradients of the tensor inputs that need one, when they are known by then, else None."""
+        return self._add_hook('_module_backward_hooks', hook, prepend)
+
+    register_backward_hook = register_full_backward_hook
+
+    def register_full_backward_pre_hook(self, hook, prepend=False):
+        """hook(module, grad_output) -> None or a replacement grad_output, called before the gradient flows into the module."""
+        return self._add_hook('_module_backward_pre_hooks', hook, prepend)
+
+    def register_state_dict_pre_hook(self, hook): return self._add_hook('_state_dict_pre_hooks', hook)
+    def register_state_dict_post_hook(self, hook): return self._add_hook('_state_dict_hooks', hook)
+    def _register_state_dict_hook(self, hook): return self._add_hook('_state_dict_hooks', hook)
+    def register_load_state_dict_pre_hook(self, hook): return self._add_hook('_load_state_dict_pre_hooks', hook)
+    def register_load_state_dict_post_hook(self, hook): return self._add_hook('_load_state_dict_post_hooks', hook)
 
     def __call__(self, *args, **kwargs):
+        d = self.__dict__
+        pre = d.get('_forward_pre_hooks')
+        if pre:
+            for hook, fl in list(pre.values()):
+                if fl.get('with_kwargs'):
+                    r = hook(self, args, kwargs)
+                    if r is not None: args, kwargs = r
+                else:
+                    r = hook(self, args)
+                    if r is not None: args = r if isinstance(r, tuple) else (r,)
         result = self.forward(*args, **kwargs)
-        if hasattr(self, '_forward_hooks') and self._forward_hooks:
-            for hook in list(self._forward_hooks.values()):
-                hook_out = hook(self, args, result)
-                if hook_out is not None: result = hook_out
+        post = d.get('_forward_hooks')
+        if post:
+            for hook, fl in list(post.values()):
+                r = hook(self, args, kwargs, result) if fl.get('with_kwargs') else hook(self, args, result)
+                if r is not None: result = r
+        if (d.get('_module_backward_hooks') or d.get('_module_backward_pre_hooks')) and isinstance(result, Tensor) and result.requires_grad:
+            self._attach_backward_hooks(args, result)
         return result
 
-    def __repr__(self):
-        lines = [self.__class__.__name__ + '(']
-        for name, m in self._modules.items():
-            mod_str = repr(m)
-            mod_str = '  ' + mod_str.replace('\n', '\n  ')
-            lines.append(f'  ({name}): {mod_str}')
-        lines.append(')')
-        return '\n'.join(lines)
+    def _attach_backward_hooks(self, args, out):
+        ins = [a for a in args if isinstance(a, Tensor) and a.requires_grad]
+        def on_grad(g):
+            for hook, _ in list(self.__dict__.get('_module_backward_pre_hooks', {}).values()):
+                r = hook(self, (g,))
+                if r is not None: g = r[0] if isinstance(r, tuple) else r
+            for hook, _ in list(self.__dict__.get('_module_backward_hooks', {}).values()):
+                hook(self, tuple(getattr(a, 'grad', None) for a in ins) or (None,), (g,))
+            return g
+        out.register_hook(on_grad)
 
-    def register_buffer(self, name: str, tensor):
+    # ---------------------------------------------------------------- registration and lookup
+
+    def add_module(self, name, module):
+        if module is not None and not isinstance(module, Module): raise TypeError(f'{type(module).__name__} is not a Module subclass')
+        if not isinstance(name, str) or '.' in name or name == '': raise KeyError(f'module name can\'t contain ".", got: {name}')
+        self._modules[name] = module; object.__setattr__(self, name, module)
+
+    register_module = add_module
+
+    def register_parameter(self, name, param):
+        if '.' in name or name == '': raise KeyError(f'parameter name can\'t contain ".", got: {name}')
+        if param is not None and not isinstance(param, Tensor): raise TypeError(f'cannot assign {type(param).__name__} as parameter {name!r}')
+        self._parameters[name] = param; object.__setattr__(self, name, param)
+
+    def get_submodule(self, target=''):
+        m = self
+        for part in target.split('.') if target else ():
+            if part not in m._modules: raise AttributeError(f'{type(m).__name__} has no attribute `{part}`')
+            m = m._modules[part]
+        return m
+
+    def set_submodule(self, target, module, strict=False):
+        parent, _, name = target.rpartition('.')
+        self.get_submodule(parent).add_module(name, module)
+
+    def get_parameter(self, target):
+        mod, _, name = target.rpartition('.'); m = self.get_submodule(mod)
+        if name not in m._parameters: raise AttributeError(f'{type(m).__name__} has no parameter `{name}`')
+        return m._parameters[name]
+
+    def get_buffer(self, target):
+        mod, _, name = target.rpartition('.'); m = self.get_submodule(mod)
+        if name not in m._buffers: raise AttributeError(f'{type(m).__name__} has no buffer `{name}`')
+        return m._buffers[name]
+
+    def get_extra_state(self): raise RuntimeError('Reached a code path in Module.get_extra_state() that should never be called.')
+    def set_extra_state(self, state): raise RuntimeError('Reached a code path in Module.set_extra_state() that should never be called.')
+
+    def __delattr__(self, name):
+        for t in ('_parameters', '_buffers', '_modules'):
+            table = self.__dict__.get(t)
+            if table is not None and name in table:
+                del table[name]
+                self.__dict__.pop(name, None); return
+        object.__delattr__(self, name)
+
+    def extra_repr(self): return ''
+
+    def __repr__(self):
+        extra = self.extra_repr(); kids = [f'({k}): ' + repr(m).replace('\n', '\n  ') for k, m in self._modules.items()]
+        if not kids: return f'{type(self).__name__}({extra})'
+        lines = ([extra] if extra else []) + kids
+        return f'{type(self).__name__}(\n  ' + '\n  '.join(lines) + '\n)'
+
+    def register_buffer(self, name: str, tensor, persistent=True):
+        if isinstance(tensor, NDArray): tensor = Tensor(tensor)          # buffers are tensors without gradients, as in torch
         self._buffers[name] = tensor
         object.__setattr__(self, name, tensor)
 
@@ -187,26 +286,32 @@ class Module:
         """Move all parameters to CUDA device."""
         return self.to(device='cuda')
 
-    def to(self, device=None, dtype=None) -> 'Module':
-        """Move and/or cast all parameters to device/dtype.
-
-        Args:
-            device: 'cpu' or 'cuda' (string). Device moves are recorded but not
-                    physically performed in pure-VP mode.
-            dtype: target dtype string, e.g. 'float16', 'bfloat16', 'float32'.
-        """
+    def to(self, *args, **kwargs) -> 'Module':
+        """to(device), to(dtype), to(device, dtype), to(tensor) or keywords device=, dtype=, non_blocking=, memory_format=."""
+        device, dtype = kwargs.pop('device', None), kwargs.pop('dtype', None)
+        for a in args:
+            if isinstance(a, Tensor): device, dtype = a.device, a.dtype
+            elif isinstance(a, str) and (a.split(':')[0] in ('cpu', 'cuda', 'mps', 'meta', 'gpu', 'xpu')): device = a
+            elif a is not None and type(a).__name__ == 'device': device = str(a)
+            elif a is not None and not isinstance(a, bool): dtype = a
         if dtype is not None:
-            dtype_str = str(dtype) if not isinstance(dtype, str) else dtype
-            self._cast_params(dtype_str)
+            dt = str(dtype).replace('vectorphile.', '').replace('torch.', '')
+            if 'float' in dt or 'bfloat' in dt: self._cast_params(dt)
         if device is not None:
-            dev_str = str(device) if not isinstance(device, str) else device
-            self._device = dev_str
+            dev_str = str(device); self._device = dev_str
             for p in self.parameters():
-                try:
-                    p.device = dev_str
-                except Exception:
-                    pass
+                try: p.device = dev_str
+                except Exception: pass
         return self
+
+    def type(self, dst_type): return self.to(dtype=dst_type)
+    def bfloat16(self) -> 'Module': return self._cast_params('bfloat16')
+    def share_memory(self) -> 'Module': return self
+    def to_empty(self, *, device=None, recurse=True) -> 'Module': return self.to(device) if device is not None else self
+    def compile(self, *args, **kwargs): return None
+    def ipu(self, device=None): return self
+    def xpu(self, device=None): return self
+    def mtia(self, device=None): return self
 
     def requires_grad_(self, requires_grad: bool = True) -> 'Module':
         for p in self.parameters():

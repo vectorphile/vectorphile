@@ -1,4 +1,5 @@
 """CatBoost-style gradient boosting with categorical support — pure Python."""
+from vectorphile.ml._base import BaseEstimator
 import math
 import random as _random
 from typing import Optional, List
@@ -31,7 +32,7 @@ def _target_encode(col, y, prior_mean, alpha=10.0):
     return result
 
 
-class _CatTree:
+class _CatTree(BaseEstimator):
     def __init__(self, max_depth=6, min_data_in_leaf=1):
         self.max_depth = max_depth
         self.min_data_in_leaf = min_data_in_leaf
@@ -128,6 +129,7 @@ def _prepare_X(X, cat_features=None, y=None):
     cat_features = cat_features or []
     result = []
     if y is not None:
+        y = list(y.tolist() if hasattr(y, "tolist") else y)
         prior = sum(float(v) for v in y) / len(y) if y else 0.0
     else:
         prior = 0.0
@@ -150,7 +152,7 @@ def _prepare_X(X, cat_features=None, y=None):
     return result
 
 
-class CatBoostRegressor:
+class CatBoostRegressor(BaseEstimator):
     def __init__(self, n_estimators=100, learning_rate=0.1, depth=6,
                  l2_leaf_reg=3.0, subsample=1.0, random_state=None,
                  cat_features=None, verbose=0):
@@ -211,7 +213,7 @@ class CatBoostRegressor:
         return float(1 - ss_res / (ss_tot + 1e-12))
 
 
-class CatBoostClassifier:
+class CatBoostClassifier(BaseEstimator):
     def __init__(self, n_estimators=100, learning_rate=0.1, depth=6,
                  l2_leaf_reg=3.0, subsample=1.0, random_state=None,
                  cat_features=None, verbose=0):
@@ -283,7 +285,7 @@ class CatBoostClassifier:
         return sum(a == b for a, b in zip(preds, y)) / len(y)
 
 
-class CatBoostRanker:
+class CatBoostRanker(BaseEstimator):
     def __init__(self, n_estimators=100, learning_rate=0.1, depth=6,
                  random_state=None, cat_features=None):
         self.n_estimators = n_estimators

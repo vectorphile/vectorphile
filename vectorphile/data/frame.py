@@ -368,6 +368,11 @@ class DataFrame:
         except ImportError:
             return result
 
+    def to_pandas(self):
+        """The same table as a pandas DataFrame (pandas must be installed)."""
+        import pandas as _pd
+        return _pd.DataFrame({c: self._cols[c] for c in self._columns}, columns=list(self._columns), index=list(self._index))
+
     def to_dict(self, orient='dict'):
         if orient in ('dict', 'list'):
             return {col: self._cols[col][:] for col in self._columns}

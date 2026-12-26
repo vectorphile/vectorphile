@@ -80,6 +80,32 @@ def _shape(x):
 # ── Device management ─────────────────────────────────────────────────────────
 
 def is_available() -> bool:
+    """True when tensors can actually compute on a CUDA GPU: a driver with a device *and* vectorphile's GPU backend loaded.
+    (A driver alone is not enough - without the backend, .to('cuda') keeps tensors on the CPU.)"""
+    if not _CUDA_AVAILABLE:
+        return False
+    try:
+        from vectorphile import gpu
+        return bool(gpu.AVAILABLE)
+    except Exception:
+        return False
+
+
+def is_bf16_supported(including_emulation: bool = True) -> bool:
+    return is_available()
+
+
+def manual_seed(seed: int) -> None:
+    """Seeds the library-wide generator (GPU work draws from the same one)."""
+    import vectorphile
+    vectorphile.manual_seed(seed)
+
+
+manual_seed_all = manual_seed
+
+
+def driver_available() -> bool:
+    """A CUDA driver reports at least one device (whether or not vectorphile's GPU backend is built)."""
     return _CUDA_AVAILABLE
 
 

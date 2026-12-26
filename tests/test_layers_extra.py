@@ -10,15 +10,15 @@ from tests.test_layers_autograd import check_module, T
 def test_transformer_wrappers():
     enc_layer = nn.TransformerEncoderLayer(8, 2, 16, batch_first=True)
     ps = list(enc_layer.parameters())
-    assert len(ps) == len({id(p) for p in ps}) == 14          # no parameter registered twice
+    assert len(ps) == len({id(p) for p in ps}) == 12          # no parameter registered twice; as many as torch
     enc_layer.eval()
     check_module(enc_layer, T(2, 4, 8))
     enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(8, 2, 16, batch_first=True), 2)
-    assert len(list(enc.parameters())) == 28
+    assert len(list(enc.parameters())) == 24
     enc.eval()
     check_module(enc, T(2, 4, 8))
     dec = nn.TransformerDecoder(nn.TransformerDecoderLayer(8, 2, 16, batch_first=True), 2)
-    assert len(list(dec.parameters())) == 44
+    assert len(list(dec.parameters())) == 36
     dec.eval()
     mem = Tensor(np.random.randn(2, 3, 8))
     causal = np.triu(np.ones((4, 4), dtype=bool), 1)

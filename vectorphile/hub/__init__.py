@@ -247,3 +247,66 @@ def model_card(model: Any, name: str = '', description: str = '',
         for k, v in metrics.items():
             lines.append(f"- {k}: {v}")
     return '\n'.join(lines)
+
+
+# ── torch.hub API: downloads into the same cache PyTorch uses ($TORCH_HOME/hub), so either library reuses the other's files
+
+_hub_dir_override = None
+
+
+def get_dir() -> str:
+    """The hub cache: set_dir(), else $TORCH_HOME/hub, else $XDG_CACHE_HOME/torch/hub, else ~/.cache/torch/hub."""
+    if _hub_dir_override: return _hub_dir_override
+    home = os.environ.get('TORCH_HOME') or os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache'), 'torch')
+    return os.path.join(home, 'hub')
+
+
+def set_dir(d) -> None:
+    global _hub_dir_override
+    _hub_dir_override = os.path.expanduser(os.fspath(d))
+
+
+def download_url_to_file(url: str, dst: str, hash_prefix: Optional[str] = None, progress: bool = True) -> None:
+    """Download url to dst through a temporary file; with hash_prefix, the SHA-256 of the file must start with it."""
+    import shutil
+    import sys
+    import tempfile
+    import urllib.request
+    dst = os.path.expanduser(os.fspath(dst)); os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
+    req = urllib.request.Request(url, headers={'User-Agent': 'vectorphile'})
+    h = hashlib.sha256() if hash_prefix else None
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst) or '.', suffix='.partial')
+    try:
+        with os.fdopen(fd, 'wb') as out, urllib.request.urlopen(req, timeout=60) as r:
+            total = int(r.headers.get('Content-Length') or 0); done = 0; last = -1
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk: break
+                out.write(chunk); done += len(chunk)
+                if h: h.update(chunk)
+                if progress and total:
+                    pct = int(100 * done / total)
+                    if pct != last and pct % 10 == 0: sys.stderr.write(f'\rDownloading {os.path.basename(dst)}: {pct}%'); last = pct
+        if progress and total: sys.stderr.write('\n')
+        if h and not h.hexdigest().startswith(hash_prefix):
+            raise RuntimeError(f'invalid hash value (expected "{hash_prefix}", got "{h.hexdigest()}")')
+        shutil.move(tmp, dst)
+    finally:
+        if os.path.exists(tmp): os.remove(tmp)
+
+
+def load_state_dict_from_url(url: str, model_dir: Optional[str] = None, map_location=None, progress: bool = True, check_hash: bool = False,
+                             file_name: Optional[str] = None, weights_only: bool = True) -> Dict:
+    """The checkpoint at url as vectorphile tensors, downloaded once into model_dir (get_dir()/checkpoints). With check_hash,
+    the file name's -<sha256 prefix> part is checked, as torch.hub does."""
+    import re
+    from urllib.parse import urlparse
+    from vectorphile.serialization import load
+    model_dir = model_dir or os.path.join(get_dir(), 'checkpoints')
+    os.makedirs(model_dir, exist_ok=True)
+    fname = file_name or os.path.basename(urlparse(url).path)
+    cached = os.path.join(model_dir, fname)
+    if not os.path.exists(cached):
+        m = re.search(r'-([a-f0-9]*)\.', fname) if check_hash else None
+        download_url_to_file(url, cached, m.group(1) if m else None, progress)
+    return load(cached, map_location=map_location, weights_only=weights_only)

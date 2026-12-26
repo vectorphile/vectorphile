@@ -90,3 +90,25 @@ echo "Compiling ${SRCDIR}/vp_core.c -> ${OUTPUT}"
 
 echo "Build exit code: $?"
 echo "Output: $OUTPUT"
+
+# Native decision trees (vectorphile.ml.tree)
+cc -O3 -fPIC -shared -I"$PYINC" "${OUTDIR}/csrc/vp_tree.c" -o "${OUTDIR}/_vp_tree${EXT_SUFFIX}" -lm
+echo "vp_tree exit code: $?"
+
+# Native solvers: logistic regression (L-BFGS), SVM (SMO)
+cc -O3 -fPIC -shared -I"$PYINC" "${OUTDIR}/csrc/vp_ml.c" -o "${OUTDIR}/_vp_ml${EXT_SUFFIX}" -lm
+echo "vp_ml exit code: $?"
+
+cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_hgb.c" -o "${OUTDIR}/_vp_hgb${EXT_SUFFIX}" -lm
+echo "vp_hgb exit code: $?"
+
+cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_kern.c" -o "${OUTDIR}/_vp_kern${EXT_SUFFIX}" -lm
+echo "vp_kern exit code: $?"
+cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_lin.c" -o "${OUTDIR}/_vp_lin${EXT_SUFFIX}" -lm
+echo "vp_lin exit code: $?"
+cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_clu.c" -o "${OUTDIR}/_vp_clu${EXT_SUFFIX}" -lm
+echo "vp_clu exit code: $?"
+cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_nn.c" -o "${OUTDIR}/_vp_nn${EXT_SUFFIX}" -lm
+echo "vp_nn exit code: $?"
+cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_prep.c" -o "${OUTDIR}/_vp_prep${EXT_SUFFIX}" -lm
+echo "vp_prep exit code: $?"

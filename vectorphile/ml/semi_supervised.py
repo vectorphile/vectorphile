@@ -1,4 +1,5 @@
 """Semi-supervised learning — pure Python, no third-party dependencies."""
+from vectorphile.ml._base import BaseEstimator
 import math
 import random as _random
 from typing import List, Optional, Union
@@ -14,7 +15,7 @@ def _rbf_weight(dist_sq, gamma):
 
 # ── Label Propagation ─────────────────────────────────────────────────────────
 
-class LabelPropagation:
+class LabelPropagation(BaseEstimator):
     """Label Propagation using an RBF affinity graph.
 
     Unlabeled samples receive soft labels by propagating information from
@@ -121,7 +122,7 @@ class LabelPropagation:
 
 # ── Label Spreading ───────────────────────────────────────────────────────────
 
-class LabelSpreading:
+class LabelSpreading(BaseEstimator):
     """Label Spreading — softer variant of Label Propagation.
 
     Uses a regularized update: F = alpha * T @ F + (1 - alpha) * Y,
@@ -216,7 +217,7 @@ class LabelSpreading:
 
 # ── Self-Training ─────────────────────────────────────────────────────────────
 
-class SelfTrainingClassifier:
+class SelfTrainingClassifier(BaseEstimator):
     """Self-training wrapper: iteratively adds confident unlabeled predictions.
 
     Wraps any classifier with a `predict_proba` method.  At each iteration,
@@ -315,7 +316,7 @@ class SelfTrainingClassifier:
 
 # ── Co-Training ───────────────────────────────────────────────────────────────
 
-class CoTraining:
+class CoTraining(BaseEstimator):
     """Co-training with two views (feature splits).
 
     Two classifiers are trained on different feature views.  Each teaches

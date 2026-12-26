@@ -627,3 +627,12 @@ __all__ = [
     'RandomClassificationDataset', 'RandomImageDataset',
     'random_split',
 ]
+
+
+# scikit-learn style loaders and generators (load_iris, fetch_openml, make_classification, ...) live in
+# vectorphile.ml.datasets; they are reachable here too, so vectorphile.datasets offers both kinds.
+def __getattr__(name):
+    from vectorphile.ml import datasets as _ml_datasets
+    if name in _ml_datasets.__all__:
+        return getattr(_ml_datasets, name)
+    raise AttributeError(f"module 'vectorphile.data.datasets' has no attribute {name!r}")

@@ -120,40 +120,40 @@ class _Conv(_WithBias):
 class Conv1d(_Conv):
     _n = 1
 
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, bias=True, groups=1, dilation=1, padding_mode='zeros'):
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True, padding_mode='zeros', device=None, dtype=None):
         super().__init__(); self._setup(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, padding_mode)
 
 
 class Conv2d(_Conv):
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, bias=True, groups=1, dilation=1, padding_mode='zeros'):
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True, padding_mode='zeros', device=None, dtype=None):
         super().__init__(); self._setup(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, padding_mode)
 
 
 class Conv3d(_Conv):
     _n = 3
 
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True, padding_mode='zeros'):
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True, padding_mode='zeros', device=None, dtype=None):
         super().__init__(); self._setup(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, padding_mode)
 
 
 class ConvTranspose1d(_Conv):
     _n = 1; _transposed = True
 
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0, bias=True, dilation=1, groups=1):
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0, groups=1, bias=True, dilation=1, padding_mode='zeros', device=None, dtype=None):
         super().__init__(); self._setup(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, output_padding=output_padding)
 
 
 class ConvTranspose2d(_Conv):
     _transposed = True
 
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0, bias=True, groups=1, dilation=1):
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0, groups=1, bias=True, dilation=1, padding_mode='zeros', device=None, dtype=None):
         super().__init__(); self._setup(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, output_padding=output_padding)
 
 
 class ConvTranspose3d(_Conv):
     _n = 3; _transposed = True
 
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0, groups=1, bias=True, dilation=1):
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0, groups=1, bias=True, dilation=1, padding_mode='zeros', device=None, dtype=None):
         super().__init__(); self._setup(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, output_padding=output_padding)
 
 
@@ -177,7 +177,7 @@ class _BatchNorm(_WithBias):
         m = self.momentum; track = self.running_mean is not None
         if self.training and track:
             self.num_batches_tracked += 1
-            if m is None: m = 1.0 / float(self.num_batches_tracked.to_flat_list()[0])
+            if m is None: m = 1.0 / float(self.num_batches_tracked.item())
         return F.batch_norm(x, self.running_mean, self.running_var, self.weight, self.bias, self.training or not track, m, self.eps)
 
     def extra_repr(self): return f'{self.num_features}, eps={self.eps}, momentum={self.momentum}, affine={self.affine}'

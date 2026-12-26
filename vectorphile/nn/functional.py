@@ -860,16 +860,40 @@ def _cubic(t):
             ((a + 2) * (1 - t) - (a + 3)) * (1 - t) * (1 - t) + 1, ((a * (2 - t) - 5 * a) * (2 - t) + 8 * a) * (2 - t) - 4 * a]
 
 
-def interpolate(x: Tensor, size=None, scale_factor=None, mode='nearest', align_corners=False) -> Tensor:
-    """Resize the axes after (N, C): nearest, nearest-exact, linear / bilinear / trilinear, bicubic or area."""
-    n = x.ndim - 2; ins = tuple(x.shape[2:])
+def _aa_taps(L, O, scale, cubic):
+    """Antialiased resampling (torch's antialias=True, the filters PIL uses): for each output position, the input positions
+    and normalised weights of a triangle (bilinear) or Keys a=-0.5 (bicubic) filter stretched by the downscaling factor."""
+    def tri(v): v = abs(v); return 1.0 - v if v < 1.0 else 0.0
+    def cub(v):
+        a = -0.5; v = abs(v)
+        if v < 1.0: return ((a + 2.0) * v - (a + 3.0)) * v * v + 1
+        if v < 2.0: return (((v - 5) * v + 8) * v - 4) * a
+        return 0.0
+    f, support = (cub, 2.0) if cubic else (tri, 1.0)
+    ss = max(scale, 1.0); sup = support * ss; rows = []
+    for o in range(O):
+        c = scale * (o + 0.5); lo = max(int(c - sup + 0.5), 0); hi = min(int(c + sup + 0.5), L)
+        w = [f((j + lo - c + 0.5) / ss) for j in range(hi - lo)]; t = sum(w) or 1.0
+        rows.append((lo, [v / t for v in w]))
+    K = max(len(w) for _, w in rows)
+    idx = [[min(lo + k, L - 1) for lo, _ in rows] for k in range(K)]
+    wts = [[w[k] if k < len(w) else 0.0 for _, w in rows] for k in range(K)]
+    return idx, wts
+
+
+def interpolate(x: Tensor, size=None, scale_factor=None, mode='nearest', align_corners=None, recompute_scale_factor=None, antialias=False) -> Tensor:
+    """Resize the axes after (N, C): nearest, nearest-exact, linear / bilinear / trilinear, bicubic or area, as torch does;
+    antialias=True filters when shrinking (bilinear and bicubic)."""
+    n = x.ndim - 2; ins = tuple(x.shape[2:]); align_corners = bool(align_corners)
     if (size is None) == (scale_factor is None): raise ValueError("interpolate: give either size or scale_factor")
     if size is not None: outs = _tup(size, n); scale = [o / i for i, o in zip(ins, outs)]
     else:
         scale = [float(v) for v in scale_factor] if isinstance(scale_factor, (tuple, list)) else [float(scale_factor)] * n
         outs = tuple(int(math.floor(i * s)) for i, s in zip(ins, scale))
+        if recompute_scale_factor: scale = [o / i for i, o in zip(ins, outs)]
     if mode == 'area': return _adaptive(x, outs, n, 'avg')
     if mode not in ('nearest', 'nearest-exact', 'linear', 'bilinear', 'trilinear', 'bicubic'): raise ValueError(f"interpolate: unknown mode {mode!r}")
+    if antialias and mode not in ('bilinear', 'bicubic'): raise ValueError('antialias works with bilinear and bicubic only')
     dt = _calc(x)[1]
     for i in range(n - 1, -1, -1):
         ax, L, O, s = 2 + i, ins[i], outs[i], scale[i]
@@ -878,10 +902,15 @@ def interpolate(x: Tensor, size=None, scale_factor=None, mode='nearest', align_c
             if L != O: x = x.index_select(ax, [min(int((o + half) / s), L - 1) for o in range(O)])
             continue
         if L == O and s == 1: continue
+        sh = (O,) + (1,) * (x.ndim - 1 - ax); y = None
+        if antialias and not align_corners:
+            idx, wts = _aa_taps(L, O, L / O if size is not None or recompute_scale_factor else 1.0 / s, mode == 'bicubic')
+            for ix, w in zip(idx, wts):
+                t = x.index_select(ax, ix) * wrap(array(w, dt).reshape(sh)); y = t if y is None else y + t
+            x = y; continue
         at = [o * (L - 1) / (O - 1) if O > 1 else 0.0 for o in range(O)] if align_corners else [(o + 0.5) / s - 0.5 for o in range(O)]
         if mode == 'bicubic': base = [math.floor(v) for v in at]; taps = list(zip(*[_cubic(v - b) for v, b in zip(at, base)])); first = -1
         else: at = [max(v, 0.0) for v in at]; base = [int(v) for v in at]; taps = [[1 - (v - b) for v, b in zip(at, base)], [v - b for v, b in zip(at, base)]]; first = 0
-        sh = (O,) + (1,) * (x.ndim - 1 - ax); y = None
         for k, w in enumerate(taps):
             t = x.index_select(ax, [min(max(b + first + k, 0), L - 1) for b in base]) * wrap(array(list(w), dt).reshape(sh)); y = t if y is None else y + t
         x = y

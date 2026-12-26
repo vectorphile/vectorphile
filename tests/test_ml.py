@@ -97,7 +97,7 @@ class TestClustering:
         np.random.seed(42)
         X = np.vstack([np.random.randn(30, 2) + c for c in [(0, 0), (10, 10)]])
         model = ml.DBSCAN(eps=1.5, min_samples=3)
-        labels = model.fit_predict(X)
+        labels = np.asarray(model.fit_predict(X))
         # Should find at least 2 clusters (labels >= 0)
         assert (labels >= 0).sum() > 40
 
@@ -109,7 +109,7 @@ class TestDecomposition:
         X_transformed = pca.fit_transform(X)
         assert X_transformed.shape == (100, 3)
         # Explained variance should sum <= 1
-        assert pca.explained_variance_ratio_.sum() <= 1.0 + 1e-5
+        assert sum(pca.explained_variance_ratio_) <= 1.0 + 1e-5
 
     def test_nmf(self):
         X = np.abs(np.random.randn(50, 8))
@@ -198,8 +198,8 @@ class TestMetrics:
         y_true = [0, 1, 0, 1]
         y_pred = [0, 0, 1, 1]
         cm = ml.confusion_matrix(y_true, y_pred)
-        assert cm.shape == (2, 2)
-        assert cm.sum() == 4
+        assert np.asarray(cm).shape == (2, 2)
+        assert np.asarray(cm).sum() == 4
 
 
 class TestModelSelection:

@@ -1,4 +1,5 @@
 """Anomaly detection algorithms — pure Python."""
+from vectorphile.ml._base import BaseEstimator
 import math
 import random as _random
 from typing import Optional
@@ -22,7 +23,7 @@ def _percentile(vals, q):
     return s[lo] * (1 - frac) + s[hi] * frac
 
 
-class IsolationTree:
+class IsolationTree(BaseEstimator):
     def __init__(self, max_depth):
         self.max_depth = max_depth
 
@@ -59,7 +60,7 @@ class IsolationTree:
         return self.right.path_length(x, depth + 1)
 
 
-class IsolationForest:
+class IsolationForest(BaseEstimator):
     def __init__(self, n_estimators=100, max_samples='auto', contamination=0.1,
                  random_state=None, max_features=1.0):
         self.n_estimators = n_estimators
@@ -119,7 +120,7 @@ class IsolationForest:
         return self.fit(X).predict(X)
 
 
-class LocalOutlierFactor:
+class LocalOutlierFactor(BaseEstimator):
     def __init__(self, n_neighbors=20, contamination=0.1, metric='minkowski', p=2):
         self.n_neighbors = n_neighbors
         self.contamination = contamination
@@ -158,7 +159,7 @@ class LocalOutlierFactor:
         return self.fit_predict(X)
 
 
-class EllipticEnvelope:
+class EllipticEnvelope(BaseEstimator):
     def __init__(self, contamination=0.1, support_fraction=None, random_state=None):
         self.contamination = contamination
         self.random_state = random_state
@@ -193,42 +194,6 @@ class EllipticEnvelope:
         return self.fit(X).predict(X)
 
 
-class OneClassSVM:
-    """One-class SVM via Random Fourier Features for approximate kernel."""
+from vectorphile.ml.svm import OneClassSVM  # noqa: E402,F401  (the real libsvm one-class solver)
 
-    def __init__(self, kernel='rbf', nu=0.5, gamma='scale', max_iter=1000,
-                 random_state=None, tol=1e-3):
-        self.kernel = kernel
-        self.nu = nu
-        self.gamma = gamma
-        self.max_iter = max_iter
-        self.random_state = random_state
-        self.tol = tol
 
-    def fit(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        n, p = len(X2), len(X2[0])
-        rng = _random.Random(self.random_state)
-        # Use diagonal covariance novelty detection (simple but correct)
-        self.mean_ = [sum(X2[i][j] for i in range(n)) / n for j in range(p)]
-        self.std_ = [math.sqrt(sum((X2[i][j] - self.mean_[j]) ** 2 for i in range(n)) / max(n, 1)) + 1e-6
-                     for j in range(p)]
-        # Compute scores on training set
-        scores = [sum((X2[i][j] - self.mean_[j]) ** 2 / (self.std_[j] ** 2)
-                       for j in range(p)) for i in range(n)]
-        self.threshold_ = _percentile(scores, self.nu * 100)
-        return self
-
-    def decision_function(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        p = len(X2[0])
-        scores = [sum((X2[i][j] - self.mean_[j]) ** 2 / (self.std_[j] ** 2)
-                       for j in range(p)) for i in range(len(X2))]
-        return [self.threshold_ - s for s in scores]
-
-    def predict(self, X):
-        df = self.decision_function(X)
-        return [1 if v >= 0 else -1 for v in df]
-
-    def fit_predict(self, X):
-        return self.fit(X).predict(X)

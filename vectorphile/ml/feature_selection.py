@@ -1,4 +1,5 @@
 """Feature selection — pure Python."""
+from vectorphile.ml._base import BaseEstimator
 import math
 import random as _random
 from typing import Optional, List
@@ -39,7 +40,7 @@ def _median(vals):
     return (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
-class VarianceThreshold:
+class VarianceThreshold(BaseEstimator):
     def __init__(self, threshold=0.0):
         self.threshold = threshold
 
@@ -184,7 +185,7 @@ def mutual_info_regression(X, y, n_neighbors=3, random_state=None):
     return [_mutual_info(_col(X2, j), y_bins) for j in range(p)]
 
 
-class SelectKBest:
+class SelectKBest(BaseEstimator):
     def __init__(self, score_func=f_classif, k=10):
         self.score_func = score_func
         self.k = k
@@ -213,7 +214,7 @@ class SelectKBest:
         return self._mask[:]
 
 
-class SelectFromModel:
+class SelectFromModel(BaseEstimator):
     def __init__(self, estimator, threshold=None, max_features=None, prefit=False):
         self.estimator = estimator
         self.threshold = threshold
@@ -253,7 +254,7 @@ class SelectFromModel:
         return self.fit(X, y).transform(X)
 
 
-class RFE:
+class RFE(BaseEstimator):
     def __init__(self, estimator, n_features_to_select=None, step=1):
         self.estimator = estimator
         self.n_features_to_select = n_features_to_select
@@ -301,7 +302,7 @@ class RFE:
         return self.fit(X, y).transform(X)
 
 
-class SelectPercentile:
+class SelectPercentile(BaseEstimator):
     def __init__(self, score_func=None, percentile=10):
         self.score_func = score_func or f_classif
         self.percentile = percentile
@@ -326,7 +327,7 @@ class SelectPercentile:
         return list(self.support_)
 
 
-class GenericUnivariateSelect:
+class GenericUnivariateSelect(BaseEstimator):
     def __init__(self, score_func=None, mode='percentile', param=1e-5):
         self.score_func = score_func or f_classif
         self.mode = mode
@@ -413,7 +414,7 @@ class SelectFwe(SelectPercentile):
         return self
 
 
-class RFECV:
+class RFECV(BaseEstimator):
     """Recursive Feature Elimination with Cross-Validation."""
     def __init__(self, estimator, step=1, cv=5, scoring=None, min_features_to_select=1):
         self.estimator = estimator

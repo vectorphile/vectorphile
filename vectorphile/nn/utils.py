@@ -19,34 +19,37 @@ def _nd(lst, shape=None):
     return r
 
 
-def clip_grad_norm_(parameters, max_norm: float, norm_type: float = 2.0) -> float:
+def clip_grad_norm_(parameters, max_norm: float, norm_type: float = 2.0, error_if_nonfinite=False, foreach=None) -> Tensor:
+    """Scales the gradients in place so their joint norm is at most max_norm; returns the norm before scaling."""
     if isinstance(parameters, Tensor):
         parameters = [parameters]
     params = [p for p in parameters if p.grad is not None]
     if not params:
-        return 0.0
+        return Tensor(_nd([0.0], ()))
+    norm_type = float(norm_type)
     if norm_type == float('inf'):
-        total_norm = max(max(abs(v) for v in _get_fl(p.grad._data)) for p in params)
+        total = max(float(p.grad._data.abs().max()) for p in params)
+    elif norm_type == 2.0:
+        total = _math_utils.sqrt(sum(float((p.grad._data * p.grad._data).sum()) for p in params))
     else:
-        total_norm = sum(sum(abs(v)**norm_type for v in _get_fl(p.grad._data)) for p in params) ** (1.0 / norm_type)
-    clip_coef = max_norm / (total_norm + 1e-6)
-    if clip_coef < 1:
+        total = sum(float((p.grad._data.abs() ** norm_type).sum()) for p in params) ** (1.0 / norm_type)
+    if error_if_nonfinite and not _math_utils.isfinite(total):
+        raise RuntimeError(f'The total norm of order {norm_type} for gradients is non-finite')
+    coef = float(max_norm) / (total + 1e-6)
+    if coef < 1:
         for p in params:
-            gf = _get_fl(p.grad._data)
-            gsh = p.grad._data.shape if hasattr(p.grad._data, 'shape') else (len(gf),)
-            new_g = [v * clip_coef for v in gf]
-            p.grad._data = _nd(new_g, gsh)
-    return float(total_norm)
+            p.grad._data = p.grad._data * coef
+    return Tensor(_nd([total], ()))
 
 
-def clip_grad_value_(parameters, clip_value: float) -> None:
+def clip_grad_value_(parameters, clip_value: float, foreach=None) -> None:
     if isinstance(parameters, Tensor):
         parameters = [parameters]
+    c = float(clip_value)
     for p in parameters:
         if p.grad is not None:
-            gf = _get_fl(p.grad._data)
-            gsh = p.grad._data.shape if hasattr(p.grad._data, 'shape') else (len(gf),)
-            p.grad._data = _nd([max(-clip_value, min(clip_value, v)) for v in gf], gsh)
+            g = p.grad._data
+            p.grad._data = g.clip(-c, c) if hasattr(g, 'clip') else _nd([max(-c, min(c, v)) for v in _get_fl(g)], g.shape)
 
 
 def parameters_to_vector(parameters) -> Tensor:
@@ -461,3 +464,18 @@ class GradNorm:
 
     def __repr__(self) -> str:
         return f"GradNorm(num_tasks={self.num_tasks}, alpha={self.alpha}, weights={[round(w,4) for w in self.weights]})"
+
+
+
+class parametrizations:
+    """torch.nn.utils.parametrizations: spectral_norm and weight_norm applied to a module's weight."""
+    spectral_norm = staticmethod(spectral_norm)
+    weight_norm = staticmethod(weight_norm)
+
+
+class rnn:
+    """torch.nn.utils.rnn: packing variable-length batches for recurrent layers."""
+    PackedSequence = PackedSequence
+    pack_padded_sequence = staticmethod(pack_padded_sequence)
+    pad_packed_sequence = staticmethod(pad_packed_sequence)
+    pad_sequence = staticmethod(pad_sequence)

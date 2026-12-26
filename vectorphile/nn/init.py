@@ -1,29 +1,10 @@
-"""Weight initialization functions — pure Python."""
+"""Weight initialization (torch.nn.init). Values come from the native generator (seeded by manual_seed) and are written
+into the tensor in place; every function returns the tensor."""
 from __future__ import annotations
 import math
 import random as _random
+from vectorphile._core.ndarray import NDArray, array as _array
 from vectorphile.core.tensor import Tensor
-
-
-def _randn_box_muller():
-    u1 = max(_random.random(), 1e-10); u2 = _random.random()
-    return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2)
-
-
-def _get_flat(d):
-    if hasattr(d, 'to_flat_list'): return d.to_flat_list()
-    if hasattr(d, 'tolist'): return d.tolist()
-    if isinstance(d, list): return d
-    return list(d)
-
-
-def _set_flat(d, vals):
-    """Set all elements of an NDArray-like from flat list."""
-    if hasattr(d, '_buf') and d._buf is not None:
-        for i, v in enumerate(vals): d._buf[i] = float(v)
-    elif hasattr(d, '__setitem__'):
-        flat = _get_flat(d)
-        for i, v in enumerate(vals): flat[i] = float(v)
 
 
 def _prod(shape):
@@ -32,214 +13,187 @@ def _prod(shape):
     return r
 
 
-def _calculate_fan(tensor: Tensor):
+def _fill(n, mode, a, b):
+    from vectorphile.nn.layers import _random as _r
+    return _r((n,), mode, a, b)
+
+
+def _put(tensor, nd):
+    """Write the float32 values nd (any shape with the same size) into tensor, keeping its dtype and device."""
+    d = tensor._data if isinstance(tensor, Tensor) else tensor
+    shape = tuple(d.shape); nd = nd.reshape(shape)
+    if str(d.dtype) != 'float32': nd = nd.astype(str(d.dtype))
+    if type(d) is NDArray: d[...] = nd
+    elif hasattr(type(d), 'from_nd'): tensor._data = type(d).from_nd(nd, d.device)
+    else: tensor._data = nd
+    return tensor
+
+
+def _calculate_fan(tensor):
     if tensor.ndim < 2:
-        raise ValueError("Fan calculation requires tensor with >= 2 dimensions")
-    fan_in = tensor.shape[1]; fan_out = tensor.shape[0]
-    if tensor.ndim > 2:
-        receptive = _prod(tensor.shape[2:])
-        fan_in *= receptive; fan_out *= receptive
-    return fan_in, fan_out
+        raise ValueError('Fan in and fan out can not be computed for tensor with fewer than 2 dimensions')
+    rf = _prod(tensor.shape[2:]) if tensor.ndim > 2 else 1
+    return tensor.shape[1] * rf, tensor.shape[0] * rf
 
 
-def uniform_(tensor: Tensor, a=0.0, b=1.0) -> Tensor:
-    n = _prod(tensor.shape)
-    vals = [_random.uniform(a, b) for _ in range(n)]
-    _set_flat(tensor._data, vals)
-    return tensor
+_calculate_fan_in_and_fan_out = _calculate_fan
 
 
-def normal_(tensor: Tensor, mean=0.0, std=1.0) -> Tensor:
-    n = _prod(tensor.shape)
-    vals = [mean + std * _randn_box_muller() for _ in range(n)]
-    _set_flat(tensor._data, vals)
-    return tensor
-
-
-def constant_(tensor: Tensor, val: float) -> Tensor:
-    n = _prod(tensor.shape)
-    _set_flat(tensor._data, [float(val)] * n)
-    return tensor
-
-
-def zeros_(tensor: Tensor) -> Tensor:
-    return constant_(tensor, 0.0)
-
-
-def ones_(tensor: Tensor) -> Tensor:
-    return constant_(tensor, 1.0)
-
-
-def eye_(tensor: Tensor) -> Tensor:
-    assert tensor.ndim == 2, "eye_ requires 2D tensor"
-    rows, cols = tensor.shape
-    vals = [1.0 if i == j else 0.0 for i in range(rows) for j in range(cols)]
-    _set_flat(tensor._data, vals)
-    return tensor
-
-
-def trunc_normal_(tensor: Tensor, mean=0.0, std=1.0, a=-2.0, b=2.0) -> Tensor:
-    n = _prod(tensor.shape)
-    vals = []
-    for _ in range(n):
-        v = mean + std * _randn_box_muller()
-        vals.append(max(a, min(b, v)))
-    _set_flat(tensor._data, vals)
-    return tensor
-
-
-def xavier_uniform_(tensor: Tensor, gain=1.0) -> Tensor:
-    fan_in, fan_out = _calculate_fan(tensor)
-    std = gain * math.sqrt(2.0 / (fan_in + fan_out))
-    bound = math.sqrt(3.0) * std
-    return uniform_(tensor, -bound, bound)
-
-
-def xavier_normal_(tensor: Tensor, gain=1.0) -> Tensor:
-    fan_in, fan_out = _calculate_fan(tensor)
-    std = gain * math.sqrt(2.0 / (fan_in + fan_out))
-    return normal_(tensor, 0.0, std)
-
-
-def kaiming_uniform_(tensor: Tensor, a=0, mode='fan_in', nonlinearity='leaky_relu') -> Tensor:
-    fan_in, fan_out = _calculate_fan(tensor)
-    fan = fan_in if mode == 'fan_in' else fan_out
-    gain = math.sqrt(2.0 / (1 + a ** 2))
-    std = gain / math.sqrt(fan)
-    bound = math.sqrt(3.0) * std
-    return uniform_(tensor, -bound, bound)
-
-
-def kaiming_normal_(tensor: Tensor, a=0, mode='fan_in', nonlinearity='leaky_relu') -> Tensor:
-    fan_in, fan_out = _calculate_fan(tensor)
-    fan = fan_in if mode == 'fan_in' else fan_out
-    gain = math.sqrt(2.0 / (1 + a ** 2))
-    std = gain / math.sqrt(fan)
-    return normal_(tensor, 0.0, std)
-
-
-def orthogonal_(tensor: Tensor, gain=1.0) -> Tensor:
-    rows = tensor.shape[0]
-    cols = _prod(tensor.shape[1:])
-    # Generate random matrix and QR decompose via Gram-Schmidt
-    flat = [[_randn_box_muller() for _ in range(cols)] for _ in range(rows)]
-    if rows < cols:
-        flat = [[flat[r][c] for r in range(rows)] for c in range(cols)]
-        rows, cols = cols, rows
-    # Gram-Schmidt orthogonalization
-    q = []
-    for v in flat:
-        u = v[:]
-        for b in q:
-            proj = sum(u[i]*b[i] for i in range(len(u)))
-            u = [u[i] - proj * b[i] for i in range(len(u))]
-        norm = math.sqrt(sum(x**2 for x in u))
-        if norm < 1e-10: q.append([0.0]*len(u)); continue
-        q.append([x / norm for x in u])
-    # Flatten and set
-    if tensor.shape[0] < _prod(tensor.shape[1:]):
-        q_use = [[q[c][r] for c in range(cols)] for r in range(rows)][:tensor.shape[0]]
-    else:
-        q_use = q[:tensor.shape[0]]
-    vals = [gain * q_use[r][c] for r in range(len(q_use)) for c in range(len(q_use[0]))]
-    _set_flat(tensor._data, vals)
-    return tensor
-
-
-def sparse_(tensor: Tensor, sparsity: float, std=0.01) -> Tensor:
-    assert tensor.ndim == 2, "sparse_ requires 2D tensor"
-    rows, cols = tensor.shape
-    num_zeros = int(math.ceil(sparsity * rows))
-    normal_(tensor, 0.0, std)
-    flat = _get_flat(tensor._data)
-    for col in range(cols):
-        row_indices = _random.sample(range(rows), min(num_zeros, rows))
-        for r in row_indices: flat[r * cols + col] = 0.0
-    _set_flat(tensor._data, flat)
-    return tensor
-
-
-def dirac_(tensor: Tensor, groups=1) -> Tensor:
-    assert tensor.ndim >= 3, "dirac_ requires >= 3D tensor"
-    zeros_(tensor)
-    sizes = tensor.shape; min_dim = min(sizes[0] // groups, sizes[1])
-    flat = _get_flat(tensor._data)
-    for g in range(groups):
-        for d in range(min_dim):
-            center = tuple(s // 2 for s in sizes[2:])
-            # Compute flat index
-            idx = (g * (sizes[0] // groups) + d) * _prod(sizes[1:]) + d * _prod(sizes[2:])
-            for ci in center: idx = idx * sizes[2 + center.index(ci)] + ci if False else idx
-            # Simple center index
-            spatial = _prod(sizes[2:])
-            center_idx = spatial // 2 if spatial > 0 else 0
-            flat_i = (g * (sizes[0]//groups) + d) * _prod(sizes[1:]) + d * spatial + center_idx
-            if flat_i < len(flat): flat[flat_i] = 1.0
-    _set_flat(tensor._data, flat)
-    return tensor
+def _calculate_correct_fan(tensor, mode):
+    mode = mode.lower()
+    if mode not in ('fan_in', 'fan_out'): raise ValueError(f'Mode {mode} not supported, please use one of fan_in, fan_out')
+    fi, fo = _calculate_fan(tensor)
+    return fi if mode == 'fan_in' else fo
 
 
 def calculate_gain(nonlinearity: str, param=None) -> float:
-    table = {
-        'linear': 1.0, 'conv1d': 1.0, 'conv2d': 1.0, 'conv3d': 1.0,
-        'sigmoid': 1.0, 'tanh': 5.0/3.0, 'relu': math.sqrt(2.0),
-        'selu': 3.0/4.0, 'leaky_relu': math.sqrt(2.0 / (1 + (param or 0.01)**2)),
-    }
-    return table.get(nonlinearity, 1.0)
+    lin = ('linear', 'conv1d', 'conv2d', 'conv3d', 'conv_transpose1d', 'conv_transpose2d', 'conv_transpose3d', 'sigmoid')
+    if nonlinearity in lin: return 1.0
+    if nonlinearity == 'tanh': return 5.0 / 3
+    if nonlinearity == 'relu': return math.sqrt(2.0)
+    if nonlinearity == 'leaky_relu':
+        slope = 0.01 if param is None else float(param)
+        return math.sqrt(2.0 / (1 + slope ** 2))
+    if nonlinearity == 'selu': return 3.0 / 4
+    raise ValueError(f'Unsupported nonlinearity {nonlinearity}')
 
 
-def lecun_normal_(tensor: Tensor) -> Tensor:
-    """LeCun normal init: N(0, 1/fan_in) — optimal for SELU networks."""
-    fan_in, _ = _calculate_fan(tensor)
-    std = math.sqrt(1.0 / fan_in) if fan_in > 0 else 1.0
-    return normal_(tensor, 0.0, std)
+def uniform_(tensor, a=0.0, b=1.0, generator=None):
+    return _put(tensor, _fill(_prod(tensor.shape), 0, float(a), float(b) - float(a)))
 
 
-def lecun_uniform_(tensor: Tensor) -> Tensor:
-    """LeCun uniform init: U(-sqrt(3/fan_in), sqrt(3/fan_in))."""
-    fan_in, _ = _calculate_fan(tensor)
-    limit = math.sqrt(3.0 / fan_in) if fan_in > 0 else 1.0
-    return uniform_(tensor, -limit, limit)
+def normal_(tensor, mean=0.0, std=1.0, generator=None):
+    return _put(tensor, _fill(_prod(tensor.shape), 1, float(mean), float(std)))
 
 
-def variance_scaling_(tensor: Tensor, scale=1.0, mode='fan_in',
-                      distribution='truncated_normal') -> Tensor:
-    """Generalised variance-scaling init (Keras-compatible).
+def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
+    """Normal(mean, std) values redrawn until they lie in [a, b]."""
+    n = _prod(tensor.shape); mean, std, a, b = map(float, (mean, std, a, b))
+    nd = _fill(n, 1, mean, std)
+    lo, hi = float(nd.min()) if n else 0.0, float(nd.max()) if n else 0.0
+    if n and (lo < a or hi > b):                                   # only then walk the values
+        vals = nd.to_flat_list(); bad = [i for i, v in enumerate(vals) if not a <= v <= b]; tries = 0
+        while bad and tries < 100:
+            keep = []
+            for i, v in zip(bad, _fill(len(bad), 1, mean, std).to_flat_list()):
+                if a <= v <= b: vals[i] = v
+                else: keep.append(i)
+            bad = keep; tries += 1
+        for i in bad: vals[i] = min(b, max(a, vals[i]))
+        nd = _array(vals, dtype='float32')
+    return _put(tensor, nd)
 
-    Args:
-        scale: scaling factor (default 1.0)
-        mode: 'fan_in', 'fan_out', or 'fan_avg'
-        distribution: 'truncated_normal', 'normal', or 'uniform'
-    """
-    fan_in, fan_out = _calculate_fan(tensor)
-    if mode == 'fan_in':
-        n = fan_in
-    elif mode == 'fan_out':
-        n = fan_out
-    else:
-        n = (fan_in + fan_out) / 2.0
+
+def constant_(tensor, val):
+    d = tensor._data if isinstance(tensor, Tensor) else tensor
+    if type(d) is NDArray: d[...] = float(val); return tensor
+    from vectorphile._core.ndarray import full
+    return _put(tensor, full(tuple(d.shape), float(val), dtype='float32'))
+
+
+def zeros_(tensor): return constant_(tensor, 0.0)
+def ones_(tensor): return constant_(tensor, 1.0)
+
+
+def eye_(tensor):
+    if tensor.ndim != 2: raise ValueError('Only tensors with 2 dimensions are supported')
+    from vectorphile._core.ndarray import eye
+    return _put(tensor, eye(tensor.shape[0], tensor.shape[1], dtype='float32'))
+
+
+def dirac_(tensor, groups=1):
+    if tensor.ndim not in (3, 4, 5): raise ValueError('Only tensors with 3, 4, or 5 dimensions are supported')
+    sh = tuple(tensor.shape)
+    if sh[0] % groups: raise ValueError('dim 0 must be divisible by groups')
+    out_g = sh[0] // groups; m = min(out_g, sh[1])
+    vals = [0.0] * _prod(sh); strides = []; s = 1
+    for d in reversed(sh): strides.insert(0, s); s *= d
+    centre = sum((k // 2) * strides[2 + i] for i, k in enumerate(sh[2:]))
+    for g in range(groups):
+        for d in range(m):
+            vals[(g * out_g + d) * strides[0] + d * strides[1] + centre] = 1.0
+    return _put(tensor, _array(vals, dtype='float32'))
+
+
+def xavier_uniform_(tensor, gain=1.0, generator=None):
+    fi, fo = _calculate_fan(tensor)
+    bound = math.sqrt(3.0) * gain * math.sqrt(2.0 / float(fi + fo))
+    return uniform_(tensor, -bound, bound)
+
+
+def xavier_normal_(tensor, gain=1.0, generator=None):
+    fi, fo = _calculate_fan(tensor)
+    return normal_(tensor, 0.0, gain * math.sqrt(2.0 / float(fi + fo)))
+
+
+def kaiming_uniform_(tensor, a=0, mode='fan_in', nonlinearity='leaky_relu', generator=None):
+    if 0 in tuple(tensor.shape): return tensor
+    bound = math.sqrt(3.0) * calculate_gain(nonlinearity, a) / math.sqrt(_calculate_correct_fan(tensor, mode))
+    return uniform_(tensor, -bound, bound)
+
+
+def kaiming_normal_(tensor, a=0, mode='fan_in', nonlinearity='leaky_relu', generator=None):
+    if 0 in tuple(tensor.shape): return tensor
+    return normal_(tensor, 0.0, calculate_gain(nonlinearity, a) / math.sqrt(_calculate_correct_fan(tensor, mode)))
+
+
+def orthogonal_(tensor, gain=1.0, generator=None):
+    if tensor.ndim < 2: raise ValueError('Only tensors with 2 or more dimensions are supported')
+    rows = tensor.shape[0]; cols = _prod(tensor.shape[1:])
+    if rows * cols == 0: return tensor
+    from vectorphile import linalg
+    flat = _fill(rows * cols, 1, 0.0, 1.0).reshape((rows, cols)).astype('float64')
+    if rows < cols: flat = flat.T.copy()
+    q, r = linalg.qr(Tensor(flat))
+    q, r = (t._data if isinstance(t, Tensor) else t for t in (q, r))
+    d = _array([1.0 if s >= 0 else -1.0 for s in r.diagonal().to_flat_list()], dtype='float64')
+    q = q * d.reshape((1, -1))
+    if rows < cols: q = q.T
+    return _put(tensor, (q * float(gain)).astype('float32').copy())
+
+
+def sparse_(tensor, sparsity, std=0.01, generator=None):
+    if tensor.ndim != 2: raise ValueError('Only tensors with 2 dimensions are supported')
+    rows, cols = tensor.shape
+    vals = _fill(rows * cols, 1, 0.0, float(std)).to_flat_list()
+    nz = int(math.ceil(sparsity * rows))
+    for c in range(cols):
+        for r in _random.sample(range(rows), min(nz, rows)): vals[r * cols + c] = 0.0
+    return _put(tensor, _array(vals, dtype='float32'))
+
+
+def lecun_normal_(tensor):
+    """LeCun normal: N(0, 1/fan_in), the initialisation self-normalising (SELU) networks need."""
+    fi, _ = _calculate_fan(tensor)
+    return normal_(tensor, 0.0, math.sqrt(1.0 / fi) if fi > 0 else 1.0)
+
+
+def lecun_uniform_(tensor):
+    fi, _ = _calculate_fan(tensor)
+    lim = math.sqrt(3.0 / fi) if fi > 0 else 1.0
+    return uniform_(tensor, -lim, lim)
+
+
+def variance_scaling_(tensor, scale=1.0, mode='fan_in', distribution='truncated_normal'):
+    """Keras variance scaling; mode fan_in, fan_out or fan_avg, distribution truncated_normal, normal or uniform."""
+    fi, fo = _calculate_fan(tensor)
+    n = fi if mode == 'fan_in' else fo if mode == 'fan_out' else (fi + fo) / 2.0
     std = math.sqrt(scale / max(n, 1e-8))
     if distribution == 'uniform':
-        limit = math.sqrt(3.0) * std
-        return uniform_(tensor, -limit, limit)
-    return trunc_normal_(tensor, 0.0, std)
+        lim = math.sqrt(3.0) * std
+        return uniform_(tensor, -lim, lim)
+    if distribution in ('normal', 'untruncated_normal'):
+        return normal_(tensor, 0.0, std)
+    std /= .87962566103423978                                     # the standard deviation of a unit normal truncated to [-2, 2]
+    return trunc_normal_(tensor, 0.0, std, -2 * std, 2 * std)
 
 
-def glorot_uniform_(tensor: Tensor) -> Tensor:
-    """Alias for xavier_uniform_ (Glorot & Bengio 2010)."""
-    return xavier_uniform_(tensor)
+def glorot_uniform_(tensor): return xavier_uniform_(tensor)
+def glorot_normal_(tensor): return xavier_normal_(tensor)
+def he_uniform_(tensor, a=0.0): return kaiming_uniform_(tensor, a=a, nonlinearity='relu')
+def he_normal_(tensor, a=0.0): return kaiming_normal_(tensor, a=a, nonlinearity='relu')
 
 
-def glorot_normal_(tensor: Tensor) -> Tensor:
-    """Alias for xavier_normal_ (Glorot & Bengio 2010)."""
-    return xavier_normal_(tensor)
-
-
-def he_uniform_(tensor: Tensor, a: float = 0.0) -> Tensor:
-    """Alias for kaiming_uniform_ (He et al. 2015)."""
-    return kaiming_uniform_(tensor, a=a, nonlinearity='relu')
-
-
-def he_normal_(tensor: Tensor, a: float = 0.0) -> Tensor:
-    """Alias for kaiming_normal_ (He et al. 2015)."""
-    return kaiming_normal_(tensor, a=a, nonlinearity='relu')
+# old torch spellings
+uniform, normal, constant, xavier_uniform, xavier_normal, kaiming_uniform, kaiming_normal, orthogonal, sparse, eye, dirac = (
+    uniform_, normal_, constant_, xavier_uniform_, xavier_normal_, kaiming_uniform_, kaiming_normal_, orthogonal_, sparse_, eye_, dirac_)
