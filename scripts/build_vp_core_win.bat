@@ -68,3 +68,6 @@ echo vp_img exit code: %ERRORLEVEL%
 echo Building native spatial algorithms (_vp_spa)...
 cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_spa.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_spa.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_spa.lib"
 echo vp_spa exit code: %ERRORLEVEL%
+echo Building native scientific core (_vp_sci)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_sci.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_sci.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_sci.lib"
+echo vp_sci exit code: %ERRORLEVEL%

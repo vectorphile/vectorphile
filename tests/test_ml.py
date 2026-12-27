@@ -61,7 +61,7 @@ class TestLinearModels:
 class TestTreeModels:
     def test_dt_classifier(self):
         X, y = _make_classification()
-        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2)
+        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2, random_state=0)
         model = ml.DecisionTreeClassifier(max_depth=5)
         model.fit(X_train, y_train)
         assert model.score(X_test, y_test) > 0.8
@@ -121,14 +121,14 @@ class TestDecomposition:
 class TestNeighbors:
     def test_knn_classifier(self):
         X, y = _make_classification()
-        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2)
+        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2, random_state=0)
         model = ml.KNeighborsClassifier(n_neighbors=5)
         model.fit(X_train, y_train)
         assert model.score(X_test, y_test) > 0.8
 
     def test_knn_regressor(self):
         X, y = _make_regression()
-        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2)
+        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2, random_state=0)
         model = ml.KNeighborsRegressor(n_neighbors=5)
         model.fit(X_train, y_train)
         assert model.score(X_test, y_test) > 0.5
@@ -137,7 +137,7 @@ class TestNeighbors:
 class TestNaiveBayes:
     def test_gaussian_nb(self):
         X, y = _make_classification()
-        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2)
+        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2, random_state=0)
         model = ml.GaussianNB()
         model.fit(X_train, y_train)
         assert model.score(X_test, y_test) > 0.75
@@ -206,7 +206,7 @@ class TestModelSelection:
     def test_train_test_split(self):
         X = np.random.randn(100, 4)
         y = np.random.randint(0, 2, 100)
-        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2)
+        X_train, X_test, y_train, y_test = ml.train_test_split(X, y, test_size=0.2, random_state=0)
         assert len(X_train) == 80
         assert len(X_test) == 20
 

@@ -139,10 +139,66 @@ class ComplexNDArray:
     __radd__, __rmul__ = __add__, __mul__
 
     def matmul(self, o):
-        o = o if isinstance(o, ComplexNDArray) else ComplexNDArray.from_real(o, self._dtype)
-        return ComplexNDArray(_C.matmul(self.real, o.real) - _C.matmul(self.imag, o.imag), _C.matmul(self.real, o.imag) + _C.matmul(self.imag, o.real))
+        o = _complex(o)
+        if o is None: return NotImplemented
+        if isinstance(o, _Real): return _join(self.real @ o.real, self.imag @ o.real)
+        return _join(self.real @ o.real - self.imag @ o.imag, self.real @ o.imag + self.imag @ o.real)
 
     __matmul__ = matmul
+    def __rmatmul__(self, o):
+        o = _complex(o)
+        return NotImplemented if o is None else _join(o.real @ self.real, o.real @ self.imag)
+
+    def log(self): return ComplexNDArray(_A.fn('log', self.abs()), self.angle(), self._dtype)
+
+    def __pow__(self, p):
+        if isinstance(p, int) and not isinstance(p, bool) and abs(p) <= 64:       # repeated squaring: exact for small whole powers
+            q, k, r = self, abs(p), None
+            while k:
+                if k & 1: r = q if r is None else r * q
+                k >>= 1
+                if k: q = q * q
+            r = ComplexNDArray(self.real * 0 + 1, self.imag * 0, self._dtype) if r is None else r
+            return 1.0 / r if p < 0 else r
+        from vectorphile.numpy import where
+        w = _complex(p)
+        if w is None: return NotImplemented
+        w = w if isinstance(w, (complex, ComplexNDArray)) else ComplexNDArray.from_real(w.real, self._dtype)
+        zero = self == 0; r = (ComplexNDArray(self.real + zero.astype(self.real.dtype), self.imag, self._dtype).log() * w).exp()
+        return ComplexNDArray(where(zero, 0.0, r.real), where(zero, 0.0, r.imag), self._dtype) if bool(zero.any()) else r
+
+    def __rpow__(self, o):
+        o = _complex(o)
+        if o is None: return NotImplemented
+        z = o if isinstance(o, complex) else None
+        if z is not None:
+            import cmath
+            return (self * cmath.log(z)).exp() if z else self * 0
+        return (self * ComplexNDArray.from_real(o.real, self._dtype).log()).exp()
+
+    def cumsum(self, axis=None): return self._parts(lambda a: a.reshape(-1).cumsum(0) if axis is None else a.cumsum(axis))
+    def trace(self): return complex(self.real.trace(), self.imag.trace())
+    def round(self, n=0):
+        from vectorphile.numpy import round as f
+        return self._parts(lambda a: f(a, n))
+    def dot(self, o): return self @ o
+    conjugate = lambda self: self.conj()
+    H = property(lambda self: self.conj().swapaxes(-1, -2))
+    flat = property(lambda self: self.reshape(-1))
+    def fill(self, v): self[...] = v
+    def any(self, axis=None, keepdims=False): return (self != 0).any(axis=axis, keepdims=keepdims) if axis is not None else (self != 0).any()
+    def all(self, axis=None, keepdims=False): return (self != 0).all(axis=axis, keepdims=keepdims) if axis is not None else (self != 0).all()
+    def prod(self, axis=None, keepdims=False):
+        from vectorphile.numpy import prod
+        return prod(self, axis, keepdims)
+
+    def tobytes(self):
+        from vectorphile.numpy import stack
+        return stack([self.real, self.imag], -1).tobytes()
+
+    def __bool__(self):
+        if self.size != 1: raise ValueError(f"the truth value of an array with {self.size} elements is ambiguous; use any() or all()")
+        return self.item() != 0
 
     def __eq__(self, o):
         o = _complex(o)
@@ -157,6 +213,11 @@ class ComplexNDArray:
     def __repr__(self):
         v = self.reshape(-1)[:6].tolist()
         return f"ComplexNDArray([{', '.join(f'{z:.4f}' for z in v)}{', ...' if self.size > 6 else ''}], shape={self.shape}, dtype={self._dtype})"
+
+
+def _join(r, i):
+    """Two real results as one: an array, or a number when they are numbers"""
+    return ComplexNDArray(r, i) if isinstance(r, NDArray) else complex(r, i)
 
 
 def _sum(a, b, like_a, like_b):
@@ -176,7 +237,17 @@ class _Real:
 
 
 def _complex(v):
-    if isinstance(v, ComplexNDArray): return v
+    if isinstance(v, (ComplexNDArray, _Real)): return v
     if isinstance(v, (int, float, complex)): return complex(v)
     a = _A.operand(getattr(v, '_data', v))
     return a if isinstance(a, ComplexNDArray) or a is None else _Real(a)
+
+
+def _with_number(op, l, r):
+    """An array and a Python complex number: called by the operators of NDArray."""
+    import operator as o
+    names = {_A.ADD: o.add, _A.SUB: o.sub, _A.MUL: o.mul, _A.DIV: o.truediv, _A.POW: o.pow, _A.EQ: o.eq, _A.NE: o.ne}
+    if op not in names: return NotImplemented
+    a = l if isinstance(l, NDArray) else r
+    z = ComplexNDArray.from_real(a, _C64 if a.dtype.kind == 'f' and a.dtype.itemsize <= 4 else _C128)
+    return names[op](z, r) if a is l else names[op](l, z)

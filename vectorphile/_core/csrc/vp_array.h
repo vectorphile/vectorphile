@@ -354,22 +354,38 @@ static int va_no_folds(int nd, const Py_ssize_t *n, const Py_ssize_t *st) {   /*
     if (!va_folds(nd, n, st)) return 1;
     PyErr_SetString(PyExc_RuntimeError, "several elements of the array written to are one place in memory (it was expanded); make a copy first"); return 0;
 }
-static PyObject *va_binary(int op, PyObject *l, PyObject *r, va *into) {
+/* The type two arrays are computed in by NumPy's rules, given PyTorch's answer t: a 0-d array counts like any other, and an integer needs a
+ * float wide enough for it. Tensors keep PyTorch's rules. */
+static int va_numpy_common(const va *x, const va *y) {
+    const int a = x->code, b = y->code, ka = va_kind(a), kb = va_kind(b), t = va_promote(a, b);
+    if (a == b) return a;
+    if (ka == 1 && kb == 1) return (a == 'Q' && !va_unsigned(b)) || (b == 'Q' && !va_unsigned(a)) ? 'd' : t;
+    if ((ka == 2) != (kb == 2) && ka && kb) {
+        const int i = vty_size(ka == 2 ? b : a), f = ka == 2 ? a : b;
+        if (f == 'd' || i == 1) return f;
+        return i >= 4 ? 'd' : 'f';
+    }
+    return t;
+}
+static int va_numpy_type(int op, int t) { return op == VT_DIV && va_kind(t) < 2 ? 'd' : t == '?' && (op == VT_FDIV || op == VT_MOD || op == VT_POW || op == VT_SHL || op == VT_SHR) ? 'b' : t; }
+/* rules: 0 PyTorch's types, 1 NumPy's */
+static PyObject *va_binary_by(int op, PyObject *l, PyObject *r, va *into, const int rules) {
     va *x = VA_IS(l) ? (va*)l : NULL, *y = VA_IS(r) ? (va*)r : NULL, *a = x ? x : y; PyObject *hx = NULL, *hy = NULL, *buf = NULL, *res = NULL;
     Py_ssize_t m[VA_ND], q[VA_ND], n[VA_ND], sa[VA_ND], sb[VA_ND], total; int k, j = 0, nd, t, c, ko, direct, i, sz; const char *pa, *pb; char num[8];
     if (op < 0 || op > VT_GE || (op > VT_HYPOT && op < VT_EQ)) { PyErr_SetString(PyExc_ValueError, "unknown operation"); return NULL; }
     if (!a || !a->shape || !a->dtype || (x && y && (!y->shape || !y->dtype))) { PyErr_SetString(PyExc_TypeError, "an operand is not an array"); return NULL; }
-    if (x && y) t = va_common(x, y);
+    if (x && y) t = rules ? va_numpy_common(x, y) : va_common(x, y);
     else {
         PyObject *v = x ? r : l; const int vk = va_num_kind(v); int sign = 0, ok;
         if (vk < 0) {                                                      /* a list, a NumPy scalar or array, ... */
             PyObject *o = va_py.operand ? PyObject_CallOneArg(va_py.operand, v) : Py_NewRef(Py_None);
             if (!o) return NULL;
             if (o == Py_None || (!VA_IS(o) && va_num_kind(o) < 0)) { Py_DECREF(o); Py_RETURN_NOTIMPLEMENTED; }
-            res = x ? va_binary(op, l, o, into) : va_binary(op, o, r, into); Py_DECREF(o); return res;
+            res = x ? va_binary_by(op, l, o, into, rules) : va_binary_by(op, o, r, into, rules); Py_DECREF(o); return res;
         }
-        t = vk <= va_kind(a->code) ? a->code : vk == 2 ? 'f' : 'q';
+        t = vk <= va_kind(a->code) ? a->code : vk == 2 ? (rules ? 'd' : 'f') : 'q';
         if (op >= VT_EQ && vk == 2 && va_kind(a->code) == 1) t = 'd';       /* exact, unlike float32 */
+        if (rules) t = va_numpy_type(op, t);
         c = t; if (va_kernel(op, &c) < 0) return NULL;
         if ((ok = va_number(v, VA_CALC(c), num, &sign)) < 0) return NULL;
         if (!ok) {                                                         /* an integer beyond the type */
@@ -389,6 +405,7 @@ static PyObject *va_binary(int op, PyObject *l, PyObject *r, va *into) {
         }
         if (op >= VT_EQ && VA_HALF(c)) { uint16_t h; vph_run(num, &h, 1, c == 'E', 0); *(float*)num = va_half1(c, &h); }
     }
+    if (rules) t = va_numpy_type(op, t);
     if ((ko = va_kernel(op, &t)) < 0) return NULL;
     if (into && va_kind(t) > va_kind(into->code)) { PyErr_Format(PyExc_TypeError, "a result of type %U cannot be stored in an array of type %U", va_ty[t].dtype, into->dtype); return NULL; }
     if ((k = va_ints(a->shape, m)) < 0) return NULL;
@@ -401,7 +418,7 @@ static PyObject *va_binary(int op, PyObject *l, PyObject *r, va *into) {
         if (y && into != y && va_shares(into, y)) {                        /* reads what it writes: fine element by element, else from a copy */
             if (!(into->buf && into->buf == y->buf && j == k && !memcmp(m, q, k * sizeof(Py_ssize_t)))) {
                 if (!(res = va_cast(y, y->code))) return NULL;
-                hx = va_binary(op, l, res, into); Py_DECREF(res); return hx;
+                hx = va_binary_by(op, l, res, into, rules); Py_DECREF(res); return hx;
             }
         }
     }
@@ -430,6 +447,7 @@ done:
     va_unhold(hx, sz); va_unhold(hy, sz); if (buf) va_drop(buf, op >= VT_EQ ? 1 : sz);
     return res;
 }
+static PyObject *va_binary(int op, PyObject *l, PyObject *r, va *into) { return va_binary_by(op, l, r, into, 0); }
 /* the elements of v, converted to the type of a and broadcast, go to the region (n, st, off) of the storage of a; 0 with an error */
 static int va_put(va *a, int nd, const Py_ssize_t *n, const Py_ssize_t *st, Py_ssize_t off, va *v) {
     PyObject *store = a->buf ? a->buf : a->base, *hold = NULL, *copy = NULL; const int t = a->code, sz = va_ty[t].size; const char *p; Py_ssize_t m[VA_ND], s[VA_ND], *ms = m, *ss = s; int k, i;
@@ -903,19 +921,28 @@ static PyMethodDef va_methods[] = {
 };
 
 /* ── operators ── */
-#define VA_OP(NAME, OP) static PyObject *va_nb_##NAME(PyObject *l, PyObject *r) { return va_binary(OP, l, r, NULL); } \
-    static PyObject *va_ib_##NAME(PyObject *l, PyObject *r) { return va_binary(OP, l, r, (va*)l); }
+/* the operators of arrays follow NumPy; a Python complex number makes a complex array */
+static PyObject *va_np(int op, PyObject *l, PyObject *r, va *into) {
+    if (PyComplex_Check(l) || PyComplex_Check(r)) {
+        PyObject *m = PyImport_ImportModule("vectorphile._core.complex"), *o;
+        if (!m) return NULL;
+        o = PyObject_CallMethod(m, "_with_number", "iOO", op, l, r); Py_DECREF(m); return o;
+    }
+    return va_binary_by(op, l, r, into, 1);
+}
+#define VA_OP(NAME, OP) static PyObject *va_nb_##NAME(PyObject *l, PyObject *r) { return va_np(OP, l, r, NULL); } \
+    static PyObject *va_ib_##NAME(PyObject *l, PyObject *r) { return va_np(OP, l, r, (va*)l); }
 VA_OP(add, VT_ADD) VA_OP(sub, VT_SUB) VA_OP(mul, VT_MUL) VA_OP(div, VT_DIV) VA_OP(fdiv, VT_FDIV) VA_OP(mod, VT_MOD) VA_OP(and, VT_AND) VA_OP(or, VT_OR) VA_OP(xor, VT_XOR) VA_OP(shl, VT_SHL) VA_OP(shr, VT_SHR)
-static PyObject *va_nb_pow(PyObject *l, PyObject *r, PyObject *m) { (void)m; return va_binary(VT_POW, l, r, NULL); }
-static PyObject *va_ib_pow(PyObject *l, PyObject *r, PyObject *m) { (void)m; return va_binary(VT_POW, l, r, (va*)l); }
+static PyObject *va_nb_pow(PyObject *l, PyObject *r, PyObject *m) { (void)m; return va_np(VT_POW, l, r, NULL); }
+static PyObject *va_ib_pow(PyObject *l, PyObject *r, PyObject *m) { (void)m; return va_np(VT_POW, l, r, (va*)l); }
 static PyObject *va_nb_neg(PyObject *a) { return va_unary((va*)a, VTYU_neg, 0, 0, NULL); }
 static PyObject *va_nb_abs(PyObject *a) { return va_unary((va*)a, VTYU_abs, 0, 0, NULL); }
 static PyObject *va_nb_pos(PyObject *a) { return va_cast((va*)a, ((va*)a)->code); }
 static PyObject *va_nb_inv(PyObject *a) {
     PyObject *k, *r; if (va_kind(((va*)a)->code) == 2) { PyErr_Format(PyExc_TypeError, "'~' is not defined for %U", ((va*)a)->dtype); return NULL; }
-    if (((va*)a)->code == '?') return va_binary(VT_XOR, a, Py_True, NULL);
+    if (((va*)a)->code == '?') return va_np(VT_XOR, a, Py_True, NULL);
     if (!(k = PyLong_FromLong(-1))) return NULL;
-    r = va_binary(VT_XOR, a, k, NULL); Py_DECREF(k); return r;
+    r = va_np(VT_XOR, a, k, NULL); Py_DECREF(k); return r;
 }
 static int va_nb_bool(PyObject *a) {
     Py_ssize_t n[VA_ND]; const int nd = va_ints(((va*)a)->shape, n); PyObject *v; int r;
@@ -934,7 +961,7 @@ static PyObject *va_nb_matmul(PyObject *l, PyObject *r) {
     x = left ? va_matmul((va*)l, (va*)o) : va_matmul((va*)o, (va*)r); Py_DECREF(o); return x;
 }
 static PyObject *va_compare(PyObject *l, PyObject *r, int op) {
-    static const int k[] = {VT_LT, VT_LE, VT_EQ, VT_NE, VT_GT, VT_GE}; return va_binary(k[op], l, r, NULL);
+    static const int k[] = {VT_LT, VT_LE, VT_EQ, VT_NE, VT_GT, VT_GE}; return va_np(k[op], l, r, NULL);
 }
 static Py_ssize_t va_len(PyObject *a) {
     Py_ssize_t n[VA_ND]; const int nd = va_ints(((va*)a)->shape, n); if (nd > 0) return n[0];

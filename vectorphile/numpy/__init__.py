@@ -25,6 +25,7 @@ except ImportError:
     _C = None
 from vectorphile._core.ndarray import NDArray as _NDArray
 from vectorphile._core.dtypes import _DType
+from vectorphile._core.complex import ComplexNDArray as _CArray
 
 
 def _fromlist(vals, name):
@@ -439,13 +440,21 @@ def _infer(flat):
 
 def array(obj, dtype=None, copy=True, ndmin=0, order=None):
     name = _dtype_name(dtype) if dtype is not None else None
-    if isinstance(obj, ObjectArray):
+    if isinstance(obj, _CArray):
+        if name and not name.startswith('complex'):
+            if name in ('str', 'object'): return ObjectArray(obj.reshape(-1).tolist(), obj.shape, 'O')
+            import warnings
+            warnings.warn('Casting complex values to real discards the imaginary part', RuntimeWarning, stacklevel=2)
+        out = obj.astype(name) if name and name != obj.dtype else obj.copy() if copy else obj
+    elif name in ('complex64', 'complex128') and not isinstance(obj, (list, tuple, complex)) and not type(obj).__module__.startswith('numpy'):
+        v = array(obj, None, copy); out = v.astype(name) if isinstance(v, _CArray) else _CArray.from_real(v, name) if isinstance(v, _NDArray) else array(v.tolist(), name)
+    elif isinstance(obj, ObjectArray):
         out = obj.astype(name) if name else obj.copy() if copy else obj
     elif isinstance(obj, _NDArray):
         out = obj.astype(name) if name and name not in ('str', 'object') and obj.dtype != name else \
             ObjectArray([_text(v) if name == 'str' else v for v in obj.reshape(-1).tolist()], obj.shape, 'U' if name == 'str' else 'O') \
             if name in ('str', 'object') else (obj.copy() if copy else obj)
-    elif hasattr(obj, '_data') and isinstance(getattr(obj, '_data'), _NDArray):   # a Tensor
+    elif hasattr(obj, '_data') and isinstance(getattr(obj, '_data'), (_NDArray, _CArray)):   # a Tensor
         out = array(obj._data, dtype, copy)
     elif hasattr(obj, 'to_numpy') and not isinstance(obj, (list, tuple)):          # Series / DataFrame
         out = array(obj.to_numpy(), dtype, copy)
@@ -466,7 +475,7 @@ def array(obj, dtype=None, copy=True, ndmin=0, order=None):
             obj = list(obj)
         if isinstance(obj, range):
             out = _N.arange(obj.start, obj.stop, obj.step, name or 'int64')
-        elif isinstance(obj, (list, tuple)) and obj and _b.any(isinstance(v, (_NDArray, ObjectArray)) for v in obj):
+        elif isinstance(obj, (list, tuple)) and obj and _b.any(isinstance(v, (_NDArray, ObjectArray, _CArray)) for v in obj):
             out = stack([array(v) for v in obj]) if _b.all(hasattr(v, 'shape') and v.shape for v in obj) else array([v.tolist() if hasattr(v, 'tolist') else v for v in obj], dtype)
             out = out.astype(name) if name and out.dtype != name else out
         else:
@@ -493,7 +502,7 @@ def array(obj, dtype=None, copy=True, ndmin=0, order=None):
 
 
 def asarray(a, dtype=None, order=None):
-    if dtype is None and isinstance(a, (_NDArray, ObjectArray)):
+    if dtype is None and isinstance(a, (_NDArray, ObjectArray, _CArray)):
         return a
     if dtype is not None and isinstance(a, _NDArray) and a.dtype == _dtype_name(dtype):
         return a
@@ -570,16 +579,30 @@ def arange(start, stop=None, step=1, dtype=None):
     return _N.arange(int(start), int(stop), int(step), name)
 
 
-def linspace(start, stop, num=50, endpoint=True, retstep=False, dtype=None):
+def _line(start, stop, num=50, endpoint=True, retstep=False, dtype=None):
     num = int(num)
     div = (num - 1) if endpoint else num
     step = (stop - start) / div if div > 0 else nan
-    vals = [start + i * step for i in range(num)]
+    vals = [start + i * step for i in range(num)] if div > 0 else [start] * num
     if endpoint and num > 1:
         vals[-1] = float(stop)
     out = _fromlist([float(v) for v in vals], 'float64') if vals else _N.zeros((0,), 'float64')
     out = out.astype(_dtype_name(dtype)) if dtype is not None else out
     return (out, step) if retstep else out
+
+
+def linspace(start, stop, num=50, endpoint=True, retstep=False, dtype=None, axis=0):
+    """num numbers at equal distances; the ends may be arrays"""
+    if num < 0: raise ValueError(f'Number of samples, {num}, must be non-negative.')
+    if not hasattr(start, '__len__') and not hasattr(stop, '__len__') and not isinstance(start, complex) and not isinstance(stop, complex):
+        r = _line(float(start), float(stop), num, endpoint=endpoint); step = (float(stop) - float(start)) / _b.max(num - 1 if endpoint else num, 1) if num > (1 if endpoint else 0) else nan
+    else:
+        a, c = broadcast_arrays(asarray(start) * 1.0, asarray(stop) * 1.0); m = num - 1 if endpoint else num; step = (c - a) / m if m > 0 else a * nan
+        r = a + (c - a) * (arange(num).astype('float64').reshape((num,) + (1,) * a.ndim) / _b.max(m, 1))
+        if endpoint and num > 1: r[-1] = c
+        if axis not in (0, -r.ndim): r = moveaxis(r, 0, axis)
+    if dtype is not None: r = (floor(r) if _dtype_name(dtype).lstrip('u').startswith('int') else r).astype(_dtype_name(dtype))
+    return (r, step) if retstep else r
 
 
 def eye(N, M=None, k=0, dtype=float):
@@ -597,7 +620,7 @@ identity = eye
 # ===================================================================== reductions and maths
 
 def _a(x):
-    return x if isinstance(x, (_NDArray, ObjectArray)) else array(x)
+    return x if isinstance(x, (_NDArray, ObjectArray, _CArray)) else array(x)
 
 
 def _num_a(x):
@@ -615,11 +638,12 @@ def _py(r):
 
 
 def _float_for_mean(a):
-    return a if a.dtype.kind == 'f' else a.astype('float64')
+    return a if a.dtype.kind in 'fc' else a.astype('float64')
 
 
-def sum(a, axis=None, dtype=None, keepdims=False):
-    a = _num_a(a)
+def sum(a, axis=None, dtype=None, out=None, keepdims=False):
+    a = _num_a(a) if dtype is None else _num_a(a).astype(_dtype_name(dtype))
+    if out is not None: out[...] = sum(a, axis, None, None, keepdims); return out
     if a.dtype == 'bool':
         a = a.astype('int64')
     r = a.sum(axis=axis, keepdims=keepdims) if a.size else _N.zeros((), a.dtype if a.dtype.kind != 'f' else 'float64')
@@ -627,8 +651,9 @@ def sum(a, axis=None, dtype=None, keepdims=False):
     return _py(r) if axis is None and not keepdims else r
 
 
-def mean(a, axis=None, dtype=None, keepdims=False):
-    a = _float_for_mean(_num_a(a))
+def mean(a, axis=None, dtype=None, out=None, keepdims=False):
+    a = _float_for_mean(_num_a(a) if dtype is None else _num_a(a).astype(_dtype_name(dtype)))
+    if out is not None: out[...] = mean(a, axis, None, None, keepdims); return out
     if not a.size:
         return nan
     r = a.mean(axis=axis, keepdims=keepdims)
@@ -642,17 +667,20 @@ def average(a, axis=None, weights=None):
     return _py((a * w).sum(axis=axis) / w.sum(axis=axis))
 
 
-def _ddof_reduce(a, axis, ddof, keepdims, sq):
-    a = _float_for_mean(_num_a(a))
-    m = a.mean(axis=axis, keepdims=True)
-    n = a.size if axis is None else a.shape[axis]
-    v = ((a - m) ** 2).sum(axis=axis, keepdims=keepdims) / _b.max(n - ddof, 0) if n - ddof > 0 else _N.full((), nan, 'float64')
+def _ddof_reduce(a, axis, ddof, keepdims, sq, dtype=None, out=None):
+    a = _float_for_mean(_num_a(a) if dtype is None else _num_a(a).astype(_dtype_name(dtype)))
+    ax = axis if axis is None or isinstance(axis, int) else tuple(axis)
+    m = a.mean(axis=ax, keepdims=True)
+    n = a.size if ax is None else _math.prod(a.shape[i] for i in (ax if isinstance(ax, tuple) else (ax,)))
+    v = ((a - m) ** 2).sum(axis=ax, keepdims=keepdims)
+    v = v / (n - ddof) if n - ddof > 0 else v * nan
     v = v ** 0.5 if sq else v
-    return _py(v) if axis is None and not keepdims else v
+    if out is not None: out[...] = v; return out
+    return _py(v) if ax is None and not keepdims else v
 
 
-def var(a, axis=None, dtype=None, ddof=0, keepdims=False): return _ddof_reduce(a, axis, ddof, keepdims, False)
-def std(a, axis=None, dtype=None, ddof=0, keepdims=False): return _ddof_reduce(a, axis, ddof, keepdims, True)
+def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, correction=None): return _ddof_reduce(a, axis, ddof if correction is None else correction, keepdims, False, dtype, out)
+def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, correction=None): return _ddof_reduce(a, axis, ddof if correction is None else correction, keepdims, True, dtype, out)
 
 
 def _ext(name):
@@ -672,10 +700,12 @@ max = amax = _ext('max')
 min = amin = _ext('min')
 
 
-def prod(a, axis=None, keepdims=False):
-    a = _num_a(a)
+def prod(a, axis=None, dtype=None, out=None, keepdims=False):
+    a = _num_a(a) if dtype is None else _num_a(a).astype(_dtype_name(dtype))
+    if out is not None: out[...] = prod(a, axis, None, None, keepdims); return out
     r = a.prod(axis=axis, keepdims=keepdims) if axis is not None else a.prod()
-    return _py(r) if axis is None and not keepdims else r
+    if axis is None and keepdims: return asarray(r).astype(asarray(r).dtype if a.dtype.kind != 'f' else a.dtype).reshape((1,) * a.ndim)
+    return _py(r) if axis is None else r
 
 
 def argmax(a, axis=None):
@@ -688,15 +718,18 @@ def argmin(a, axis=None):
     return _py(a.reshape(-1).argmin()) if axis is None else a.argmin(axis=axis)
 
 
-def cumsum(a, axis=None, dtype=None):
-    a = _num_a(a)
+def cumsum(a, axis=None, dtype=None, out=None):
+    a = _num_a(a) if dtype is None else _num_a(a).astype(_dtype_name(dtype))
+    if out is not None: out[...] = cumsum(a, axis); return out
     if a.dtype == 'bool':
         a = a.astype('int64')
     return a.reshape(-1).cumsum(0) if axis is None else a.cumsum(axis)
 
 
-def cumprod(a, axis=None):
-    a = _num_a(a)
+def cumprod(a, axis=None, dtype=None, out=None):
+    a = _num_a(a) if dtype is None else _num_a(a).astype(_dtype_name(dtype))
+    if a.dtype == 'bool': a = a.astype('int64')
+    if out is not None: out[...] = cumprod(a, axis); return out
     return a.reshape(-1).cumprod(0) if axis is None else a.cumprod(axis)
 
 
@@ -740,10 +773,6 @@ def nansum(a, axis=None):
     return sum(r, axis=axis)
 
 
-def nanmax(a, axis=None): v = _nanless(a); return _py(v.max()) if v.size else nan
-def nanmin(a, axis=None): v = _nanless(a); return _py(v.min()) if v.size else nan
-def nanstd(a, axis=None, ddof=0): return std(_nanless(a), ddof=ddof)
-def nanvar(a, axis=None, ddof=0): return var(_nanless(a), ddof=ddof)
 
 
 def percentile(a, q, axis=None, method='linear', interpolation=None, keepdims=False):
@@ -827,17 +856,15 @@ def median(a, axis=None, keepdims=False):
     return quantile(a, 0.5, axis=axis, keepdims=keepdims)
 
 
-def nanmedian(a, axis=None): return median(_nanless(a))
-def nanpercentile(a, q, axis=None): return percentile(_nanless(a), q)
 
 
 def exp(x, out=None): return _unary(x, 'exp', _math.exp)
 def log(x, out=None): return _unary(x, 'log', _math.log)
 def sqrt(x, out=None): return _unary(x, 'sqrt', _math.sqrt)
-def log2(x, out=None): return log(x) / _math.log(2) if not isinstance(x, (int, float)) else _math.log2(x)
-def log10(x, out=None): return log(x) / _math.log(10) if not isinstance(x, (int, float)) else _math.log10(x)
-def log1p(x, out=None): return log(_num_a(x).astype('float64') + 1.0) if not isinstance(x, (int, float)) else _math.log1p(x)
-def expm1(x, out=None): return exp(x) - 1.0 if not isinstance(x, (int, float)) else _math.expm1(x)
+def log2(x, out=None): return _unary(x, 'log2', _math.log2)
+def log10(x, out=None): return _unary(x, 'log10', _math.log10)
+def log1p(x, out=None): return _unary(x, 'log1p', _math.log1p)
+def expm1(x, out=None): return _unary(x, 'expm1', _math.expm1)
 def square(x, out=None): a = _num_a(x) if not isinstance(x, (int, float)) else x; return a * a
 def sin(x, out=None): return _unary(x, 'sin', _math.sin)
 def cos(x, out=None): return _unary(x, 'cos', _math.cos)
@@ -860,7 +887,7 @@ def _unary(x, name, scalar, keep_int=False):
     a = _num_a(x)
     if a.dtype.kind != 'f':
         if keep_int and a.dtype.kind in 'iu':
-            return a.astype('float64')
+            return a.copy()
         a = a.astype('float64')
     from vectorphile._core import arith as _A
     return _A.fn(name, a)
@@ -880,11 +907,13 @@ def sign(x): a = _num_a(x); return (a > 0).astype(a.dtype) - (a < 0).astype(a.dt
 
 
 def round(a, decimals=0, out=None):
+    if out is not None: out[...] = round(a, decimals); return out
     if isinstance(a, (int, float)):
         return _b.round(a, decimals) if decimals else float(_b.round(a))
     a = _num_a(a)
     if a.dtype.kind in 'iu':
-        return a.copy()
+        if decimals >= 0: return a.copy()
+        f = 10 ** -decimals; return ((a / f).round() * f).astype(a.dtype)
     if not decimals:
         return a.round()
     f = 10.0 ** decimals
@@ -894,12 +923,13 @@ def round(a, decimals=0, out=None):
 around = round_ = round
 
 
-def rint(x): return round(x)
+def rint(x): return round(x if isinstance(x, (int, float)) or _num_a(x).dtype.kind not in 'iub' else _num_a(x).astype('float64'))
 
 
-def clip(a, a_min=None, a_max=None, out=None):
-    a = _num_a(a)
-    return _O.clip(a, a_min, a_max)
+def clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None):
+    a_min, a_max = a_min if min is None else min, a_max if max is None else max
+    if out is not None: out[...] = clip(a, a_min, a_max); return out
+    return _O.clip(_num_a(a), a_min, a_max)
 
 
 def maximum(x1, x2, out=None):
@@ -943,8 +973,19 @@ true_divide = divide
 def multiply(a, b): return _num_a(a) * b
 def add(a, b): return _num_a(a) + b
 def subtract(a, b): return _num_a(a) - b
-def floor_divide(a, b): return _num_a(a) // b
-def mod(a, b): return _num_a(a) % b
+def _whole_div(a, b, div):
+    """a // b or a % b; whole numbers divided by 0 give 0, as in NumPy"""
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b: return a // b if div else a % b
+    x, y = _num_a(a), b if isinstance(b, (int, float)) and not isinstance(b, bool) and b else _num_a(b)
+    if x.dtype.kind == 'b' and (isinstance(y, int) or getattr(y, 'dtype', x.dtype).kind == 'b'): x = x.astype('int8')
+    if isinstance(y, _NDArray) and y.dtype.kind == 'b': y = y.astype('int8')
+    z = y == 0 if isinstance(y, _NDArray) and y.dtype.kind in 'iu' and x.dtype.kind in 'iu' else None
+    if z is None or not bool(z.any()): return x // y if div else x % y
+    y = where(z, 1, y).astype(y.dtype); r = x // y if div else x % y; return where(z, 0, r).astype(r.dtype)
+
+
+def floor_divide(a, b): return _whole_div(a, b, True)
+def mod(a, b): return _whole_div(a, b, False)
 remainder = mod
 
 
@@ -1204,8 +1245,11 @@ def diag(v, k=0): return _O.diag(_num_a(v), k)
 def trace(a): return _py(_num_a(a).trace())
 
 
-def meshgrid(*xi, indexing='xy'):
-    return list(_O.meshgrid(*[_num_a(x) for x in xi], indexing=indexing))
+def meshgrid(*xi, copy=True, sparse=False, indexing='xy'):
+    if sparse:
+        n = len(xi); at = [1, 0, *range(2, n)] if indexing == 'xy' and n > 1 else list(range(n))
+        return tuple(_num_a(x).reshape(tuple(-1 if j == at[i] else 1 for j in range(n))) for i, x in enumerate(xi))
+    return tuple(_O.meshgrid(*[_num_a(x) for x in xi], indexing=indexing))
 
 
 # ===================================================================== sorting, searching, sets
@@ -1244,6 +1288,7 @@ def lexsort(keys, axis=-1):
     if _b.any(isinstance(k, ObjectArray) or k.dtype.kind == 'c' or k.ndim != 1 for k in keys):
         keys = [k.tolist() for k in keys]
         return _int_arr(sorted(range(len(keys[0])), key=lambda i: tuple(_sort_key(k[i]) for k in reversed(keys))))
+    if axis not in (-1, 0): raise ValueError(f'axis {axis} is out of bounds for array of dimension 1')
     order = keys[0].argsort()
     for k in keys[1:]:
         order = order[k[order].argsort()]
@@ -1465,7 +1510,7 @@ class Generator:
         if size is None:
             return self._r.random()
         n = _math.prod(_shape(size))
-        return _fromlist([self._r.random() for _ in range(n)], 'float64').reshape(_shape(size)) if n else zeros(size)
+        return _fromlist([self._r.random() for _ in range(n)], 'float64').reshape(_shape(size)).astype(_dtype_name(dtype)) if n else zeros(size, _dtype_name(dtype))
 
     def integers(self, low, high=None, size=None, dtype='int64', endpoint=False):
         if high is None:
@@ -1474,7 +1519,7 @@ class Generator:
         if size is None:
             return self._r.randint(int(low), hi)
         n = _math.prod(_shape(size))
-        return _fromlist([self._r.randint(int(low), hi) for _ in range(n)], 'int64').reshape(_shape(size)) if n else zeros(size, 'int64')
+        return _fromlist([self._r.randint(int(low), hi) for _ in range(n)], 'int64').reshape(_shape(size)).astype(_dtype_name(dtype)) if n else zeros(size, _dtype_name(dtype))
 
     def uniform(self, low=0.0, high=1.0, size=None):
         if size is None:
@@ -1543,6 +1588,7 @@ class Generator:
         if isinstance(x, list):
             self._r.shuffle(x)
             return
+        if axis not in (0, -x.ndim): y = moveaxis(x, axis, 0).copy(); self.shuffle(y); x[...] = moveaxis(y, 0, axis); return
         idx = list(range(len(x)))
         self._r.shuffle(idx)
         src = x.copy()
@@ -1595,7 +1641,7 @@ class RandomState(Generator):
     def randn(self, *shape): return self.normal(0.0, 1.0, shape if shape else None)
 
     def randint(self, low, high=None, size=None, dtype='int64'):
-        return self.integers(low, high, size)
+        return self.integers(low, high, size, dtype)
 
     def random_sample(self, size=None): return self.random(size)
 
@@ -1817,21 +1863,35 @@ def finfo(t):
 
 
 def result_type(*arrays_and_dtypes):
-    names = []
+    """The type that holds the values of all the arrays and types; Python's own numbers only decide the kind"""
+    if not arrays_and_dtypes: raise ValueError('at least one array or dtype is required')
+    names, weak = [], []
     for x in arrays_and_dtypes:
-        names.append(str(x.dtype) if hasattr(x, 'dtype') else _infer([x]) if isinstance(x, (int, float, bool)) else _dtype_name(x))
-    if 'object' in names or 'str' in names:
-        return dtype('object')
-    for cand in ('complex128', 'float64', 'float32', 'float16', 'int64', 'int32', 'int16', 'int8', 'uint8', 'bool'):
-        if cand in names:
-            if cand == 'float32' and _b.any(n.startswith('int') and n != 'int8' for n in names):
-                return dtype('float64')
-            return dtype(cand)
-    return dtype(names[0])
+        if type(x) in (int, float, complex): weak.append({int: 'i', float: 'f', complex: 'c'}[type(x)])
+        else: names.append(str(x.dtype) if hasattr(x, 'dtype') else 'bool' if type(x) is bool else _infer([x]) if type(x) is str and x not in _KNOWN else _dtype_name(x))
+    if 'object' in names or 'str' in names: return dtype('object')
+    top = _b.max(weak, key='ifc'.index) if weak else None
+    if not names: return dtype({'i': 'int64', 'f': 'float64', 'c': 'complex128'}[top])
+    cx = [n for n in names if n.startswith('complex')]; real_ = [n for n in names if not n.startswith('complex')] + ['float32' if n == 'complex64' else 'float64' for n in cx]
+    bits = _b.max([int(n.lstrip('uint')) for n in real_ if 'int' in n], default=0); real_ += ['float64' if bits > 16 else 'float32' if bits > 8 else 'float16'] if bits and _b.any(n.startswith('float') for n in real_) else []
+    real_ = [n for n in real_ if n.startswith('float')] or real_
+    r = str(_O.result_type(*(dtype(n) for n in real_))); kind = 'bool'.__eq__(r) and 'b' or ('f' if r.startswith('float') else 'i')
+    if top == 'i' and kind == 'b': r = 'int64'
+    elif top in ('f', 'c') and kind != 'f': r = 'float64'
+    return dtype(('complex128' if r == 'float64' else 'complex64') if cx or top == 'c' else r)
+
+
+_KNOWN = frozenset('bool int8 int16 int32 int64 uint8 uint16 uint32 uint64 float16 float32 float64 complex64 complex128 int float complex f2 f4 f8 i1 i2 i4 i8 u1 u2 u4 u8 c8 c16 b1 ? b h i l q B H I L Q e f d F D O object'.split())
 
 
 def can_cast(from_, to, casting='safe'):
-    return True
+    """Whether numbers of one type may become another under a casting rule"""
+    a, b = dtype(getattr(from_, 'dtype', from_)), dtype(getattr(to, 'dtype', to))
+    if casting not in ('no', 'equiv', 'safe', 'same_kind', 'unsafe', 'same_value'): raise ValueError(f'casting must be one of \'no\', \'equiv\', \'safe\', \'same_kind\', \'unsafe\', or \'same_value\' (got {casting!r})')
+    if casting == 'unsafe' or str(a) == str(b): return True
+    if casting in ('no', 'equiv'): return False
+    if str(result_type(a, b)) == str(b): return True
+    return casting == 'same_kind' and 'buifc'.index(a.kind) <= 'buifc'.index(b.kind)
 
 
 def broadcast_to(a, shape): return _num_a(a).broadcast_to(tuple(shape))
@@ -1841,7 +1901,7 @@ def broadcast_shapes(*shapes):
 
 
 def copy(a): return _a(a).copy()
-def iscomplexobj(x): return False
+def iscomplexobj(x): return isinstance(x, complex) or getattr(getattr(x, 'dtype', None), 'kind', '') == 'c' or 'complex' in str(getattr(x, 'dtype', ''))
 def isscalar(x): return isinstance(x, (int, float, complex, bool, str, bytes))
 def ndenumerate(a):
     a = _a(a)
@@ -1887,19 +1947,39 @@ testing = _Testing()
 class _Linalg:
     @staticmethod
     def norm(x, ord=None, axis=None, keepdims=False):
-        a = _num_a(x).astype('float64')
-        if ord is None or ord == 2 and (axis is not None or a.ndim == 1):
-            r = sqrt((a * a).sum(axis=axis, keepdims=keepdims)) if axis is not None else _math.sqrt(_py((a * a).sum()))
-            return r
-        if ord == 1:
-            return abs(a).sum(axis=axis) if axis is not None else _py(abs(a).sum())
-        if ord == inf:
-            return abs(a).max(axis=axis) if axis is not None else _py(abs(a).max())
-        raise NotImplementedError(f'norm ord={ord!r}')
+        if _complex.is_complex(x): return _complex.linalg('norm', x, ord, axis, keepdims)
+        a = _float_for_mean(_num_a(x)); nd = a.ndim
+        if axis is None and (ord is None or nd == 0):
+            r = _math.sqrt(_py((a * a).sum())); return full((1,) * nd, r, a.dtype) if keepdims else r
+        ax = tuple(_b.range(nd)) if axis is None else axis if isinstance(axis, (tuple, list)) else (axis,)
+        ax = tuple(int(k) % nd for k in ax)
+        if len(ax) == 1:
+            m, k = abs(a), ax[0]
+            if ord is None or ord == 2: r = sqrt((a * a).sum(axis=k, keepdims=keepdims))
+            elif ord == inf: r = m.max(axis=k, keepdims=keepdims)
+            elif ord == -inf: r = m.min(axis=k, keepdims=keepdims)
+            elif ord == 0: r = (m != 0).astype(a.dtype).sum(axis=k, keepdims=keepdims)
+            elif ord == 1: r = m.sum(axis=k, keepdims=keepdims)
+            elif isinstance(ord, str): raise ValueError(f'{ord!r} is a norm of matrices, not of vectors')
+            else: r = (m ** ord).sum(axis=k, keepdims=keepdims) ** (1.0 / ord)
+        elif len(ax) == 2:
+            p, q = ax
+            if p == q: raise ValueError('the two axes of a matrix norm must differ')
+            if ord in (None, 'fro', 'f'): r = sqrt((a * a).sum(axis=ax, keepdims=True))
+            elif ord in (1, -1, inf, -inf):
+                r = abs(a).sum(axis=p if _b.abs(ord) == 1 else q, keepdims=True); k = q if _b.abs(ord) == 1 else p; r = r.max(axis=k, keepdims=True) if ord > 0 else r.min(axis=k, keepdims=True)
+            elif ord in (2, -2, 'nuc'):
+                s = linalg.svdvals(moveaxis(a, (p, q), (-2, -1))); s = asarray(s); r = s.sum(axis=-1) if ord == 'nuc' else s.max(axis=-1) if ord == 2 else s.min(axis=-1)
+                r = asarray(r).reshape(tuple(1 if k in ax else n for k, n in enumerate(a.shape)))
+            else: raise ValueError(f'there is no matrix norm of order {ord!r}')
+            r = r if keepdims else r.reshape(tuple(n for k, n in enumerate(a.shape) if k not in ax))
+        else: raise ValueError('a norm is taken over one axis (vectors) or two (matrices)')
+        return _py(r) if isinstance(r, _NDArray) and r.ndim == 0 else r
 
     @staticmethod
     def lstsq(a, b, rcond=None):
         """(x, residuals, rank, singular values) as NumPy gives them (via the SVD)."""
+        if _complex.is_complex(a) or _complex.is_complex(b): return _complex.linalg('lstsq', a, b, rcond)
         A, B = _num_a(a).astype('float64'), _num_a(b).astype('float64')
         m, n = A.shape
         u, sv, vt = linalg.svd(A, full_matrices=False)
@@ -1922,6 +2002,7 @@ class _Linalg:
     def __getattr__(self, name):
         import vectorphile.linalg as _la
         fn = getattr(_la, name)
+        from vectorphile.numpy import _complex as _Z
         if not callable(fn):
             return fn
         from vectorphile.core.tensor import Tensor as _T
@@ -1937,6 +2018,7 @@ class _Linalg:
 
         def call(*args, **kw):
             import vectorphile as _vp
+            if _b.any(_Z.is_complex(x) for x in args): return _Z.linalg(name, *args, **kw)
             conv = [_vp.tensor(x) if isinstance(x, (_NDArray, list)) and not isinstance(x, _T) else x for x in args]
             return back(fn(*conv, **kw))
         call.__name__ = name
@@ -1955,6 +2037,7 @@ def _linalg_extra():
     def vecdot(a, b, axis=-1): return (asarray(a) * asarray(b)).sum(axis=axis)
     def tensorsolve(a, b, axes=None):
         a, b = asarray(a), asarray(b)
+        if axes is not None: a = a.transpose((*(i for i in range(a.ndim) if i not in axes), *axes))
         nb = b.ndim
         out_shape = a.shape[nb:]
         n = _math.prod(out_shape)
@@ -2053,3 +2136,13 @@ def __getattr__(name):
 
 
 __version__ = '2.0.0'   # the NumPy interface level this module follows
+
+
+from vectorphile.numpy import _more, _ufunc     # noqa: E402
+from vectorphile.numpy._more import (broadcast, euler_gamma, exceptions, index_exp, lib, little_endian, mgrid, nanmax, nanmean, nanmedian, nanmin, nanpercentile, nanprod, nanquantile, nanstd, nansum, nanvar,  # noqa: E402,F401
+                                     ogrid, put_along_axis, s_, take_along_axis)
+_more.install_quantiles(globals()); _more.install_testing(type(testing)); flatiter = _more.install_methods()
+
+from vectorphile.numpy import _complex          # noqa: E402  (complex numbers in all of the above)
+_complex.install(globals())
+_ufunc.install(globals())

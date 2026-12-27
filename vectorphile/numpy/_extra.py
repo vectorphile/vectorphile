@@ -11,6 +11,7 @@ import itertools as _it
 
 import vectorphile.numpy as _np
 from vectorphile._core.ndarray import NDArray as _ND
+from vectorphile._core import arith as _ar
 
 _a = _np.asarray
 
@@ -57,49 +58,97 @@ conj = conjugate
 
 # ── element-wise math ────────────────────────────────────────────────────────
 
-def arctan2(y, x):
-    return _map2(_math.atan2, _f(y), _f(x))
+def _float2(op, x, y):
+    """A native two-argument function on floating point numbers: two plain numbers give a plain number"""
+    plain = isinstance(x, (int, float)) and isinstance(y, (int, float))
+    if not plain:                                   # a plain number takes the type of the array beside it
+        if isinstance(x, (int, float)): y = _f(y); x = _np.asarray(float(x), dtype=y.dtype)
+        elif isinstance(y, (int, float)): x = _f(x); y = _np.asarray(float(y), dtype=x.dtype)
+    r = _ar.binary(op, _f(x), _f(y)); return float(r.item()) if plain else r
+
+
+def arctan2(y, x): return _float2(_ar.ATAN2, y, x)
 atan2 = arctan2
-
-
-def hypot(x, y): return _np.sqrt(_f(x) ** 2 + _f(y) ** 2)
-def sinh(x): x = _f(x); return (_np.exp(x) - _np.exp(-x)) / 2
-def cosh(x): x = _f(x); return (_np.exp(x) + _np.exp(-x)) / 2
-def arcsinh(x): return _map(_math.asinh, _f(x))
-def arccosh(x): return _map(lambda v: _math.acosh(v) if v >= 1 else float('nan'), _f(x))
-def arctanh(x): return _map(lambda v: _math.atanh(v) if -1 < v < 1 else (float('inf') if v == 1 else (-float('inf') if v == -1 else float('nan'))), _f(x))
+def hypot(x, y): return _float2(_ar.HYPOT, x, y)
+def sinh(x): return _np._unary(x, 'sinh', _math.sinh)
+def cosh(x): return _np._unary(x, 'cosh', _math.cosh)
+def arcsinh(x): return _np._unary(x, 'asinh', _math.asinh)
+def arccosh(x): return _np._unary(x, 'acosh', _math.acosh)
+def arctanh(x): return _np._unary(x, 'atanh', _math.atanh)
 asinh, acosh, atanh = arcsinh, arccosh, arctanh
-def cbrt(x): return _map(lambda v: _math.copysign(abs(v) ** (1.0 / 3.0), v), _f(x))
-def exp2(x): return _np.power(2.0, _f(x))
-def reciprocal(x): return 1.0 / _f(x)
+def cbrt(x): return _np._unary(x, 'cbrt', _math.cbrt if hasattr(_math, 'cbrt') else lambda v: _math.copysign(_np._unary(_np.array([float(v)]), 'cbrt', None).tolist()[0], v))
+def exp2(x): return _np._unary(x, 'exp2', lambda v: _math.pow(2.0, v))
+def reciprocal(x):
+    if isinstance(x, float) and x: return 1.0 / x
+    a = _a(x)
+    if a.dtype.kind in 'iub' : r = _np.where(a == 0, 0, _np.where(_np.abs(a) == 1, a, 0)).astype('int8' if a.dtype.kind == 'b' else a.dtype); return r.item() if isinstance(x, int) else r      # whole numbers stay whole
+    return 1.0 / _f(x)
 def deg2rad(x): return _f(x) * (_math.pi / 180.0)
 def rad2deg(x): return _f(x) * (180.0 / _math.pi)
 radians, degrees = deg2rad, rad2deg
-def copysign(x, y): return _map2(_math.copysign, _f(x), _f(y))
-def signbit(x): return _map(lambda v: _math.copysign(1.0, v) < 0, _f(x), 'bool')
-def heaviside(x, h0): return _map2(lambda v, h: 0.0 if v < 0 else (h if v == 0 else (v if v != v else 1.0)), _f(x), _f(h0))
+def _bits(x):
+    """The bits of floating point numbers, as signed integers of the same size"""
+    return _np.frombuffer(x.tobytes(), dtype={2: 'int16', 4: 'int32', 8: 'int64'}[x.dtype.itemsize]).reshape(x.shape)
+
+
+def _unbits(i, dtype): return _np.frombuffer(i.tobytes(), dtype=str(dtype)).reshape(i.shape)
+
+
+def _pair_f(x, y):
+    """Two arrays of the floating type they have together (a plain number takes the other's); and whether both are plain"""
+    n = isinstance(x, (int, float)), isinstance(y, (int, float))
+    if n[0] and not n[1]: y = _f(y); x = _np.asarray(float(x), dtype=y.dtype)
+    elif n[1] and not n[0]: x = _f(x); y = _np.asarray(float(y), dtype=x.dtype)
+    else: x, y = _f(x), _f(y); t = _np.result_type(x.dtype, y.dtype); x, y = x.astype(t), y.astype(t)
+    return (*_np.broadcast_arrays(x, y), n[0] and n[1])
+
+
+def _plain(r, one): return r.item() if one else r
+
+
+def copysign(x, y): x, y, one = _pair_f(x, y); return _plain(_np.where(signbit(x) != signbit(y), -x, x), one)
+def signbit(x): one = isinstance(x, (int, float)); return _plain(_bits(_f(x)) < 0, one)
+def heaviside(x, h0): x, h, one = _pair_f(x, h0); return _plain(_np.where(x != x, x, _np.where(x == 0, h, (x > 0).astype(x.dtype))), one)
 def logaddexp(x, y):
-    x, y = _f(x), _f(y); m = _np.maximum(x, y)
-    return m + _np.log1p(_np.exp(-_np.abs(x - y)))
-def logaddexp2(x, y): return logaddexp(_f(x) * _math.log(2), _f(y) * _math.log(2)) / _math.log(2)
-def float_power(x, y): return _np.power(_f(x), _f(y))
-def fmod(x, y): return _map2(lambda u, v: _math.fmod(u, v) if v != 0 else float('nan'), _f(x), _f(y))
+    """log(e^x + e^y) without overflow"""
+    plain = isinstance(x, (int, float)) and isinstance(y, (int, float)); x, y = _f(x), _f(y); m = _np.maximum(x, y); same = x == y
+    r = _np.where(same, m + _math.log(2), m + _np.log1p(_np.exp(-_np.abs(_np.where(same, 0.0 * _np.where(_np.isfinite(x), x, 0.0), x - y))))); return float(r.item()) if plain else r
+def logaddexp2(x, y):
+    """log2(2^x + 2^y) without overflow"""
+    plain = isinstance(x, (int, float)) and isinstance(y, (int, float)); x, y = _f(x), _f(y); m = _np.maximum(x, y); same = x == y
+    r = _np.where(same, m + 1.0, m + _np.log1p(_np.exp2(-_np.abs(_np.where(same, 0.0 * _np.where(_np.isfinite(x), x, 0.0), x - y)))) / _math.log(2)); return float(r.item()) if plain else r
+def float_power(x, y): return _np.power(_f(x).astype('float64') if _f(x).dtype.kind == 'f' else _f(x), _f(y).astype('float64') if _f(y).dtype.kind == 'f' else _f(y))
+def fmod(x, y):
+    a, b = _a(x), _a(y); one = isinstance(x, (int, float)) and isinstance(y, (int, float))
+    if a.dtype.kind in 'iub' and b.dtype.kind in 'iub':         # whole numbers: the sign of the first one, and 0 for a division by 0
+        t = _np.result_type(a.dtype, b.dtype); t = 'int64' if t == 'bool' else t; a, b = a.astype(t), b.astype(t); z = b == 0; r = _np.abs(a) % _np.where(z, 1, _np.abs(b)); return _plain(_np.where(z, 0, _np.where(a < 0, -r, r)).astype(t), one)
+    a, b, one = _pair_f(x, y); z = (b == 0) | _np.isinf(a) | (a != a) | (b != b); r = _ar.binary(_ar.FMOD, _np.where(z, 1.0, a).astype(a.dtype), _np.where(z, 1.0, b).astype(a.dtype)); return _plain(_np.where(z, float('nan'), r).astype(a.dtype), one)
 def divmod(x, y): return _np.floor_divide(x, y), _np.mod(x, y)
 def modf(x):
     x = _f(x); i = _np.trunc(x)
     return x - i, i
 def frexp(x):
-    m = _map(lambda v: _math.frexp(v)[0], _f(x)); e = _map(lambda v: _math.frexp(v)[1], _f(x), 'int32')
-    return m, e
-def ldexp(x, i): return _map2(lambda u, v: _math.ldexp(u, int(v)), _f(x), _a(i))
+    """The numbers as m * 2^e with 0.5 <= |m| < 1"""
+    one = isinstance(x, (int, float)); a = _f(x); y = a.astype('float64'); low = _np.abs(y) < 2.0 ** -1000; b = _bits(_np.where(low, y * 2.0 ** 54, y)); odd = (y == 0) | ~_np.isfinite(y)
+    m = _np.where(odd, y, _unbits((b & 0x800fffffffffffff - 2 ** 64) | (1022 << 52), 'float64')).astype(a.dtype); e = _np.where(odd, 0, ((b >> 52) & 0x7ff) - 1022 - _np.where(low, 54, 0)).astype('int32'); return _plain(m, one), _plain(e, one)
+def ldexp(x, i):
+    """x * 2^i, in two steps so that neither power overflows"""
+    one = isinstance(x, (int, float)) and isinstance(i, int); a = _f(x); n = _np.clip(_a(i).astype('int64'), -2200, 2200); h = n // 2; q = h // 2; y = a.astype('float64')
+    for k in (q, h - q, (n - h) // 2, n - h - (n - h) // 2): y = y * _np.power(2.0, k.astype('float64'))
+    return _plain(y.astype(a.dtype), one)
 def isposinf(x): x = _f(x); return _np.isinf(x) & (x > 0)
 def isneginf(x): x = _f(x); return _np.isinf(x) & (x < 0)
 def sinc(x):
     x = _f(x); px = x * _math.pi
     return _np.where(x == 0, 1.0, _np.sin(px) / _np.where(x == 0, 1.0, px))
 def fix(x): return _np.trunc(_f(x))
-def nextafter(x, y): return _map2(_math.nextafter, _f(x), _f(y))
-def spacing(x): return _map(lambda v: _math.copysign(_math.ulp(v), v), _f(x))
+def nextafter(x, y):
+    """The next number after x on the way to y"""
+    x, y, one = _pair_f(x, y); i = _bits(x); r = _unbits((i + _np.where((y > x) == (x > 0), 1, -1)).astype(i.dtype), x.dtype); tiny = _unbits(_np.ones((), dtype=i.dtype), x.dtype)
+    r = _np.where((x != x) | (y != y), float('nan'), _np.where(x == y, y, _np.where(x == 0, _np.where(y > 0, tiny, -tiny), r))).astype(x.dtype); return _plain(r, one)
+def spacing(x):
+    """The distance to the next number away from 0"""
+    one = isinstance(x, (int, float)); a = _f(x); y = nextafter(a, copysign(_np.full(a.shape, float('inf'), dtype=a.dtype), a)); return _plain(_np.where(a == 0, _np.abs(y), _np.where(_np.isfinite(a), y - a, float('nan'))).astype(a.dtype), one)
 
 
 def i0(x):
@@ -115,8 +164,17 @@ def i0(x):
     return _map(one, _f(x))
 
 
-def gcd(x, y): return _map2(lambda u, v: _math.gcd(int(u), int(v)), _a(x), _a(y), 'int64')
-def lcm(x, y): return _map2(lambda u, v: _math.lcm(int(u), int(v)), _a(x), _a(y), 'int64')
+def _whole2(x, y):
+    a, b = _a(x), _a(y); one = isinstance(x, int) and isinstance(y, int)
+    if a.dtype.kind not in 'iub' or b.dtype.kind not in 'iub': raise TypeError('this function takes integers')
+    if isinstance(y, int) and a.dtype.kind in 'iu': b = b.astype(a.dtype)
+    elif isinstance(x, int) and b.dtype.kind in 'iu': a = a.astype(b.dtype)
+    t = _np.result_type(a.dtype, b.dtype); t = 'int64' if t == 'bool' else t; return (*_np.broadcast_arrays(a.astype(t), b.astype(t)), one)
+def gcd(x, y):
+    a, b, one = _whole2(x, y); a, b = _np.abs(a), _np.abs(b)
+    while bool((b != 0).any()): z = b == 0; a, b = _np.where(z, a, b), _np.where(z, 0, a % _np.where(z, 1, b))
+    return _plain(a.astype(b.dtype), one)
+def lcm(x, y): a, b, one = _whole2(x, y); g = _a(gcd(a, b)); return _plain(_np.abs(a // _np.where(g == 0, 1, g) * b), one)
 
 
 # complex helpers
@@ -156,17 +214,25 @@ def _int_dtype(*xs):
     return 'bool' if _b.all(str(_a(x).dtype) == 'bool' for x in xs) else 'int64'
 
 
-def bitwise_and(x, y): return _map2(lambda u, v: int(u) & int(v), _a(x), _a(y), _int_dtype(x, y))
-def bitwise_or(x, y): return _map2(lambda u, v: int(u) | int(v), _a(x), _a(y), _int_dtype(x, y))
-def bitwise_xor(x, y): return _map2(lambda u, v: int(u) ^ int(v), _a(x), _a(y), _int_dtype(x, y))
+def _bitop(op, x, y):
+    a, b = _a(x), _a(y); one = isinstance(x, int) and isinstance(y, int)
+    if a.dtype.kind not in 'iub' or b.dtype.kind not in 'iub': raise TypeError('bitwise functions take integers or booleans')
+    if op in (_ar.SHL, _ar.SHR) and a.dtype.kind == b.dtype.kind == 'b': a = a.astype('int8'); b = b.astype('int8')
+    r = _ar.binary(op, a if not isinstance(x, int) or one else x, b if not isinstance(y, int) or one else y); return _plain(r, one)
+def bitwise_and(x, y): return _bitop(_ar.AND, x, y)
+def bitwise_or(x, y): return _bitop(_ar.OR, x, y)
+def bitwise_xor(x, y): return _bitop(_ar.XOR, x, y)
 def invert(x):
     a = _a(x)
-    return _np.logical_not(a) if str(a.dtype) == 'bool' else _map(lambda v: ~int(v), a, str(a.dtype))
+    return _np.logical_not(a) if str(a.dtype) == 'bool' else _ar.binary(_ar.XOR, a, _np.asarray(-1 if a.dtype.kind == 'i' else 2 ** (8 * a.dtype.itemsize) - 1, dtype=a.dtype))
 bitwise_not = bitwise_invert = invert
-def left_shift(x, y): return _map2(lambda u, v: int(u) << int(v), _a(x), _a(y), 'int64')
-def right_shift(x, y): return _map2(lambda u, v: int(u) >> int(v), _a(x), _a(y), 'int64')
+def left_shift(x, y): return _bitop(_ar.SHL, x, y)
+def right_shift(x, y): return _bitop(_ar.SHR, x, y)
 bitwise_left_shift, bitwise_right_shift = left_shift, right_shift
-def bitwise_count(x): return _map(lambda v: bin(abs(int(v))).count('1'), _a(x), 'uint8')
+def bitwise_count(x):
+    """How many bits of |x| are 1"""
+    a = _a(x); a = _np.abs(a) if a.dtype.kind == 'i' else a; b = _np.frombuffer(a.astype('uint8' if a.dtype.kind == 'b' else a.dtype).tobytes(), dtype='uint8').astype('int64'); b = b - ((b >> 1) & 0x55); b = (b & 0x33) + ((b >> 2) & 0x33); b = (b + (b >> 4)) & 0x0f
+    r = b.reshape((*a.shape, -1)).sum(axis=-1); return int(r) if isinstance(x, int) else _a(r).astype('uint8')
 
 
 # ── shape, joining and indexing ──────────────────────────────────────────────
@@ -658,14 +724,8 @@ def nanargmin(a, axis=None):
     return _np.argmin(_nan_fill(a, _np.inf), axis=axis)
 
 
-def nanprod(a, axis=None, keepdims=False): return _np.prod(_nan_fill(a, 1.0), axis=axis, keepdims=keepdims)
 def nancumsum(a, axis=None): return _np.cumsum(_nan_fill(a, 0.0), axis=axis)
 def nancumprod(a, axis=None): return _np.cumprod(_nan_fill(a, 1.0), axis=axis)
-def nanquantile(a, q, axis=None, keepdims=False, method='linear'):
-    r = _np.nanpercentile(a, _np.asarray(q) * 100 if not isinstance(q, (int, float)) else q * 100, axis=axis)
-    return _np.expand_dims(r, axis) if keepdims and axis is not None else r
-
-
 def cumulative_sum(x, axis=None, dtype=None, include_initial=False):
     a = _a(x)
     if axis is None:
@@ -858,19 +918,19 @@ def histogram2d(x, y, bins=10, range=None, density=False, weights=None):
 
 
 def logspace(start, stop, num=50, endpoint=True, base=10.0, dtype=None, axis=0):
-    return _np.power(float(base), _np.linspace(start, stop, num, endpoint=endpoint))
+    b = _f(base); a, c = _np.broadcast_arrays(_f(start), _f(stop)); a, c = _np.broadcast_arrays(a, _np.broadcast_to(c, _np.broadcast_shapes(c.shape, b.shape))); y = _np.linspace(a, c, num, endpoint=endpoint) if a.ndim else _np.linspace(float(a), float(c), num, endpoint=endpoint)
+    r = _np.power(b if b.ndim else float(b), y); r = r if axis == 0 else _np.moveaxis(r, 0, axis); return r if dtype is None else r.astype(dtype)
 
 
 def geomspace(start, stop, num=50, endpoint=True, dtype=None, axis=0):
-    if start == 0 or stop == 0:
-        raise ValueError('Geometric sequence cannot include zero')
-    sign = -1.0 if start < 0 and stop < 0 else 1.0
-    out = _np.power(10.0, _np.linspace(_math.log10(abs(start)), _math.log10(abs(stop)), num, endpoint=endpoint)) * sign
-    if num:
-        out[0] = float(start)
-        if endpoint and num > 1:
-            out[num - 1] = float(stop)
-    return out
+    """Numbers with the same ratio from one to the next; the two ends are exact"""
+    a, c = _np.broadcast_arrays(_f(start), _f(stop))
+    if bool(((a == 0) | (c == 0)).any()): raise ValueError('Geometric sequence cannot include zero')
+    if bool((_np.sign(a) != _np.sign(c)).any()): raise ValueError('Geometric sequence between numbers of different sign needs complex numbers')
+    n = _math.prod((num,)); k = _np.arange(n).astype('float64').reshape((n,) + (1,) * a.ndim) / _b.max(n - 1 if endpoint else n, 1); r = _np.sign(a) * _np.exp(_np.log(_np.abs(a)) * (1 - k) + _np.log(_np.abs(c)) * k)
+    if n: r[0] = a
+    if n > 1 and endpoint: r[-1] = c
+    r = r if axis == 0 else _np.moveaxis(r, 0, axis); return r if dtype is None else r.astype(dtype)
 
 
 def fromfunction(function, shape, dtype='float64', **kw):
@@ -1060,7 +1120,15 @@ def polyfit(x, y, deg, rcond=None, full=False, w=None, cov=False):
         ww = _f(w).reshape(-1)
         A = A * ww[:, None]
         y = y * (ww if y.ndim == 1 else ww[:, None])
-    coef = _np.linalg.lstsq(A, y, rcond=rcond)[0]
+    size = _np.sqrt((A * A).sum(axis=0)); size = _np.where(size == 0, 1.0, size); rcond = len(x) * 2.220446049250313e-16 if rcond is None else rcond         # columns of equal length: far more digits for high degrees
+    coef, res, rank, sv = _np.linalg.lstsq(A / size, y, rcond=rcond); coef = coef / (size if coef.ndim == 1 else size[:, None])
+    if full: return coef, res, rank, sv, rcond
+    if cov:
+        V = _np.linalg.inv((A / size).T @ (A / size)) / (size[:, None] * size[None, :]); f = 1.0
+        if cov != 'unscaled':
+            if len(x) <= deg + 1: raise ValueError('the number of data points must exceed order to scale the covariance matrix')
+            f = res / (len(x) - deg - 1)
+        return coef, V * f if y.ndim == 1 or cov == 'unscaled' else V[:, :, None] * f
     return coef
 
 

@@ -261,11 +261,9 @@ def _svd_nd(d, full):
     m, n = d.shape[-2:]; batch, cnt = d.shape[:-2], _prod(d.shape[:-2]); k, l = min(m, n), max(m, n); wide = m < n
     if not (k and cnt): raise ValueError("svd: the matrix is empty")
     w = _f64(d if wide else _mt(d)); v, s = _zeros(cnt * k * k), _zeros(cnt * k)      # rows of w: the k short vectors, each l long
-    if full and l > k:
-        ok = _run(6, w, v, s, cnt, l, k, 0); rows = zeros((cnt, l, l), _F64); rows[:, :k] = _doubles(w, (cnt, k, l))
-        _run(6, rows._get_buf(), _zeros(cnt * l * l), _zeros(cnt * l), cnt, l, l, 1)     # fills the zero rows so that all are orthonormal
-        big = rows.reshape(batch + (l, l)).astype(d.dtype)
-    else: ok = _run(6, w, v, s, cnt, l, k, 1); big = _out(w, batch + (k, l), d)
+    ok = _run(6, w, v, s, cnt, l, k, 1); big = _out(w, batch + (k, l), d)
+    if full and l > k and all(ok):                                                    # the other l - k rows: the rest of an orthogonal matrix that starts with these
+        rest = _mt(_nd(qr(wrap(_mt(_doubles(w, batch + (k, l))).copy()), 'complete')[0])).astype(d.dtype).copy(); rest[..., :k, :] = big; big = rest
     if not all(ok): raise LinAlgError("svd did not converge (does the matrix hold inf or nan?)")
     small, S = _out(v, batch + (k, k), d), _out(s, batch + (k,), d)
     return (_mt(small).copy(), S, big) if wide else (_mt(big).copy(), S, small)

@@ -33,6 +33,16 @@ class NDArray(_C.ArrayBase):
     def itemsize_of(dtype) -> int:
         return _resolve_dtype(dtype).itemsize
 
+    # ── as a complex number ──
+    @property
+    def real(self): return self
+    @real.setter
+    def real(self, v): self[...] = v
+    @property
+    def imag(self): return zeros(self.shape, self.dtype)
+    def conj(self): return self
+    conjugate = conj
+
     # ── contents ──
     def to_flat_list(self) -> list:
         return self._get_buf().tolist()
