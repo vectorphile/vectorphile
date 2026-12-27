@@ -417,7 +417,7 @@ def vmap(fn, in_dims=0, out_dims=0, randomness='error'):
 
 def _numbers(d, edge):
     """How to write the numbers of an array: a function to text."""
-    if d.dtype.kind != 2: return lambda v: str(v)
+    if d.dtype.kind != 'f': return lambda v: str(v)
     v = [_b.abs(x) for x in (d if d.size <= 1000 else _edges(d, edge)).to_flat_list() if x and math.isfinite(x)]
     if not v: return lambda x: f'{x:.0f}.' if math.isfinite(x) else str(x)
     lo, hi = _b.min(v), _b.max(v)

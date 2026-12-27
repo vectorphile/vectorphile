@@ -239,7 +239,7 @@ class _Types:
         if isinstance(x, Index):
             x = x.values
         if isinstance(x, _NDArray):
-            return 'b' if x.dtype == 'bool' else 'i' if x.dtype.kind == 1 else 'f'
+            return 'b' if x.dtype == 'bool' else 'i' if x.dtype.kind in 'iu' else 'f'
         if isinstance(x, _vnp.ObjectArray):
             return 'O'
         if x is _DATETIME or str(x).startswith('datetime64'):

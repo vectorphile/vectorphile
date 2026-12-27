@@ -45,7 +45,7 @@ from vectorphile.distributed.process_group import (
     broadcast,
     barrier,
 )
-from vectorphile.distributed.ddp import DistributedDataParallel as _DDP_v2
+from vectorphile.distributed.ddp import DistributedDataParallel
 from vectorphile.core.tensor import Tensor
 
 
@@ -279,113 +279,9 @@ class DataParallel:
 
 # ── DistributedDataParallel ───────────────────────────────────────────────────
 
-class DistributedDataParallel:
-    """Multi-process DDP with gradient all-reduce.
-
-    New API (Phase 7): call after init_process_group(), pass only model.
-    Auto-hooks: backward hooks on each parameter fire all_reduce automatically
-    so the user does not need to call all_reduce_grads() manually.
-
-    Args:
-        model      : Module (each process gets its own copy)
-        rank       : (legacy) this process's rank — omit to use get_rank()
-        world_size : (legacy) total workers — omit to use get_world_size()
-    """
-
-    def __init__(self, model: Module, rank: int = -1, world_size: int = -1,
-                 shared_grads: Optional[List] = None):
-        self.model = model
-        self.rank = rank if rank >= 0 else get_rank()
-        self.world_size = world_size if world_size > 0 else get_world_size()
-        self._shared_grads = shared_grads
-        self._hooks: List = []
-        self._pending_reduce: int = 0
-        # Register post-backward hooks on all leaf params
-        self._register_grad_hooks()
-
-    def _register_grad_hooks(self) -> None:
-        """Register hooks on all parameters to call all_reduce after each .backward()."""
-        if self.world_size <= 1:
-            return
-        # Count leaf params
-        all_params = list(self._all_params())
-        self._pending_reduce = len(all_params)
-
-        def _make_hook(param):
-            def _hook(grad_tensor):
-                """Called when this param's gradient is computed during backward."""
-                if grad_tensor is None:
-                    return grad_tensor
-                # All-reduce this single gradient
-                if is_initialized():
-                    gd = grad_tensor._data
-                    flat_list = list(gd.to_flat_list()) if hasattr(gd, 'to_flat_list') else [float(x) for x in gd]
-                    import array as _a_hook2
-                    buf = _a_hook2.array('f', [float(v) for v in flat_list])
-                    try:
-                        all_reduce(buf)
-                        # Divide by world_size (all_reduce sums, we want average)
-                        reduced = [v / self.world_size for v in buf]
-                        from vectorphile._core.ndarray import NDArray as _NDA_hook, _c_strides as _cs_hook, _DType as _DT_hook
-                        new_buf = _a_hook2.array('f', [float(v) for v in reduced])
-                        new_data = _NDA_hook(new_buf, gd.shape, _cs_hook(gd.shape), _DT_hook('float32'))
-                        return Tensor(new_data)
-                    except Exception:
-                        pass
-                return grad_tensor
-            return _hook
-
-        import array as _arr_hook
-        for param in all_params:
-            if hasattr(param, '_grad_hooks'):
-                hook = _make_hook(param)
-                param._grad_hooks.append(hook)
-                self._hooks.append((param, hook))
-
-    def _all_params(self):
-        """Iterate over all parameters in the model."""
-        for p in self.model._parameters.values():
-            yield p
-        for mod in self.model._modules.values():
-            for p in mod._parameters.values():
-                yield p
-
-    def remove_hooks(self) -> None:
-        """Remove all registered backward hooks."""
-        for param, hook in self._hooks:
-            if hasattr(param, '_grad_hooks') and hook in param._grad_hooks:
-                param._grad_hooks.remove(hook)
-        self._hooks.clear()
-
-    def __call__(self, *args, **kwargs):
-        return self.forward(*args, **kwargs)
-
-    def forward(self, *args, **kwargs) -> Any:
-        return self.model(*args, **kwargs)
-
-    def all_reduce_grads(self) -> None:
-        """Manually average gradients across all workers (use when auto-hooks disabled).
-
-        Calls all_reduce() on each parameter gradient and divides by world_size.
-        """
-        if self.world_size == 1:
-            return
-        for param in self._all_params():
-            if param.grad is None:
-                continue
-            if is_initialized():
-                gd = param.grad._data
-                flat_list = list(gd.to_flat_list()) if hasattr(gd, 'to_flat_list') else [float(x) for x in gd]
-                import array as _ab
-                abuf = _ab.array('f', [float(v) for v in flat_list])
-                try:
-                    all_reduce(abuf)
-                    reduced = [v / self.world_size for v in abuf]
-                    from vectorphile._core.ndarray import NDArray as _NDAAG, _c_strides as _csAG, _DType as _DTAG
-                    new_buf = _ab.array('f', [float(v) for v in reduced])
-                    param.grad._data = _NDAAG(new_buf, gd.shape, _csAG(gd.shape), _DTAG('float32'))
-                except Exception:
-                    pass
+def all_reduce_inplace(tensor: 'Tensor', op: str = 'sum') -> None:
+    """Another name of all_reduce"""
+    all_reduce(tensor, op)
 
 
 def launch(fn: Callable, world_size: int, *args) -> None:
@@ -439,112 +335,6 @@ def spawn_workers(fn: Callable, nprocs: int, *args,
         if errors:
             raise RuntimeError('spawn_workers: workers failed: ' + '; '.join(errors))
     return procs
-
-
-def all_reduce_inplace(tensor: 'Tensor', op: str = 'sum') -> None:
-    """All-reduce a Tensor's data in-place across all workers.
-
-    When the process group is not initialized (single-process mode), this
-    is a no-op. When initialized, it calls all_reduce() on the flat buffer
-    and writes the result back into the tensor's _data.
-
-    Args:
-        tensor: VP Tensor whose .data will be modified in-place
-        op: 'sum' (default) or 'mean'
-    """
-    if not is_initialized():
-        return
-    import array as _a
-    from vectorphile._core.ndarray import NDArray as _NDA_ar, _c_strides as _cs_ar, _DType as _DT_ar
-    gd = tensor._data
-    flat = list(gd.to_flat_list() if hasattr(gd, 'to_flat_list') else gd)
-    buf = _a.array('f', [float(v) for v in flat])
-    all_reduce(buf)
-    ws = get_world_size()
-    if op == 'mean' and ws > 1:
-        for i in range(len(buf)):
-            buf[i] /= ws
-    sh = gd.shape if hasattr(gd, 'shape') else (len(buf),)
-    tensor._data = _NDA_ar(buf, sh, _cs_ar(sh), _DT_ar('float32'))
-
-
-def barrier() -> None:
-    """Synchronize all processes (no-op in single-process mode)."""
-    if not is_initialized():
-        return
-    try:
-        import ctypes as _ct
-        _grp = _get_group()
-        if _grp is not None and hasattr(_grp, 'barrier'):
-            _grp.barrier()
-    except Exception:
-        pass
-
-
-def broadcast(tensor: 'Tensor', src: int = 0) -> None:
-    """Broadcast tensor from rank src to all other ranks (in-place, no-op in single-process mode)."""
-    if not is_initialized():
-        return
-    if get_rank() == src:
-        pass  # already has the data
-    # In single-process / stub mode this is effectively a no-op
-    # (all workers have the same tensor values when initialized from the same seed)
-
-
-def scatter(tensor_list, src: int = 0) -> 'Tensor':
-    """Scatter a list of tensors from src to each rank. Returns the local tensor.
-
-    In single-process mode (no init), returns tensor_list[0] if available.
-    """
-    if not is_initialized():
-        return tensor_list[0] if tensor_list else None
-    rank = get_rank()
-    if rank < len(tensor_list):
-        return tensor_list[rank]
-    return tensor_list[0]
-
-
-def gather(tensor: 'Tensor', dst: int = 0) -> list:
-    """Gather tensors from all ranks to dst. Returns list at dst, empty list elsewhere.
-
-    In single-process mode, returns [tensor].
-    """
-    if not is_initialized():
-        return [tensor]
-    rank = get_rank()
-    if rank == dst:
-        return [tensor]
-    return []
-
-
-def reduce_scatter(output: 'Tensor', input_list: list, op: str = 'sum') -> None:
-    """Reduce then scatter to all ranks.
-
-    In single-process mode, copies input_list[0] data into output in-place.
-    """
-    if not is_initialized():
-        if input_list:
-            try:
-                output._data = input_list[0]._data
-            except Exception:
-                pass
-        return
-    if input_list:
-        all_reduce_inplace(input_list[0], op=op)
-        try:
-            output._data = input_list[0]._data
-        except Exception:
-            pass
-
-
-def all_gather(tensor: 'Tensor') -> list:
-    """Gather tensors from all ranks and return as list to everyone.
-
-    In single-process mode, returns [tensor].
-    """
-    if not is_initialized():
-        return [tensor]
-    return [tensor]
 
 
 # ── Gradient Compression ─────────────────────────────────────────────────────

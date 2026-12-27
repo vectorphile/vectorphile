@@ -27,6 +27,7 @@ from vectorphile.core import unary as _u
 from vectorphile.core.engine import enable_grad, grad_mode, record, record_many, wrap
 
 _F32, _F64, _I64, _BOOL = _DType('float32'), _DType('float64'), _DType('int64'), _DType('bool')
+_RANK = {'b': 0, 'i': 1, 'u': 1, 'f': 2, 'c': 3}                # which kind of number can hold which
 _CODES = {name: code for code, name in _KERNEL_CODES.items()}
 _STORED = {c: {'e': 'H', 'E': 'H', '?': 'B'}.get(c, c) for c in _KERNEL_CODES}
 _ALL = slice(None)
@@ -132,7 +133,7 @@ def _put_along(z, ax, i, y, mode):
 
 def _along(x, ax, i):
     if i.ndim != x.ndim: raise ValueError(f"the index has {i.ndim} dimensions, the tensor {x.ndim}")
-    if i.dtype.kind != 1: raise TypeError("an index must hold integers")
+    if i.dtype.kind not in 'iu': raise TypeError("an index must hold integers")
     if any_(n > m for k, (n, m) in enumerate(zip(i.shape, x.shape)) if k != ax): raise ValueError(f"an index of shape {i.shape} does not fit a tensor of shape {x.shape} along dimension {ax}")
     return i.astype(_I64, copy=False)
 
@@ -1760,7 +1761,7 @@ def assign(x, r):
     if type(a) is NDArray and type(b) is NDArray:
         if a.shape != b.shape: raise RuntimeError(f"an operation in place cannot change the shape {a.shape} to {b.shape}")
         if b.dtype is not a.dtype:
-            if b.dtype.kind > a.dtype.kind: raise RuntimeError(f"a result of type {b.dtype} cannot be stored in a tensor of type {a.dtype}")
+            if _RANK[b.dtype.kind] > _RANK[a.dtype.kind]: raise RuntimeError(f"a result of type {b.dtype} cannot be stored in a tensor of type {a.dtype}")
             b = b.astype(a.dtype)
         if _C.sole(a) and _C.sole(b): x._data = b              # nobody else sees this memory: no need to copy
         else: a[...] = b

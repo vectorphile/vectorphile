@@ -1,4 +1,4 @@
-"""vectorphile.onnx: the exporter's graphs (structure, always) and their numbers in onnxruntime (when it is installed)."""
+"""vectorphile.onnx: the exporter's graphs (structure) and their numbers, in vectorphile's own runner and in onnxruntime (when it is installed)."""
 import io
 import os
 import struct
@@ -73,8 +73,10 @@ def _export(model, args, **kw):
     return f.getvalue()
 
 
-def _ort():
-    return pytest.importorskip('onnxruntime')
+@pytest.fixture(params=['vectorphile', 'onnxruntime'])
+def ort(request):
+    """Both runners must give the model's numbers; onnxruntime only where it is installed"""
+    return vonnx if request.param == 'vectorphile' else pytest.importorskip('onnxruntime')
 
 
 def _close(model, sess, feeds, tol=1e-4):
@@ -193,10 +195,9 @@ def test_hf_padding_mask_is_traced():
     assert 'Not' in ops or 'Equal' in ops   # the mask comparison is in the graph, though the example mask has no padding
 
 
-# ---------------------------------------------------------------- numbers, against onnxruntime
+# ---------------------------------------------------------------- numbers, in both runners
 
-def test_cnn_matches_onnxruntime():
-    ort = _ort()
+def test_cnn_matches_onnxruntime(ort):
     vp.manual_seed(0)
     m = nn.Sequential(nn.Conv2d(3, 8, 3, padding=1), nn.BatchNorm2d(8), nn.ReLU(), nn.MaxPool2d(2), nn.Conv2d(8, 16, 3, stride=2),
                       nn.SiLU(), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(16, 5)).eval()
@@ -204,8 +205,7 @@ def test_cnn_matches_onnxruntime():
     _close(m, s, {'x': vp.randn(5, 3, 16, 16)})
 
 
-def test_lstm_and_attention_match_onnxruntime():
-    ort = _ort()
+def test_lstm_and_attention_match_onnxruntime(ort):
     vp.manual_seed(0)
 
     class M(nn.Module):
@@ -226,8 +226,7 @@ def test_lstm_and_attention_match_onnxruntime():
     _close(m, s, {'ids': vp.randint(0, 30, (3, 14))})
 
 
-def test_scan_matches_onnxruntime_at_other_lengths():
-    ort = _ort()
+def test_scan_matches_onnxruntime_at_other_lengths(ort):
 
     def step(states, xs):
         h = vp.tanh(states[0] * 0.9 + xs[0])
@@ -242,8 +241,7 @@ def test_scan_matches_onnxruntime_at_other_lengths():
     _close(m, s, {'x': vp.randn(3, 11, 4)})
 
 
-def test_llama_matches_onnxruntime_with_padding():
-    ort = _ort()
+def test_llama_matches_onnxruntime_with_padding(ort):
     import vectorphile.transformers as T
     vp.manual_seed(0)
     lm = T.LlamaForCausalLM(T.LlamaConfig(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,

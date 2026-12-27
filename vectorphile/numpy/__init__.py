@@ -49,8 +49,8 @@ class _ScalarMeta(type):
         return f"<class 'numpy.{cls.__name__}'>"
 
 
-def _is_int(v): return isinstance(v, int) and not isinstance(v, bool) or isinstance(v, _NDArray) and v.ndim == 0 and v.dtype.kind == 1
-def _is_float(v): return isinstance(v, float) or isinstance(v, _NDArray) and v.ndim == 0 and v.dtype.kind == 2
+def _is_int(v): return isinstance(v, int) and not isinstance(v, bool) or isinstance(v, _NDArray) and v.ndim == 0 and v.dtype.kind in 'iu'
+def _is_float(v): return isinstance(v, float) or isinstance(v, _NDArray) and v.ndim == 0 and v.dtype.kind == 'f'
 
 
 def _scalar_type(name, conv, check, kind, abstract=False):
@@ -421,7 +421,7 @@ def _infer(flat):
         elif isinstance(v, str):
             kinds.add('U')
         elif isinstance(v, _NDArray) and v.ndim == 0:
-            kinds.add({0: 'b', 1: 'i', 2: 'f', 3: 'c'}[v.dtype.kind])
+            kinds.add('i' if v.dtype.kind == 'u' else v.dtype.kind)
         else:
             kinds.add('O')
     if kinds <= {'b'}:
@@ -510,7 +510,8 @@ def frombuffer(buffer, dtype='float64', count=-1, offset=0):
     name = dtype.lstrip('<>=|') if isinstance(dtype, str) else _dtype_name(dtype)
     if len(name) == 2:
         name = {'u': 'uint', 'i': 'int', 'f': 'float', 'b': 'bool'}.get(name[0], '?') + ('' if name[0] == 'b' else str(8 * int(name[1])))
-    code = {'uint8': 'B', 'bool': 'B', 'int8': 'b', 'uint16': 'H', 'int16': 'h', 'uint32': 'I', 'int32': 'i', 'uint64': 'Q', 'int64': 'q', 'float32': 'f', 'float64': 'd'}.get(name)
+    code = {'uint8': 'B', 'bool': 'B', 'int8': 'b', 'uint16': 'H', 'int16': 'h', 'uint32': 'I', 'int32': 'i', 'uint64': 'Q', 'int64': 'q', 'float32': 'f', 'float64': 'd',
+            'float16': 'H', 'bfloat16': 'H'}.get(name)
     if code is None:
         raise TypeError(f'frombuffer does not support dtype {dtype!r}')
     buf = _a.array(code)
@@ -614,14 +615,14 @@ def _py(r):
 
 
 def _float_for_mean(a):
-    return a if a.dtype.kind == 2 else a.astype('float64')
+    return a if a.dtype.kind == 'f' else a.astype('float64')
 
 
 def sum(a, axis=None, dtype=None, keepdims=False):
     a = _num_a(a)
     if a.dtype == 'bool':
         a = a.astype('int64')
-    r = a.sum(axis=axis, keepdims=keepdims) if a.size else _N.zeros((), a.dtype if a.dtype.kind != 2 else 'float64')
+    r = a.sum(axis=axis, keepdims=keepdims) if a.size else _N.zeros((), a.dtype if a.dtype.kind != 'f' else 'float64')
     r = r.astype(_dtype_name(dtype)) if dtype is not None else r
     return _py(r) if axis is None and not keepdims else r
 
@@ -857,8 +858,8 @@ def _unary(x, name, scalar, keep_int=False):
         except (ValueError, OverflowError):   # NumPy gives nan/inf where math raises
             return _py(_unary(array([float(x)]), name, scalar, keep_int)[0]) if True else nan
     a = _num_a(x)
-    if a.dtype.kind != 2:
-        if keep_int and a.dtype.kind == 1:
+    if a.dtype.kind != 'f':
+        if keep_int and a.dtype.kind in 'iu':
             return a.astype('float64')
         a = a.astype('float64')
     from vectorphile._core import arith as _A
@@ -882,7 +883,7 @@ def round(a, decimals=0, out=None):
     if isinstance(a, (int, float)):
         return _b.round(a, decimals) if decimals else float(_b.round(a))
     a = _num_a(a)
-    if a.dtype.kind == 1:
+    if a.dtype.kind in 'iu':
         return a.copy()
     if not decimals:
         return a.round()
@@ -917,7 +918,7 @@ def minimum(x1, x2, out=None):
 
 def _nan_or(a, b, cond):
     # NumPy's maximum/minimum propagate NaN from either side
-    if isinstance(a, _NDArray) and a.dtype.kind == 2:
+    if isinstance(a, _NDArray) and a.dtype.kind == 'f':
         cond = cond | (a != a)
     return cond
 
@@ -953,21 +954,21 @@ def isnan(x):
     a = _a(x)
     if isinstance(a, ObjectArray):
         return _fromlist([isinstance(v, float) and v != v for v in a._v], 'bool').reshape(a.shape)
-    return a != a if a.dtype.kind == 2 else _N.zeros(a.shape, 'bool')
+    return a != a if a.dtype.kind == 'f' else _N.zeros(a.shape, 'bool')
 
 
 def isinf(x):
     if isinstance(x, (int, float)):
         return x in (inf, -inf)
     a = _num_a(x)
-    return (a == inf) | (a == -inf) if a.dtype.kind == 2 else _N.zeros(a.shape, 'bool')
+    return (a == inf) | (a == -inf) if a.dtype.kind == 'f' else _N.zeros(a.shape, 'bool')
 
 
 def isfinite(x):
     if isinstance(x, (int, float)):
         return _math.isfinite(x)
     a = _num_a(x)
-    return (a == a) & (a != inf) & (a != -inf) if a.dtype.kind == 2 else _N.ones(a.shape, 'bool')
+    return (a == a) & (a != inf) & (a != -inf) if a.dtype.kind == 'f' else _N.ones(a.shape, 'bool')
 
 
 def isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
@@ -1051,9 +1052,9 @@ def _common(arrays):
     if len(names) <= 1:
         return arrays
     kinds = {x.dtype.kind for x in arrays}
-    if 2 in kinds:
-        target = 'float64' if (1 in kinds or 'float64' in names) else _b.max((x.dtype for x in arrays if x.dtype.kind == 2), key=lambda d: d.itemsize)
-    elif 1 in kinds:
+    if 'f' in kinds:
+        target = 'float64' if (kinds & {'i', 'u'} or 'float64' in names) else _b.max((x.dtype for x in arrays if x.dtype.kind == 'f'), key=lambda d: d.itemsize)
+    elif kinds & {'i', 'u'}:
         target = 'int64'
     else:
         return arrays
@@ -1232,7 +1233,7 @@ def argsort(a, axis=-1, kind=None, order=None):
 
 def _stable_argsort(a, axis):
     # the native sort is stable and puts NaN last, as NumPy does; complex values have no native order
-    if a.dtype.kind == 3:
+    if a.dtype.kind == 'c':
         vals = a.tolist()
         return _int_arr(sorted(range(len(vals)), key=lambda i: (vals[i].real, vals[i].imag)))
     return a.argsort(axis)
@@ -1240,7 +1241,7 @@ def _stable_argsort(a, axis):
 
 def lexsort(keys, axis=-1):
     keys = [_a(k) for k in keys]
-    if _b.any(isinstance(k, ObjectArray) or k.dtype.kind == 3 or k.ndim != 1 for k in keys):
+    if _b.any(isinstance(k, ObjectArray) or k.dtype.kind == 'c' or k.ndim != 1 for k in keys):
         keys = [k.tolist() for k in keys]
         return _int_arr(sorted(range(len(keys[0])), key=lambda i: tuple(_sort_key(k[i]) for k in reversed(keys))))
     order = keys[0].argsort()
@@ -1276,7 +1277,7 @@ def unique(ar, return_index=False, return_inverse=False, return_counts=False, ax
                 cnt[r] = cnt.get(r, 0) + 1
             extra.append(array([cnt[r] for r in vals]))
         return (out, *extra) if extra else out
-    if not isinstance(a, ObjectArray) and a.dtype.kind != 3 and a.size:
+    if not isinstance(a, ObjectArray) and a.dtype.kind != 'c' and a.size:
         return _unique_native(a.reshape(-1), return_index, return_inverse, return_counts)
     flat = a._v if isinstance(a, ObjectArray) else a.reshape(-1).tolist()
     n = len(flat)
@@ -1314,7 +1315,7 @@ def _unique_native(a, return_index, return_inverse, return_counts):
     new[0] = True
     if n > 1:
         step = v[1:] != v[:-1]
-        if a.dtype.kind == 2:                            # all NaNs count as one value
+        if a.dtype.kind == 'f':                            # all NaNs count as one value
             step = step & (v[:-1] == v[:-1])
         new[1:] = step
     start = nonzero(new)[0]
@@ -1359,9 +1360,9 @@ def where(condition, x=None, y=None):
     ya = _num_a(ya) if not isinstance(ya, (int, float)) else ya
     if isinstance(xa, _NDArray) and isinstance(ya, _NDArray):
         xa, ya = _common([xa, ya])
-    elif isinstance(xa, _NDArray) and isinstance(ya, float) and xa.dtype.kind != 2:
+    elif isinstance(xa, _NDArray) and isinstance(ya, float) and xa.dtype.kind != 'f':
         xa = xa.astype('float64')
-    elif isinstance(ya, _NDArray) and isinstance(xa, float) and ya.dtype.kind != 2:
+    elif isinstance(ya, _NDArray) and isinstance(xa, float) and ya.dtype.kind != 'f':
         ya = ya.astype('float64')
     return _O.where(c, xa, ya)
 
@@ -1405,7 +1406,7 @@ def setdiff1d(a, b): sb = set(_a(b).tolist()); return unique(array([v for v in _
 
 def bincount(x, weights=None, minlength=0):
     x = _num_a(x)
-    if x.size and x.dtype.kind == 2:
+    if x.size and x.dtype.kind == 'f':
         raise TypeError("Cannot cast array data from dtype('float64') to dtype('int64') according to the rule 'safe'")
     w = None if weights is None else _num_a(weights).astype('float64')
     return _O.bincount(x.astype('int64'), w, minlength)

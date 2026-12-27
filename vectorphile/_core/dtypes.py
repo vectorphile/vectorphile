@@ -14,11 +14,11 @@ class _DType(str):
         if self is None:
             self = str.__new__(cls, name)
             floating = 'float' in name
-            self.kind = 0 if name == 'bool' else 2 if floating else 3 if 'complex' in name else 1
+            self.kind = 'b' if name == 'bool' else 'f' if floating else 'c' if 'complex' in name else 'u' if name[:1] == 'u' else 'i'   # as NumPy's
             self.typecode = _TYPECODES.get(name)               # what array.array stores it as
             self.itemsize = _SIZES.get(self.typecode, 16 if name == 'complex128' else 8)
             self.is_floating_point = floating
-            self.is_complex = self.kind == 3
+            self.is_complex = self.kind == 'c'
             self.is_signed = name != 'bool' and name[:1] != 'u'
             cls._made[name] = self
         return self

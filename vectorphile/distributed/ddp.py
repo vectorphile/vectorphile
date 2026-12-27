@@ -1,66 +1,42 @@
-"""
-DistributedDataParallel (DDP) — gradient synchronisation wrapper.
+"""DistributedDataParallel: one model in several processes, each with its own part of the data.
 
-Hooks into every parameter's backward pass to AllReduce gradients across
-all ranks after each backward() call. Loss must be averaged before backward
-(divide by world_size, or use mean reduction in loss functions).
-
-Usage:
-    dist.init_process_group(rank=rank, world_size=N, ...)
-    model = vp.nn.Linear(H, H)
-    model = dist.DistributedDataParallel(model)
-    loss = loss_fn(model(x), y)
-    loss.backward()           # grads AllReduced automatically
-    optimizer.step()
-    optimizer.zero_grad()
-"""
+    dist.init_process_group(rank=rank, world_size=n)
+    model = dist.DistributedDataParallel(model)                # all start from the weights of rank 0
+    loss_fn(model(x), y).backward()                            # every gradient becomes the mean over the processes
+    optimizer.step()"""
 from __future__ import annotations
 from vectorphile.nn.module import Module
-from vectorphile.core.tensor import Tensor
 from . import process_group as _pg
 
 
 class DistributedDataParallel(Module):
-    """
-    Wraps a module to synchronise gradients after each backward pass.
-    Transparent to the optimizer and forward pass.
-    """
+    """rank and world_size are those of the process group; they are accepted for older code."""
 
-    def __init__(self, module: Module, process_group=None):
+    def __init__(self, module: Module, rank: int = -1, world_size: int = -1, shared_grads=None, process_group=None):
         super().__init__()
         self.module = module
-        self._pg = process_group  # reserved for future multi-group support
-        # Share parameters so the optimizer sees them directly
-        self._parameters = module._parameters
-        self._modules['module'] = module
+        self.rank, self.world_size = _pg.get_rank() if rank < 0 else rank, _pg.get_world_size() if world_size < 1 else world_size
+        self._handles = []
+        if _pg.get_world_size() > 1:
+            for t in [*module.parameters(), *module.buffers()]: _pg.broadcast(t)
+            self._handles = [p.register_hook(self._mean) for p in module.parameters() if p.requires_grad]
 
-    def forward(self, *args, **kwargs):
-        return self.module(*args, **kwargs)
+    @property
+    def model(self): return self.module
 
-    def _sync_gradients(self):
-        """AllReduce all parameter gradients and average across ranks."""
-        W = _pg.get_world_size()
-        if W <= 1:
-            return
-        for param in self.module.parameters():
-            if param.grad is not None:
-                _pg.all_reduce(param.grad, op='sum')
-                # Average: divide by world_size
-                gd = param.grad._data
-                from vectorphile._core.ndarray import NDArray as _NDA
-                if isinstance(gd, _NDA) and gd._buf is not None:
-                    n = len(gd._buf)
-                    inv_w = 1.0 / W
-                    for i in range(n):
-                        gd._buf[i] *= inv_w
-                else:
-                    param.grad = Tensor(
-                        param.grad._data.__truediv__(W),
-                        requires_grad=False)
+    @staticmethod
+    def _mean(grad):
+        g = grad.detach().clone(); _pg.all_reduce(g, 'mean'); return g
 
-    def backward_hook(self):
-        """Call after loss.backward() to sync grads."""
-        self._sync_gradients()
+    def forward(self, *args, **kwargs): return self.module(*args, **kwargs)
 
-    def __repr__(self):
-        return f'DistributedDataParallel(\n  {repr(self.module)}\n)'
+    def remove_hooks(self):
+        """Gradients stay those of this process from now on; all_reduce_grads() averages them when wanted"""
+        for h in self._handles: h.remove()
+        self._handles = []
+
+    def all_reduce_grads(self):
+        """Averages the gradients over the processes, for use after remove_hooks()"""
+        if self._handles: return                               # done already, during backward
+        for p in self.module.parameters():
+            if p.grad is not None: _pg.all_reduce(p.grad, 'mean')

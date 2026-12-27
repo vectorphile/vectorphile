@@ -412,7 +412,7 @@ class Series:
             index = Index(keys)
         elif isinstance(data, NDArray):
             v = data.reshape(-1) if data.ndim > 1 else data
-            k = 'b' if v.dtype == 'bool' else 'i' if v.dtype.kind == 1 else 'f'
+            k = 'b' if v.dtype == 'bool' else 'i' if v.dtype.kind in 'iu' else 'f'
             if k == 'f' and v.dtype != 'float64':
                 v = v.astype('float64') if v.dtype != 'float32' else v
             if k == 'i' and v.dtype != 'int64':
@@ -667,10 +667,10 @@ class Series:
                 a = a.astype('int64')
             if isinstance(o, NDArray) and o.dtype == 'bool' and name in ('add', 'sub', 'mul', 'truediv'):
                 o = o.astype('int64')
-            if name == 'truediv' and a.dtype.kind == 1:
+            if name == 'truediv' and a.dtype.kind in 'iu':
                 a = a.astype('float64')
             r = op(o, a) if rop else op(a, o)
-            k = 'b' if r.dtype == 'bool' else 'i' if r.dtype.kind == 1 else 'f'
+            k = 'b' if r.dtype == 'bool' else 'i' if r.dtype.kind in 'iu' else 'f'
             if k == 'f' and r.dtype != 'float64':
                 r = r.astype('float64')
             return self._like(r, k)

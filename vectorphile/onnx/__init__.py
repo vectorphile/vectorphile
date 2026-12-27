@@ -7,13 +7,15 @@
 The model runs once on the example inputs while every operation on values that come from the inputs is recorded (a trace,
 like torch.onnx with dynamo=False): parameters and buffers become initializers, Python control flow is fixed by the example,
 and sizes read from inputs (x.shape) stay symbolic, so the axes named in dynamic_axes can change at run time. An operation
-with no ONNX mapping raises NotImplementedError naming it, rather than producing a wrong graph."""
+with no ONNX mapping raises NotImplementedError naming it, rather than producing a wrong graph.
+
+InferenceSession('model.onnx').run(None, {'image': x}) runs a model, as onnxruntime does (see runtime.py)."""
 import math
 import threading
 
 from vectorphile.onnx import _proto as P
 
-__all__ = ['export', 'is_in_onnx_export', 'OnnxExporterError', 'scan']
+__all__ = ['export', 'is_in_onnx_export', 'OnnxExporterError', 'scan', 'InferenceSession']
 
 _TL = threading.local()
 _INT64_MAX, _INT64_MIN = (1 << 63) - 1, -(1 << 63)
@@ -206,7 +208,9 @@ def _raw(a):
 
 
 def _dt(t):
-    return str(t._data.dtype) if hasattr(t, '_data') else ('float32' if isinstance(t, float) else 'int64')
+    """The type a value has in the file. Half precision becomes float32 throughout: few ONNX operators have it on processors."""
+    d = str(t._data.dtype) if hasattr(t, '_data') else 'float32' if isinstance(t, float) else 'int64'
+    return 'float32' if d in ('float16', 'bfloat16') else d
 
 
 # ===================================================================== interception
@@ -1674,3 +1678,10 @@ def _flatten_outputs(out):
             res.extend(_flatten_outputs(o))
         return res
     return []
+
+
+def __getattr__(name):   # read when first used: exporting does not need it
+    if name == 'InferenceSession':
+        from vectorphile.onnx.runtime import InferenceSession
+        return InferenceSession
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

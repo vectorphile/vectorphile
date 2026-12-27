@@ -491,7 +491,7 @@ def searchsorted(a, values, side='left') -> NDArray:
 
 def bincount(a, weights=None, minlength=0) -> NDArray:
     a = as_array(a).reshape(-1)
-    if a.dtype.kind == 2: a = a.astype(_I64)
+    if a.dtype.kind == 'f': a = a.astype(_I64)
     if a.dtype is not _I64: a = a.astype(_I64)
     if a.size and a.min() < 0: raise ValueError("bincount: negative numbers")
     n = _b.max(a.max() + 1 if a.size else 0, minlength)

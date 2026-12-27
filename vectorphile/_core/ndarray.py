@@ -59,7 +59,7 @@ class NDArray(_C.ArrayBase):
 
     def tobytes(self):
         """The elements' bytes, in row order."""
-        m = memoryview(self._get_buf())
+        m = memoryview(self._codes() if self.dtype in _HALF else self._get_buf())
         return m[:self.size].tobytes()
 
     @classmethod
@@ -79,7 +79,7 @@ class NDArray(_C.ArrayBase):
         return format(self.item(), spec) if self.size == 1 and spec else format(repr(self), spec)
 
     def __index__(self):
-        if self.dtype.kind != 1: raise TypeError("only integer arrays with one element can be used as an index")
+        if self.dtype.kind not in 'iu': raise TypeError("only integer arrays with one element can be used as an index")
         return int(self)
 
     def __contains__(self, value):
@@ -240,7 +240,7 @@ def _last(x, axis):
 def _cumulative(x, axis, op):
     """op: 0 sum, 1 product, 2 maximum, 3 minimum. Without an axis over all elements in order, in the shape of x."""
     shape = x.shape
-    if x.dtype == 'bool' or x.dtype.kind == 1 and op < 2: x = x.astype(_I64)
+    if x.dtype == 'bool' or x.dtype.kind in 'iu' and op < 2: x = x.astype(_I64)
     if axis is None: x = x.reshape(-1); axis = 0
     y, back = _last(x, axis)
     if y.dtype in _HALF: return _cumulative(x.astype(_F32), axis, op).astype(x.dtype).reshape(shape)
@@ -341,7 +341,7 @@ def _from_flat(flat, shape, dtype) -> NDArray:
     if dtype in _HALF: return _from_flat(flat, shape, _F32).astype(dtype)
     if dtype is _BOOL: flat = [1 if v else 0 for v in flat]
     try: buf = _array.array(_TYPECODES[dtype], flat)
-    except TypeError: buf = _array.array(_TYPECODES[dtype], [_b.int(v) if dtype.kind == 1 else _b.float(v) for v in flat])
+    except TypeError: buf = _array.array(_TYPECODES[dtype], [_b.int(v) if dtype.kind in 'iu' else _b.float(v) for v in flat])
     return NDArray(buf, shape, None, dtype)
 
 
@@ -372,7 +372,7 @@ def from_numpy(a) -> NDArray:
 def full(shape, fill_value, dtype=None) -> NDArray:
     if dtype is None: dtype = _BOOL if isinstance(fill_value, _b.bool) else _I64 if isinstance(fill_value, int) else _F32
     dtype = _resolve_dtype(dtype)
-    if dtype.kind == 1 and isinstance(fill_value, float): fill_value = _b.int(fill_value)
+    if dtype.kind in 'iu' and isinstance(fill_value, float): fill_value = _b.int(fill_value)
     if not isinstance(fill_value, (int, float)): fill_value = fill_value.item()
     return _C.full(shape, fill_value, dtype)
 
@@ -448,7 +448,7 @@ def zscore(a, eps=1e-8) -> NDArray:
 def softmax(a, axis=-1, log=False) -> NDArray:
     """softmax along an axis, or its logarithm"""
     if a.dtype in _HALF: return softmax(a.astype(_F32), axis, log).astype(a.dtype)
-    if a.dtype.kind != 2: a = a.astype(_F32)
+    if a.dtype.kind != 'f': a = a.astype(_F32)
     x, back = _last(a, axis)
     if x.dtype is _F32:
         out = _C.buf('f', x.size); n = x.shape[-1]

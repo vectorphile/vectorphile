@@ -19,7 +19,7 @@ def _f(x):
     """As a float array (float64 unless already floating or complex)."""
     a = _a(x)
     k = getattr(a.dtype, 'kind', None)
-    return a if k in (2, 3) or str(a.dtype).startswith(('float', 'complex')) else a.astype('float64')
+    return a if k in ('f', 'c') or str(a.dtype).startswith(('float', 'complex')) else a.astype('float64')
 
 
 def _map(fn, x, dtype='float64'):
@@ -511,7 +511,7 @@ def piecewise(x, condlist, funclist, *args, **kw):
     if len(funclist) == len(condlist) + 1:
         rest = ~_np.any(_np.stack(condlist), axis=0) if condlist else _np.ones(x.shape, 'bool')
         condlist = condlist + [rest]
-    out = _np.zeros(x.shape, dtype=x.dtype if x.dtype.kind == 2 else 'float64')
+    out = _np.zeros(x.shape, dtype=x.dtype if x.dtype.kind == 'f' else 'float64')
     for c, f in zip(condlist, funclist):
         if callable(f):
             vals = _np.zeros(x.shape) if not c.any() else f(x, *args, **kw)
@@ -1331,7 +1331,7 @@ class _FFT:
         import vectorphile as vp
         import vectorphile.fft as F
         x = _a(a)
-        if 'complex' not in str(x.dtype) and x.dtype.kind != 2:
+        if 'complex' not in str(x.dtype) and x.dtype.kind != 'f':
             x = x.astype('float64')
         t = vp.tensor(x)
         fn = getattr(F, name)
