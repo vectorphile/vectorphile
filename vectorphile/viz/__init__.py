@@ -194,12 +194,12 @@ def histogram(data, bins=30, density=False, kde=False, label=None, color=None,
     n, edges, _ = ax.hist(data, bins=bins, density=density, label=label,
                            color=color, alpha=alpha, **kwargs)
     if kde:
-        from scipy.stats import gaussian_kde as _kde
+        from vectorphile.stats import gaussian_kde as _kde
         dl = _to_list(data)
         x_range = [min(dl)+(max(dl)-min(dl))*i/199 for i in range(200)]
         kde_fn = _kde(dl)
         scale = 1.0 if density else (len(dl) * (edges[1] - edges[0]))
-        ax.plot(x_range, kde_fn(x_range) * scale, color=color, linewidth=2)
+        ax.plot(x_range, (kde_fn(x_range) * scale).tolist(), color=color, linewidth=2)
     if label:
         ax.legend(framealpha=0.1, edgecolor='none')
     return ax
@@ -309,17 +309,13 @@ def kdeplot(data, bw_method='scott', color=None, fill=False, alpha=0.3,
     _apply_theme(_current_theme)
     ax = ax or _plt.gca()
     color = color or PALETTES[_current_palette][0]
-    try:
-        from scipy.stats import gaussian_kde as _kde
-        data = _to_list(data)
-        x_range = [min(data)+(max(data)-min(data))*i/199 for i in range(200)]
-        kde_fn = _kde(data, bw_method=bw_method)
-        vals = kde_fn(x_range)
-        ax.plot(x_range, vals, color=color, label=label, linewidth=2, **kwargs)
-        if fill:
-            ax.fill_between(x_range, vals, alpha=alpha, color=color)
-    except ImportError:
-        raise ImportError("scipy required for kdeplot. pip install scipy")
+    from vectorphile.stats import gaussian_kde as _kde
+    data = _to_list(data)
+    x_range = [min(data)+(max(data)-min(data))*i/199 for i in range(200)]
+    vals = _kde(data, bw_method=bw_method)(x_range).tolist()
+    ax.plot(x_range, vals, color=color, label=label, linewidth=2, **kwargs)
+    if fill:
+        ax.fill_between(x_range, vals, alpha=alpha, color=color)
     if label:
         ax.legend(framealpha=0.1, edgecolor='none')
     return ax

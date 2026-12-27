@@ -40,25 +40,6 @@ def _find(name: str) -> bool:
 
 _CUPY_AVAILABLE = _find('cupy')
 
-_numba_cuda = None
-_NUMBA_AVAILABLE = False
-_NUMBA_CUDA = False
-_NUMBA_CHECKED = False
-
-
-def _ensure_numba():
-    global _numba_cuda, _NUMBA_AVAILABLE, _NUMBA_CUDA, _NUMBA_CHECKED
-    if _NUMBA_CHECKED:
-        return
-    _NUMBA_CHECKED = True
-    try:
-        from numba import cuda as _nc
-        _numba_cuda = _nc
-        _NUMBA_AVAILABLE = True
-        _NUMBA_CUDA = _nc.is_available()
-    except Exception:
-        pass
-
 _TRITON_AVAILABLE = False   # set by _probe_third_party()
 
 _METAL_AVAILABLE = False    # set by _probe_third_party()
@@ -172,8 +153,6 @@ def set_backend(name: str) -> None:
     global _BACKEND, _DEVICE
     if name in ('torch', 'metal'):
         _probe_third_party()
-    elif name == 'cuda':
-        _ensure_numba()
     if name == 'auto':
         if _VP_CUDA:
             _BACKEND = 'vp_cuda'; _DEVICE = 'cuda'
@@ -193,8 +172,8 @@ def set_backend(name: str) -> None:
             raise RuntimeError("ARM NEON not detected on this platform.")
         _BACKEND = 'neon'; _DEVICE = 'cpu'
     elif name == 'cuda':
-        if not _NUMBA_CUDA:
-            raise RuntimeError("Numba CUDA not available.")
+        if not _get_cuda_be().is_available():
+            raise RuntimeError("Computing on the GPU is off (vectorphile.cuda.is_available()).")
         _BACKEND = 'cuda'; _DEVICE = 'cuda'
     elif name == 'cupy':
         if not _CUPY_AVAILABLE:
@@ -225,7 +204,7 @@ def set_device(device: str) -> None:
 
 def is_cuda_available() -> bool:
     _ensure_torch()
-    return _TORCH_CUDA or _NUMBA_CUDA or _CUPY_AVAILABLE
+    return _TORCH_CUDA or _CUPY_AVAILABLE or _get_cuda_be().is_available()
 
 def is_torch_available() -> bool:
     _ensure_torch()
@@ -234,10 +213,6 @@ def is_torch_available() -> bool:
 def is_triton_available() -> bool:
     _probe_third_party()
     return _TRITON_AVAILABLE
-
-def is_numba_available() -> bool:
-    _ensure_numba()
-    return _NUMBA_AVAILABLE
 
 def is_metal_available() -> bool:
     """True when Apple Metal/MPS backend is available (Apple Silicon)."""
@@ -251,24 +226,19 @@ def is_arm_neon() -> bool:
 def device_count() -> int:
     if _TORCH_AVAILABLE and _TORCH_CUDA:
         return _torch.cuda.device_count()
-    if _NUMBA_CUDA:
-        return _get_cuda_be().device_count()
-    return 0
+    return _get_cuda_be().device_count()
 
 def memory_info(device_idx: int = 0) -> dict:
     if _TORCH_AVAILABLE and _TORCH_CUDA:
         free, total = _torch.cuda.mem_get_info(device_idx)
         return {'free': free, 'total': total, 'used': total - free}
-    if _NUMBA_CUDA:
-        info = _get_cuda_be().memory_info(device_idx)
-        info['used'] = info['total'] - info['free']
-        return info
-    return {'free': 0, 'total': 0, 'used': 0}
+    info = _get_cuda_be().memory_info(device_idx)
+    return {**info, 'used': info['total'] - info['free']}
 
 def synchronize() -> None:
     if _TORCH_AVAILABLE and _TORCH_CUDA:
         _torch.cuda.synchronize()
-    elif _NUMBA_CUDA:
+    else:
         _get_cuda_be().synchronize()
 
 
@@ -610,7 +580,7 @@ def to_device(array, device: str = 'cpu'):
         buf = _ar.array('f', af)
         t = _torch.frombuffer(buf, dtype=_torch.float32)
         return t.cuda(idx)
-    if _NUMBA_CUDA:
+    if _get_cuda_be().is_available():
         return _get_cuda_be().to_device(array)
     return array
 
@@ -687,8 +657,6 @@ class BackendArray:
             idx = int(device.split(':')[1]) if ':' in device else 0
             buf = _ar.array('f', [float(v) for v in self._data])
             self._gpu = _torch.frombuffer(buf, dtype=_torch.float32).cuda(idx)
-        elif _NUMBA_CUDA:
-            self._gpu = _numba_cuda.to_device(self._data)
 
     @property
     def shape(self): return self._shape

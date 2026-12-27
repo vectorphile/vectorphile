@@ -57,6 +57,11 @@ class NDArray(_C.ArrayBase):
         a = np.frombuffer(self._get_buf(), dtype='bool' if self.dtype == 'bool' else self._get_buf().typecode, count=self.size).reshape(self.shape)
         return a.astype(dtype) if dtype is not None and a.dtype != dtype else a.copy() if copy else a
 
+    def tobytes(self):
+        """The elements' bytes, in row order."""
+        m = memoryview(self._get_buf())
+        return m[:self.size].tobytes()
+
     @classmethod
     def _from_numpy(cls, a):
         return from_numpy(a)
@@ -112,7 +117,13 @@ class NDArray(_C.ArrayBase):
 
     def astype(self, dtype, copy=True):
         if dtype is self.dtype and not copy: return self
-        dtype = _resolve_dtype(dtype)
+        try: dtype = _resolve_dtype(dtype)
+        except TypeError:                                      # text or objects (astype(str)): vectorphile.numpy's ObjectArray
+            from vectorphile import numpy as _vnp
+            try: kind = _vnp._dtype_name(dtype)
+            except TypeError: kind = None
+            if kind in ('str', 'object'): return _vnp.array(self, kind)
+            raise
         if dtype.is_complex: return ComplexNDArray.from_real(self, dtype)
         return self if dtype is self.dtype and not copy else _C.cast(self, dtype)
 

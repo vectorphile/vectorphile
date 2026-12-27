@@ -83,26 +83,21 @@ class SpeculativeSampler:
         Returns:
             (accepted, token) — if not accepted, token is resampled from adjusted distribution.
         """
+        q_dist = draft_prob if isinstance(draft_prob, (list, tuple)) else None
         p = target_probs[draft_token]
-        q = max(draft_prob, 1e-10)
-        accept_prob = min(1.0, p / q)
-
-        if _random.random() < accept_prob:
+        q = max(q_dist[draft_token] if q_dist is not None else draft_prob, 1e-10)
+        if _random.random() < min(1.0, p / q):
             return True, draft_token
-
-        # Resample from p' = normalize(max(0, p - q))
-        adjusted = [max(0.0, target_probs[i] - _softmax_list([0.0] * len(target_probs))[i])
-                    for i in range(len(target_probs))]
-        # simpler: p' ∝ max(0, p_i - q_i) where q_i is draft prob for each token
-        adjusted = [max(0.0, v) for v in target_probs]
-        adjusted[draft_token] = max(0.0, target_probs[draft_token] - draft_prob)
-        s = sum(adjusted)
-        if s < 1e-10:
-            # Uniform fallback
-            adjusted = [1.0 / len(target_probs)] * len(target_probs)
+        # Rejected: resample from p' = normalize(max(0, p - q)) (exact when q_dist is given)
+        if q_dist is not None:
+            adjusted = [max(0.0, pi - qi) for pi, qi in zip(target_probs, q_dist)]
         else:
-            adjusted = [v / s for v in adjusted]
-        return False, _sample_from_probs(adjusted)
+            adjusted = list(target_probs)
+            adjusted[draft_token] = max(0.0, p - q)
+        s = sum(adjusted)
+        if s < 1e-12:
+            return False, _sample_from_probs(list(target_probs))
+        return False, _sample_from_probs([v / s for v in adjusted])
 
 
 class SpeculativeDecoder:
@@ -146,38 +141,33 @@ class SpeculativeDecoder:
 
     def _get_logits(self, model: Module, tokens: List[int]) -> list:
         """Run model forward and return last-token logits as list."""
-        t = Tensor(_nd_arr([float(x) for x in tokens], dtype='float32').reshape((1, len(tokens))))
+        t = Tensor(_nd_arr([int(x) for x in tokens], dtype='int64').reshape((1, len(tokens))))
         with _no_grad_ctx():
             out = model(t)
-        # Expect out shape (1, seq_len, vocab) or (1, vocab)
         d = out._data
-        fl = d.to_flat_list() if hasattr(d, 'to_flat_list') else list(d)
-        sh = d.shape if hasattr(d, 'shape') else (len(fl),)
-        # Take last token's logits
-        if len(sh) == 3:  # (B, T, V)
-            V = sh[2]
-            last = fl[-V:]
-        elif len(sh) == 2:  # (B, V)
-            V = sh[1]
-            last = fl[-V:]
-        else:
-            last = fl
+        last = [float(v) for v in d.reshape((-1, d.shape[-1]))[-1].tolist()] if d.ndim >= 2 else [float(v) for v in d.tolist()]
         if self.vocab_size is None:
             self.vocab_size = len(last)
         return last
 
-    def _apply_sampling(self, logits: list) -> Tuple[list, int]:
-        """Apply temperature/top-k/top-p and sample."""
+    def _probs(self, logits: list) -> list:
+        """The sampling distribution after temperature / top-k / top-p (one-hot at temperature 0)."""
         T = self.temperature
+        if T <= 0:
+            best = max(range(len(logits)), key=logits.__getitem__)
+            return [1.0 if i == best else 0.0 for i in range(len(logits))]
         if T != 1.0:
             logits = [v / T for v in logits]
         if self.top_k > 0:
             logits = _topk_filter(logits, self.top_k)
         if self.top_p < 1.0:
             logits = _topp_filter(logits, self.top_p)
-        probs = _softmax_list(logits)
-        token = _sample_from_probs(probs)
-        return probs, token
+        return _softmax_list(logits)
+
+    def _apply_sampling(self, logits: list) -> Tuple[list, int]:
+        """(probs, sampled token)."""
+        probs = self._probs(logits)
+        return probs, _sample_from_probs(probs)
 
     def generate_step(self, context: List[int]) -> Tuple[List[int], dict]:
         """One speculative decoding step: draft K tokens, verify with target.
@@ -195,7 +185,7 @@ class SpeculativeDecoder:
             self._draft_calls += 1
             probs, tok = self._apply_sampling(logits)
             draft_tokens.append(tok)
-            draft_probs.append(probs[tok])
+            draft_probs.append(probs)
             cur_ctx.append(tok)
 
         # 2. Target scores all K+1 positions (prefix + K drafts)
@@ -209,10 +199,7 @@ class SpeculativeDecoder:
         accepted = 0
         for i, (draft_tok, dprob) in enumerate(zip(draft_tokens, draft_probs)):
             tgt_logits = target_all_logits[len(context) - 1 + i]
-            _, tgt_probs = self._apply_sampling(tgt_logits)
-            tgt_probs_list = tgt_probs if isinstance(tgt_probs, list) else _softmax_list(tgt_logits)
-
-            ok, tok = SpeculativeSampler.accept_or_reject(draft_tok, dprob, tgt_probs_list)
+            ok, tok = SpeculativeSampler.accept_or_reject(draft_tok, dprob, self._probs(tgt_logits))
             new_tokens.append(tok)
             if ok:
                 accepted += 1
@@ -223,8 +210,7 @@ class SpeculativeDecoder:
         if accepted == self.speculate_k:
             tgt_logits = target_all_logits[-1]
             _, tok = self._apply_sampling(tgt_logits)
-            if isinstance(tok, int):
-                new_tokens.append(tok)
+            new_tokens.append(tok)
 
         self._accepted_tokens += accepted
         self._total_tokens += len(new_tokens)
@@ -242,19 +228,13 @@ class SpeculativeDecoder:
 
         Returns list of logits for each position.
         """
-        t = Tensor(_nd_arr([float(x) for x in tokens], dtype='float32').reshape((1, len(tokens))))
+        t = Tensor(_nd_arr([int(x) for x in tokens], dtype='int64').reshape((1, len(tokens))))
         with _no_grad_ctx():
             out = self.target(t)
         d = out._data
-        fl = d.to_flat_list() if hasattr(d, 'to_flat_list') else list(d)
-        sh = d.shape if hasattr(d, 'shape') else (len(fl),)
-        if len(sh) == 3:  # (B, T, V)
-            T, V = sh[1], sh[2]
-            return [fl[i * V:(i + 1) * V] for i in range(T)]
-        elif len(sh) == 2:
-            V = sh[1]
-            return [fl]
-        return [fl]
+        if d.ndim == 3:  # (B, T, V)
+            return [list(r) for r in d[0].tolist()]
+        return [d.reshape((-1, d.shape[-1]))[-1].tolist()]
 
     def generate(
         self,
@@ -264,7 +244,7 @@ class SpeculativeDecoder:
     ) -> List[int]:
         """Generate tokens using speculative decoding."""
         tokens = list(prompt)
-        for _ in range(0, max_new_tokens, self.speculate_k + 1):
+        while len(tokens) - len(prompt) < max_new_tokens:
             new, _ = self.generate_step(tokens)
             tokens.extend(new)
             if eos_token is not None and eos_token in new:
@@ -273,7 +253,7 @@ class SpeculativeDecoder:
                 break
             if len(tokens) - len(prompt) >= max_new_tokens:
                 break
-        return tokens[len(prompt):]
+        return tokens[len(prompt):len(prompt) + max_new_tokens]
 
     def stats(self) -> dict:
         return {
@@ -375,17 +355,15 @@ class MedusaDecoder(Module):
 
     def generate_step(self, context: List[int]) -> List[int]:
         """One Medusa step: predict K+1 tokens, verify with tree attention."""
-        t = Tensor(_nd_arr([float(x) for x in context], dtype='float32').reshape((1, len(context))))
+        t = Tensor(_nd_arr([int(x) for x in context], dtype='int64').reshape((1, len(context))))
         base_logits, head_logits_list = self.forward(t)
 
         # Sample one token from base, one from each head
         new_tokens = []
 
         # Base model token
-        bl = base_logits._data.to_flat_list() if hasattr(base_logits._data, 'to_flat_list') else list(base_logits._data)
-        sh = base_logits._data.shape if hasattr(base_logits._data, 'shape') else (len(bl),)
-        if len(sh) >= 2:
-            V = sh[-1]; bl = bl[-V:]
+        bd = base_logits._data
+        bl = bd.reshape((-1, bd.shape[-1]))[-1].tolist()
         if self.temperature != 1.0:
             bl = [v / self.temperature for v in bl]
         if self.top_k > 0:
@@ -396,10 +374,8 @@ class MedusaDecoder(Module):
 
         # Head tokens
         for hl in head_logits_list:
-            hl_data = hl._data.to_flat_list() if hasattr(hl._data, 'to_flat_list') else list(hl._data)
-            sh = hl._data.shape if hasattr(hl._data, 'shape') else (len(hl_data),)
-            if len(sh) >= 2:
-                V = sh[-1]; hl_data = hl_data[-V:]
+            hd = hl._data
+            hl_data = hd.reshape((-1, hd.shape[-1]))[-1].tolist()
             if self.temperature != 1.0:
                 hl_data = [v / self.temperature for v in hl_data]
             if self.top_k > 0:

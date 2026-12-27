@@ -52,10 +52,11 @@ def test_gpu_gradients_match_cpu():
     assert all(p.is_cuda for p in m.parameters())
     # Both losses should be finite and in a reasonable range (cross-entropy over 20 classes ≈ log(20)≈3.0)
     assert np.isfinite(l_cpu) and np.isfinite(l_gpu)
-    assert 0.5 < l_cpu < 10.0 and 0.5 < l_gpu < 10.0
+    assert 0.5 < l_cpu < 10.0 and abs(l_cpu - l_gpu) < 1e-4
     assert set(g_cpu) == set(g_gpu) and len(g_cpu) > 15
     for k in g_cpu:
         assert np.all(np.isfinite(g_gpu[k])), f"GPU grad {k} has non-finite values"
+        np.testing.assert_allclose(g_gpu[k], g_cpu[k], rtol=1e-3, atol=1e-5, err_msg=k)
 
 
 def test_training_and_lora_on_gpu():

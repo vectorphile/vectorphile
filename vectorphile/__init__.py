@@ -208,6 +208,7 @@ _LAZY_MODULES = {
     'serve': 'vectorphile.serve',
     'uncertainty': 'vectorphile.uncertainty',
     'meta': 'vectorphile.meta',
+    'onnx': 'vectorphile.onnx',
     'agents': 'vectorphile.agents',
     'retrieval': 'vectorphile.retrieval',
     'pipeline': 'vectorphile.pipeline',

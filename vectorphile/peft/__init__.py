@@ -1615,3 +1615,15 @@ __all__ = [
     'PrefixEncoder',
     'grpo_loss', 'policy_gradient_loss', 'sample_tokens',
 ]
+
+
+def __getattr__(name):
+    # HF-peft-compatible API (LoraConfig, get_peft_model, PeftModel, ...) lives in
+    # vectorphile.peft.hf; names not defined here resolve there.
+    if name.startswith('__'):
+        raise AttributeError(name)
+    import importlib; _hf = importlib.import_module("vectorphile.peft.hf")
+    try:
+        return getattr(_hf, name)
+    except AttributeError:
+        raise AttributeError(f"module 'vectorphile.peft' has no attribute {name!r}") from None

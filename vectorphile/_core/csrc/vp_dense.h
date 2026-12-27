@@ -498,6 +498,95 @@ done:
     Py_RETURN_NONE;
 }
 
+/* ── batch norm over (N, C, HW): per channel, two passes in double for the statistics ─────────────────────────────────── */
+static const float *vbn_x, *vbn_w, *vbn_b, *vbn_g, *vbn_mean, *vbn_rstd; static float *vbn_o, *vbn_m, *vbn_v, *vbn_r, *vbn_dx, *vbn_dw, *vbn_db;
+static vpd_i vbn_N, vbn_C, vbn_HW; static double vbn_eps;
+static double vbn_sum(const float *p, vpd_i n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(); vpd_i i = 0; double s;
+    for (; i + 16 <= n; i += 16) { a0 = _mm256_add_ps(a0, _mm256_loadu_ps(p+i)); a1 = _mm256_add_ps(a1, _mm256_loadu_ps(p+i+8)); }
+    a0 = _mm256_add_ps(a0, a1); { float t[8]; _mm256_storeu_ps(t, a0); s = (double)t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7]; }
+    for (; i < n; i++) s += p[i];
+    return s;
+}
+static double vbn_ssd(const float *p, vpd_i n, float m) {           /* sum of squared deviations from m */
+    const __m256 mm = _mm256_set1_ps(m); __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(); vpd_i i = 0; double s;
+    for (; i + 16 <= n; i += 16) { __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(p+i), mm), d1 = _mm256_sub_ps(_mm256_loadu_ps(p+i+8), mm);
+        a0 = _mm256_fmadd_ps(d0, d0, a0); a1 = _mm256_fmadd_ps(d1, d1, a1); }
+    a0 = _mm256_add_ps(a0, a1); { float t[8]; _mm256_storeu_ps(t, a0); s = (double)t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7]; }
+    for (; i < n; i++) { double d = (double)p[i] - m; s += d * d; }
+    return s;
+}
+static void vbn_fwd_task(vpd_i c) {
+    vpd_i n, i, HW = vbn_HW, M = vbn_N * HW; double s = 0, q = 0; float mean, rstd, sc, sh;
+    for (n = 0; n < vbn_N; n++) s += vbn_sum(vbn_x + (n * vbn_C + c) * HW, HW);
+    mean = (float)(s / M);
+    for (n = 0; n < vbn_N; n++) q += vbn_ssd(vbn_x + (n * vbn_C + c) * HW, HW, mean);
+    rstd = (float)(1.0 / sqrt(q / M + vbn_eps));
+    vbn_m[c] = mean; vbn_v[c] = (float)(q / M); vbn_r[c] = rstd;
+    sc = rstd * (vbn_w ? vbn_w[c] : 1.0f); sh = (vbn_b ? vbn_b[c] : 0.0f) - mean * sc;
+    { const __m256 S = _mm256_set1_ps(sc), H = _mm256_set1_ps(sh);
+      for (n = 0; n < vbn_N; n++) { const float *x = vbn_x + (n * vbn_C + c) * HW; float *o = vbn_o + (n * vbn_C + c) * HW;
+          for (i = 0; i + 8 <= HW; i += 8) _mm256_storeu_ps(o+i, _mm256_fmadd_ps(_mm256_loadu_ps(x+i), S, H));
+          for (; i < HW; i++) o[i] = x[i] * sc + sh; } }
+}
+static void vbn_bwd_task(vpd_i c) {
+    vpd_i n, i, HW = vbn_HW, M = vbn_N * HW; const float mean = vbn_mean[c], rstd = vbn_rstd[c], w = vbn_w ? vbn_w[c] : 1.0f;
+    double sg = 0, sgx = 0;
+    for (n = 0; n < vbn_N; n++) {
+        const float *g = vbn_g + (n * vbn_C + c) * HW, *x = vbn_x + (n * vbn_C + c) * HW;
+        __m256 a = _mm256_setzero_ps(), b = _mm256_setzero_ps(); const __m256 mm = _mm256_set1_ps(mean); float t[8]; double pa, pb;
+        for (i = 0; i + 8 <= HW; i += 8) { __m256 gv = _mm256_loadu_ps(g+i); a = _mm256_add_ps(a, gv); b = _mm256_fmadd_ps(gv, _mm256_sub_ps(_mm256_loadu_ps(x+i), mm), b); }
+        _mm256_storeu_ps(t, a); pa = (double)t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7];
+        _mm256_storeu_ps(t, b); pb = (double)t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7];
+        for (; i < HW; i++) { pa += g[i]; pb += (double)g[i] * (x[i] - mean); }
+        sg += pa; sgx += pb;
+    }
+    sgx *= rstd;                                                     /* sum of g * xhat */
+    if (vbn_db) vbn_db[c] = (float)sg;
+    if (vbn_dw) vbn_dw[c] = (float)sgx;
+    if (vbn_dx) {
+        const float k = (float)(w * rstd), mg = (float)(sg / M), mx = (float)(sgx / M);
+        const __m256 K = _mm256_set1_ps(k), MG = _mm256_set1_ps(mg), MXR = _mm256_set1_ps(mx * rstd), MM = _mm256_set1_ps(mean);
+        for (n = 0; n < vbn_N; n++) {
+            const float *g = vbn_g + (n * vbn_C + c) * HW, *x = vbn_x + (n * vbn_C + c) * HW; float *d = vbn_dx + (n * vbn_C + c) * HW;
+            for (i = 0; i + 8 <= HW; i += 8) {                       /* dx = w rstd (g - mean(g) - xhat mean(g xhat)) */
+                __m256 xh = _mm256_sub_ps(_mm256_loadu_ps(x+i), MM);
+                _mm256_storeu_ps(d+i, _mm256_mul_ps(K, _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(g+i), MG), _mm256_mul_ps(xh, MXR))));
+            }
+            for (; i < HW; i++) d[i] = k * (g[i] - mg - (x[i] - mean) * rstd * mx);
+        }
+    }
+}
+/* bn_train_nchw(x, weight|None, bias|None, out, mean, var, rstd, N, C, HW, eps): normalise with the batch statistics; var is biased */
+static PyObject* py_bn_train_nchw(PyObject *self, PyObject *args) {
+    PyObject *o[7]; Py_buffer v[7]; int i, have[7]; vpd_i N, C, HW; double eps; (void)self;
+    if (!PyArg_ParseTuple(args, "OOOOOOOnnnd", &o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &N, &C, &HW, &eps)) return NULL;
+    for (i = 0; i < 7; i++) {
+        have[i] = o[i] != Py_None;
+        if (have[i] && !vpr_get(o[i], &v[i], i >= 3, (i == 0 || i == 3 ? N * C * HW : C) * 4)) { while (i--) if (have[i]) PyBuffer_Release(&v[i]); return NULL; }
+    }
+    vbn_x = v[0].buf; vbn_w = have[1] ? v[1].buf : NULL; vbn_b = have[2] ? v[2].buf : NULL; vbn_o = v[3].buf; vbn_m = v[4].buf; vbn_v = v[5].buf; vbn_r = v[6].buf;
+    vbn_N = N; vbn_C = C; vbn_HW = HW; vbn_eps = eps;
+    vpc_run(vbn_fwd_task, C, (double)N * C * HW * 4);
+    for (i = 0; i < 7; i++) if (have[i]) PyBuffer_Release(&v[i]);
+    Py_RETURN_NONE;
+}
+/* bn_back_nchw(g, x, mean, rstd, weight|None, dx|None, dweight|None, dbias|None, N, C, HW) */
+static PyObject* py_bn_back_nchw(PyObject *self, PyObject *args) {
+    PyObject *o[8]; Py_buffer v[8]; int i, have[8]; vpd_i N, C, HW; (void)self;
+    if (!PyArg_ParseTuple(args, "OOOOOOOOnnn", &o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7], &N, &C, &HW)) return NULL;
+    for (i = 0; i < 8; i++) {
+        have[i] = o[i] != Py_None;
+        if (have[i] && !vpr_get(o[i], &v[i], i >= 5, (i <= 1 || i == 5 ? N * C * HW : C) * 4)) { while (i--) if (have[i]) PyBuffer_Release(&v[i]); return NULL; }
+    }
+    vbn_g = v[0].buf; vbn_x = v[1].buf; vbn_mean = v[2].buf; vbn_rstd = v[3].buf; vbn_w = have[4] ? v[4].buf : NULL;
+    vbn_dx = have[5] ? v[5].buf : NULL; vbn_dw = have[6] ? v[6].buf : NULL; vbn_db = have[7] ? v[7].buf : NULL;
+    vbn_N = N; vbn_C = C; vbn_HW = HW;
+    vpc_run(vbn_bwd_task, C, (double)N * C * HW * 5);
+    for (i = 0; i < 8; i++) if (have[i]) PyBuffer_Release(&v[i]);
+    Py_RETURN_NONE;
+}
+
 /* ── cross entropy: loss[r] = log(sum e^x[r]) - x[r][t]; grad (optional) = softmax(x) - onehot. A negative t skips the row ─── */
 static const float *vpx_x; static float *vpx_l, *vpx_g; static const int64_t *vpx_t; static vpd_i vpx_c, vpx_n, vpx_per;
 static void vpx_task(vpd_i k) {
@@ -576,5 +665,7 @@ static PyObject* py_half_codes(PyObject *self, PyObject *args) {
     {"broadcast_f32", py_broadcast_f32, METH_VARARGS, "broadcast_f32(op, a, b, out, shape, strides a, strides b); op: + - * /"}, \
     {"bmm_par_f32", py_bmm_par_f32, METH_VARARGS, "bmm_par_f32(A, B, C, batch, M, K, N)"}, \
     {"layer_norm_rows", py_vpn_layer_norm, METH_VARARGS, "layer_norm_f32(x, weight, bias, g, out, dweight, dbias, D, eps)"}, \
-    {"cross_entropy_rows", py_vpx_cross_entropy, METH_VARARGS, "cross_entropy_f32(x, targets, loss, grad, C)"},
+    {"cross_entropy_rows", py_vpx_cross_entropy, METH_VARARGS, "cross_entropy_f32(x, targets, loss, grad, C)"}, \
+    {"bn_train_nchw", py_bn_train_nchw, METH_VARARGS, "bn_train_nchw(x, weight, bias, out, mean, var, rstd, N, C, HW, eps)"}, \
+    {"bn_back_nchw", py_bn_back_nchw, METH_VARARGS, "bn_back_nchw(g, x, mean, rstd, weight, dx, dweight, dbias, N, C, HW)"},
 #endif

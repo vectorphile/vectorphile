@@ -5,12 +5,8 @@ from vectorphile.data.groupby import GroupBy
 
 
 def read_parquet(path) -> DataFrame:
-    try:
-        import pyarrow.parquet as pq
-        table = pq.read_table(path)
-        return DataFrame(table.to_pydict())
-    except ImportError:
-        raise ImportError("read_parquet requires pyarrow: pip install pyarrow")
+    from vectorphile.io import read_parquet as read
+    return DataFrame(read(path))
 
 
 def concat(dfs, axis=0, ignore_index=False) -> DataFrame:

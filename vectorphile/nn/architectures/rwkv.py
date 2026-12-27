@@ -1,287 +1,194 @@
-"""RWKV — Receptance Weighted Key Value (Peng et al. 2023).
+"""RWKV-4 — Receptance Weighted Key Value (Peng et al. 2023).
 
-A recurrent architecture that scales linearly with sequence length while
-matching Transformer quality.  RWKV-4 and RWKV-5/6 (Eagle/Finch) are
-implemented here.
+A recurrent language model that trains in parallel over time and decodes with a
+constant-size state per layer (no KV cache).
 
-Key ideas
----------
-- **WKV** (time-mixing): replaces attention with a linear RNN scan.
-  WKV_t = (Σ_{i≤t} exp(-(t-i)w + k_i) * v_i) / (Σ_{i≤t} exp(-(t-i)w + k_i))
-- **R-gate**: receptance r = sigmoid(W_r x); output = r * WKV
-- **Channel Mixing**: parallel gate FFN (like SwiGLU but simpler)
-- O(1) inference: each token only needs the hidden state from the previous
-  time step — no KV cache needed.
+- Time mixing (WKV): token shift, then
+  wkv_t = (Σ_{i<t} e^{(t-1-i)w + k_i} v_i + e^{u+k_t} v_t) / (same without v),
+  computed in the numerically stable max-tracking form.
+- Channel mixing: token shift, sigmoid(r) * value(relu(key)²).
 
-Shapes
-------
-  B, T, D = batch, sequence, d_model
-  State for recurrent inference: (B, D)  — just one vector per layer
+Parameter names follow Hugging Face ``RwkvForCausalLM`` (``embeddings``,
+``blocks.N.{pre_ln,ln1,ln2,attention,feed_forward}``, ``ln_out``, ``head``), so
+HF checkpoints load with ``load_state_dict`` after stripping the ``rwkv.`` prefix.
+
+State per layer: [att_x_prev (B, C), num (B, A), den (B, A), max (B, A), ffn_x_prev (B, C)].
 """
 from __future__ import annotations
-import math as _math
 from typing import Optional, List, Tuple
-from vectorphile._core.ndarray import (
-    NDArray, zeros as _nd_zeros, ones as _nd_ones, array as _nd_array,
-)
+
+import vectorphile as vp
+import vectorphile.nn as nn
+from vectorphile.nn import functional as F
 from vectorphile.nn.module import Module
 from vectorphile.core.tensor import Tensor
-from vectorphile._vp_helpers import *
 
 
-def _h(x):
-    x = x ^ (x >> 16)
-    x = (x * 0x45d9f3b) & 0xFFFFFFFF
-    x = x ^ (x >> 16)
-    return x
-
-class _Lin(Module):
-    def __init__(self, i, o, bias=False, scale=None):
-        super().__init__()
-        s = scale if scale is not None else _math.sqrt(1.0 / i)
-        self.w = Tensor(_nd_array([[(_h(i*o+j+77)%2000)/1000.0-1 for j in range(i)] for _ in range(o)],
-                                   dtype='float32') * s, requires_grad=True)
-        self._parameters['w'] = self.w
-        self.b = None
-        if bias:
-            self.b = Tensor(_nd_zeros(o, dtype='float32'), requires_grad=True)
-            self._parameters['b'] = self.b
-    def forward(self, x: Tensor) -> Tensor:
-        out = x._data @ self.w._data.transpose()
-        if self.b is not None:
-            out = out + self.b._data
-        return Tensor(out.astype('float32'), device=x.device)
-
-class _LN(Module):
-    def __init__(self, d, eps=1e-5):
-        super().__init__()
-        self.eps = eps
-        self.w = Tensor(_nd_ones(d, dtype='float32'), requires_grad=True)
-        self.b = Tensor(_nd_zeros(d, dtype='float32'), requires_grad=True)
-        self._parameters['w'] = self.w; self._parameters['b'] = self.b
-    def forward(self, x: Tensor) -> Tensor:
-        d = x._data
-        m = d.mean(axis=-1, keepdims=True)
-        v = d.var(axis=-1, keepdims=True)
-        return Tensor(((d-m)/(v+self.eps)**0.5*self.w._data+self.b._data).astype('float32'), device=x.device)
+def _ids(x):
+    t = x if isinstance(x, Tensor) else vp.tensor(x)
+    t = t.long()
+    return t.unsqueeze(0) if t.ndim == 1 else t
 
 
-# ── Time Mixing (RWKV attention substitute) ───────────────────────────────────
+def _shift(x: Tensor, prev: Optional[Tensor]) -> Tensor:
+    """x one step later in time; position 0 sees ``prev`` (or zeros)."""
+    first = vp.zeros(x.shape[0], 1, x.shape[2]) if prev is None else prev.unsqueeze(1)
+    return vp.cat([first, x[:, :-1]], dim=1) if x.shape[1] > 1 else first
+
+
+def _wkv_loop(w, u, k, v, state):
+    B, T, A = k.shape
+    if state is None:
+        num, den, mx = vp.zeros(B, A), vp.zeros(B, A), vp.full((B, A), -1e38)
+    else:
+        num, den, mx = state
+    out = []
+    for t in range(T):
+        kt, vt = k[:, t], v[:, t]
+        ww = u + kt
+        p = vp.maximum(mx, ww)
+        e1, e2 = vp.exp(mx - p), vp.exp(ww - p)
+        out.append((e1 * num + e2 * vt) / (e1 * den + e2))
+        ww = mx + w
+        p = vp.maximum(ww, kt)
+        e1, e2 = vp.exp(ww - p), vp.exp(kt - p)
+        num, den, mx = e1 * num + e2 * vt, e1 * den + e2, p
+    return vp.stack(out, dim=1), (num, den, mx)
+
+
+def wkv(w: Tensor, u: Tensor, k: Tensor, v: Tensor, state=None):
+    """RWKV-4 WKV. w: (A,) per-step log decay (negative), u: (A,) bonus,
+    k, v: (B, T, A); state = (num, den, max) each (B, A) or None.
+    Returns (out (B, T, A), new_state); the state stores sums scaled by e^-max.
+
+    Fast path: one native linear recurrence for the numerator and one for the
+    denominator, with exponents shifted by a detached per-channel maximum (exact,
+    gradients included). Ranges where that could under/overflow use the stable loop."""
+    from vectorphile.onnx import is_in_onnx_export
+    B, T, A = k.shape
+    with vp.no_grad():
+        kd = k.detach()
+        kmax = vp.amax(kd, dim=1)                                    # (B, A)
+        m = kmax if state is None else vp.maximum(kmax, state[2].detach())
+        span = float((kmax - vp.amin(kd, dim=1)).max().item())
+        ud = u.detach()
+        safe = span < 60 and float(ud.max().item()) < 20 and float(ud.min().item()) > -20
+    if is_in_onnx_export() or k.dtype == vp.float64 or not safe:
+        return _wkv_loop(w, u, k, v, state)
+    m3 = m.unsqueeze(1)                                              # (B, 1, A)
+    ek = vp.exp(k - m3)
+    decay = vp.exp(w).reshape(1, 1, A)
+    if state is None:
+        num0 = den0 = None
+        z = vp.zeros(B, 1, A)
+        prev_n = prev_d = z
+    else:
+        scale = vp.exp(state[2] - m)
+        num0, den0 = state[0] * scale, state[1] * scale
+        prev_n, prev_d = num0.unsqueeze(1), den0.unsqueeze(1)
+    num = F.linear_recurrence(decay, ek * v, num0)                   # inclusive sums
+    den = F.linear_recurrence(decay, ek, den0)
+    num_x = vp.cat([prev_n, num[:, :-1]], dim=1) if T > 1 else prev_n
+    den_x = vp.cat([prev_d, den[:, :-1]], dim=1) if T > 1 else prev_d
+    cur = vp.exp(u + k - m3)
+    out = (num_x + cur * v) / (den_x + cur)
+    return out, (num[:, -1], den[:, -1], m)
+
 
 class RWKVTimeMixing(Module):
-    """RWKV-4 time mixing block.
+    """RWKV-4 time mixing (the "attention" of RWKV)."""
 
-    Implements the WKV linear attention recurrence:
-        wkv_t = (exp(bonus+k_t)*v_t + a*wkv_{t-1}) / (exp(bonus+k_t) + b*num_{t-1})
-
-    In training mode: parallel scan over T.
-    In inference mode: single-step update with state (a, b, p) per layer.
-
-    Args:
-        d_model  : model dimension
-        head_size: per-head dimension (RWKV-5: explicit, RWKV-4: d_model)
-    """
-    def __init__(self, d_model: int, layer_id: int = 0):
+    def __init__(self, d_model: int, layer_id: int = 0, num_layers: int = 1,
+                 attention_hidden_size: Optional[int] = None):
         super().__init__()
-        self.d = d_model
-        # Time-decay: learnable per-channel exponential decay w
-        ratio = 1.0 - layer_id / max(1, 8)   # init heuristic
-        self.time_decay  = Tensor(_nd_array([-_math.log(max(1e-9, ratio)) + 0.5
-                                             for _ in range(d_model)], dtype='float32'), requires_grad=True)
-        # Time first (u): bonus for the current token
-        self.time_first  = Tensor(_nd_array([_math.log(0.3) for _ in range(d_model)], dtype='float32'), requires_grad=True)
-        # Time mix coefficients
-        self.time_mix_k  = Tensor(_nd_array([min(1.0, (i+1)/d_model) for i in range(d_model)], dtype='float32'), requires_grad=True)
-        self.time_mix_v  = Tensor(_nd_array([min(1.0, (i+1)/d_model) for i in range(d_model)], dtype='float32'), requires_grad=True)
-        self.time_mix_r  = Tensor(_nd_array([0.5 * (i+1)/d_model for i in range(d_model)], dtype='float32'), requires_grad=True)
-        for k in ['time_decay', 'time_first', 'time_mix_k', 'time_mix_v', 'time_mix_r']:
-            self._parameters[k] = getattr(self, k)
-        self.key     = _Lin(d_model, d_model)
-        self.value   = _Lin(d_model, d_model)
-        self.receptance = _Lin(d_model, d_model)
-        self.output  = _Lin(d_model, d_model)
-        for k, v in [('key', self.key), ('value', self.value),
-                     ('receptance', self.receptance), ('output', self.output)]:
-            self._modules[k] = v
+        A = attention_hidden_size or d_model
+        self.d_model, self.attention_hidden_size = d_model, A
+        r01 = layer_id / max(num_layers - 1, 1)          # 0 → 1 across depth
+        r1a0 = 1.0 - layer_id / max(num_layers, 1)       # 1 → ~0 across depth
+        h = vp.arange(A).float()
+        self.time_decay = nn.Parameter(-5 + 8 * (h / max(A - 1, 1)) ** (0.7 + 1.3 * r01))
+        zig = ((vp.arange(A) + 1) % 3 - 1).float() * 0.5
+        self.time_first = nn.Parameter(vp.full((A,), 0.69314718) + zig)
+        ramp = (vp.arange(d_model).float() / d_model).reshape(1, 1, d_model)
+        self.time_mix_key = nn.Parameter(ramp ** r1a0)
+        self.time_mix_value = nn.Parameter(ramp ** r1a0 + 0.3 * r01)
+        self.time_mix_receptance = nn.Parameter(ramp ** (0.5 * r1a0))
+        self.key = nn.Linear(d_model, A, bias=False)
+        self.value = nn.Linear(d_model, A, bias=False)
+        self.receptance = nn.Linear(d_model, A, bias=False)
+        self.output = nn.Linear(A, d_model, bias=False)
 
-    def forward(self, x: Tensor, state: Optional[dict] = None) -> Tuple[Tensor, dict]:
-        """
-        x    : (B, T, D)
-        state: dict with 'x_prev' (B, D), 'a' (B, D), 'b' (B, D), 'p' (B, D)
-               for recurrent inference; None → parallel training mode
-        Returns: (output (B, T, D), new_state dict)
-        """
-        d_in = x._data
-        B, T, D = d_in.shape
+    def forward(self, x: Tensor, state: Optional[list] = None):
+        """x: (B, T, C). Returns (out, state) where state = [x_last, num, den, max]."""
+        xx = _shift(x, None if state is None else state[0])
+        mix = lambda m: x * m + xx * (1 - m)
+        k = self.key(mix(self.time_mix_key))
+        v = self.value(mix(self.time_mix_value))
+        r = vp.sigmoid(self.receptance(mix(self.time_mix_receptance)))
+        y, (num, den, mx) = wkv(-vp.exp(self.time_decay), self.time_first, k, v,
+                                None if state is None else state[1:4])
+        return self.output(r * y), [x[:, -1], num, den, mx]
 
-        # Previous token shift (token-shift trick)
-        if state is not None and 'x_prev' in state:
-            x_prev = state['x_prev']  # (B, D)
-        else:
-            x_prev = _nd_zeros((B, D), dtype='float32')
-
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-
-        tmk = self.time_mix_k._data
-        tmv = self.time_mix_v._data
-        tmr = self.time_mix_r._data
-        u   = self.time_first._data  # (D,)
-        w   = -_math_exp(-self.time_decay._data)  # (D,) — negative decay
-
-        out_buf = _a.array('f', [0.0] * (B * T * D))
-
-        # State tensors for recurrent step
-        aa = state.get('a', _nd_zeros((B, D), dtype='float32')) if state else _nd_zeros((B, D), dtype='float32')
-        bb = state.get('b', _nd_zeros((B, D), dtype='float32')) if state else _nd_zeros((B, D), dtype='float32')
-        pp = state.get('p', _nd_array([-1e38]*D, dtype='float32').reshape(1, D).repeat(B)) if state else _nd_zeros((B, D), dtype='float32') - 1e38
-
-        for t in range(T):
-            xt = d_in[:, t, :]  # (B, D)
-            xp = x_prev if t == 0 else d_in[:, t-1, :]
-
-            # time-mix: interpolate current and previous
-            xk = xt * tmk + xp * (1.0 - tmk)
-            xv = xt * tmv + xp * (1.0 - tmv)
-            xr = xt * tmr + xp * (1.0 - tmr)
-
-            k = self.key(Tensor(xk))._data         # (B, D)
-            v = self.value(Tensor(xv))._data       # (B, D)
-            r = self.receptance(Tensor(xr))._data  # (B, D)
-            r_gate = 1.0 / (1.0 + _math_exp(-r))  # sigmoid
-
-            # WKV recurrence (per batch, per channel)
-            for b in range(B):
-                for d in range(D):
-                    kv = float(k[b, d])
-                    vv = float(v[b, d])
-                    pv = float(pp[b, d] if pp.ndim==2 else pp[d])
-                    # bonus: wkv numerator for current token
-                    p_bonus = max(pv, float(u[d]) + kv)
-                    exp_bonus_num = _math.exp(float(u[d]) + kv - p_bonus)
-                    exp_bonus_den = _math.exp(float(u[d]) + kv - p_bonus)
-                    # state update
-                    p_new = max(float(w[d]) + pv, kv)
-                    aa_new = _math.exp(float(w[d]) + pv - p_new) * float(aa[b, d]) + \
-                             _math.exp(kv - p_new) * vv
-                    bb_new = _math.exp(float(w[d]) + pv - p_new) * float(bb[b, d]) + \
-                             _math.exp(kv - p_new)
-                    # output: r * (aa + bonus*v) / (bb + bonus)
-                    aa_total = float(aa[b, d]) * _math.exp(pv - p_bonus) + exp_bonus_num * vv
-                    bb_total = float(bb[b, d]) * _math.exp(pv - p_bonus) + exp_bonus_den
-                    wkv = aa_total / (bb_total + 1e-9)
-                    out_buf[(b * T + t) * D + d] = float(r_gate[b, d]) * wkv
-                    aa[b, d] = aa_new; bb[b, d] = bb_new; pp[b, d] = p_new
-
-        x_prev_new = d_in[:, -1, :]
-        out_nd = _ND(out_buf, (B, T, D), (T*D, D, 1), 'float32')
-        out = self.output(Tensor(out_nd))
-        new_state = {'x_prev': x_prev_new, 'a': aa, 'b': bb, 'p': pp}
-        return out, new_state
-
-
-# ── Channel Mixing ────────────────────────────────────────────────────────────
 
 class RWKVChannelMixing(Module):
-    """RWKV channel-mixing (FFN substitute).
+    """RWKV-4 channel mixing (the FFN of RWKV)."""
 
-    out = sigmoid(r) * (relu(W_k x)^2 @ W_v)
-    """
-    def __init__(self, d_model: int, ffn_ratio: int = 4):
+    def __init__(self, d_model: int, ffn_ratio: int = 4, layer_id: int = 0,
+                 num_layers: int = 1, intermediate_size: Optional[int] = None):
         super().__init__()
-        self.d = d_model
-        ffn = d_model * ffn_ratio
-        self.time_mix_k = Tensor(_nd_array([0.5 + 0.5*(i/d_model) for i in range(d_model)], dtype='float32'), requires_grad=True)
-        self.time_mix_r = Tensor(_nd_array([0.5 * (i/d_model) for i in range(d_model)], dtype='float32'), requires_grad=True)
-        self._parameters['time_mix_k'] = self.time_mix_k
-        self._parameters['time_mix_r'] = self.time_mix_r
-        self.key      = _Lin(d_model, ffn)
-        self.value    = _Lin(ffn, d_model)
-        self.receptance = _Lin(d_model, d_model)
-        for k, v in [('key', self.key), ('value', self.value), ('receptance', self.receptance)]:
-            self._modules[k] = v
+        I = intermediate_size or ffn_ratio * d_model
+        r1a0 = 1.0 - layer_id / max(num_layers, 1)
+        ramp = (vp.arange(d_model).float() / d_model).reshape(1, 1, d_model)
+        self.time_mix_key = nn.Parameter(ramp ** r1a0)
+        self.time_mix_receptance = nn.Parameter(ramp ** r1a0)
+        self.key = nn.Linear(d_model, I, bias=False)
+        self.receptance = nn.Linear(d_model, d_model, bias=False)
+        self.value = nn.Linear(I, d_model, bias=False)
 
-    def forward(self, x: Tensor, x_prev: Optional[NDArray] = None) -> Tensor:
-        d = x._data
-        B, T, D = d.shape
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        out_buf = _a.array('f', [0.0] * (B * T * D))
-        tmk = self.time_mix_k._data
-        tmr = self.time_mix_r._data
+    def forward(self, x: Tensor, x_prev: Optional[Tensor] = None):
+        """Returns (out, x_last)."""
+        xx = _shift(x, x_prev)
+        k = self.key(x * self.time_mix_key + xx * (1 - self.time_mix_key))
+        r = self.receptance(x * self.time_mix_receptance + xx * (1 - self.time_mix_receptance))
+        return vp.sigmoid(r) * self.value(F.relu(k) ** 2), x[:, -1]
 
-        for t in range(T):
-            xt = d[:, t, :]
-            xp = (x_prev if t == 0 and x_prev is not None else
-                  d[:, t-1, :] if t > 0 else _nd_zeros((B, D), dtype='float32'))
-            xk = xt * tmk + xp * (1.0 - tmk)
-            xr = xt * tmr + xp * (1.0 - tmr)
-            k = self.key(Tensor(xk))._data
-            kk = _nd_maximum_fn(0, k) ** 2  # relu^2
-            v = self.value(Tensor(kk))._data
-            r = self.receptance(Tensor(xr))._data
-            rg = 1.0 / (1.0 + _math_exp(-r))
-            ro = rg * v
-            for b in range(B):
-                for dd in range(D):
-                    out_buf[(b * T + t) * D + dd] = float(ro[b, dd])
-        return Tensor(_ND(out_buf, (B, T, D), (T*D, D, 1), 'float32'), device=x.device)
-
-
-# ── RWKV Block ────────────────────────────────────────────────────────────────
 
 class RWKVBlock(Module):
-    """Single RWKV-4 block: LN + TimeMixing + LN + ChannelMixing."""
-    def __init__(self, d_model: int, layer_id: int = 0, ffn_ratio: int = 4):
+    """Pre-LN time mixing + pre-LN channel mixing with residuals (layer 0 adds pre_ln)."""
+
+    def __init__(self, d_model: int, layer_id: int = 0, ffn_ratio: int = 4, num_layers: int = 1,
+                 eps: float = 1e-5, attention_hidden_size=None, intermediate_size=None):
         super().__init__()
-        self.ln1 = _LN(d_model); self.ln2 = _LN(d_model)
-        self.time_mix = RWKVTimeMixing(d_model, layer_id)
-        self.chan_mix  = RWKVChannelMixing(d_model, ffn_ratio)
-        for k, v in [('ln1', self.ln1), ('ln2', self.ln2),
-                     ('time_mix', self.time_mix), ('chan_mix', self.chan_mix)]:
-            self._modules[k] = v
+        self.layer_id = layer_id
+        if layer_id == 0:
+            self.pre_ln = nn.LayerNorm(d_model, eps=eps)
+        self.ln1 = nn.LayerNorm(d_model, eps=eps)
+        self.ln2 = nn.LayerNorm(d_model, eps=eps)
+        self.attention = RWKVTimeMixing(d_model, layer_id, num_layers, attention_hidden_size)
+        self.feed_forward = RWKVChannelMixing(d_model, ffn_ratio, layer_id, num_layers, intermediate_size)
 
-    def forward(self, x: Tensor, state: Optional[dict] = None):
-        tm_out, new_state = self.time_mix(self.ln1(x), state)
-        x = Tensor(x._data + tm_out._data)
-        cm_out = self.chan_mix(self.ln2(x),
-                               x_prev=new_state.get('x_prev'))
-        x = Tensor(x._data + cm_out._data)
-        return x, new_state
+    def forward(self, x: Tensor, state: Optional[list] = None):
+        if self.layer_id == 0:
+            x = self.pre_ln(x)
+        a, att_state = self.attention(self.ln1(x), None if state is None else state[:4])
+        x = x + a
+        f, ffn_prev = self.feed_forward(self.ln2(x), None if state is None else state[4])
+        return x + f, att_state + [ffn_prev]
 
-
-# ── RWKV model ────────────────────────────────────────────────────────────────
 
 class RWKV(Module):
-    """RWKV Language Model — Peng et al. 2023.
-
-    A recurrent architecture that is:
-    - O(1) in memory at inference (no KV cache — just one state vector per layer)
-    - O(T) in training (parallel WKV scan)
-    - Competitive with Transformers on language benchmarks
-
-    Variants:
-      RWKV-4 (this implementation) — vanilla WKV recurrence
-      RWKV-5 / Eagle — multi-head WKV (not implemented here, same interface)
-      RWKV-6 / Finch — improved time/channel mixing (not implemented here)
-
-    Configurations::
-        RWKV.from_config('169m')  — 169M params (24 layers, d=1024)
-        RWKV.from_config('430m')  — 430M params (24 layers, d=1024)
-        RWKV.from_config('1b5')   — 1.5B params (24 layers, d=2048)
-        RWKV.from_config('3b')    — 3B params   (32 layers, d=2560)
-        RWKV.from_config('7b')    — 7B params   (32 layers, d=4096)
+    """RWKV-4 language model.
 
     Usage::
-        model = RWKV(vocab_size=50277, d_model=1024, num_layers=24)
-        # Training (parallel)
-        logits = model(input_ids)   # (B, T, vocab_size)
-        # Inference (recurrent, O(1) memory)
-        logits, state = model.forward_step(token_id, state=None)
+        model = RWKV(vocab_size=50277, d_model=768, num_layers=12)
+        logits = model(input_ids)                         # (B, T, vocab)
+        logits, states = model(input_ids, states=None, return_state=True)
+        logits, states = model.forward_step(token_id, states)
+        ids = model.generate([1, 2, 3], max_new_tokens=20)
     """
 
     CONFIGS = {
-        '169m': dict(d_model=1024, num_layers=24),
+        '169m': dict(d_model=768, num_layers=12),
         '430m': dict(d_model=1024, num_layers=24),
         '1b5':  dict(d_model=2048, num_layers=24),
         '3b':   dict(d_model=2560, num_layers=32),
@@ -290,75 +197,64 @@ class RWKV(Module):
     }
 
     def __init__(self, vocab_size: int = 50277, d_model: int = 1024,
-                 num_layers: int = 24, ffn_ratio: int = 4):
+                 num_layers: int = 24, ffn_ratio: int = 4, eps: float = 1e-5,
+                 attention_hidden_size: Optional[int] = None,
+                 intermediate_size: Optional[int] = None, tie_weights: bool = False):
         super().__init__()
-        self.d_model = d_model
-        s = _math.sqrt(1.0 / vocab_size)
-        self.emb = Tensor(
-            _nd_array([[(_h(i*d_model+j)%2000)/1000.0-1 for j in range(d_model)]
-                       for i in range(vocab_size)], dtype='float32') * s, requires_grad=True)
-        self._parameters['emb'] = self.emb
-        self.blocks = [RWKVBlock(d_model, i, ffn_ratio) for i in range(num_layers)]
-        for i, b in enumerate(self.blocks):
-            self._modules[f'block_{i}'] = b
-        self.ln_out = _LN(d_model)
-        self.head   = _Lin(d_model, vocab_size, bias=False)
-        self._modules.update({'ln_out': self.ln_out, 'head': self.head})
+        self.d_model, self.num_layers, self.vocab_size = d_model, num_layers, vocab_size
+        self.embeddings = nn.Embedding(vocab_size, d_model)
+        nn.init.uniform_(self.embeddings.weight, -1e-4, 1e-4)
+        self.blocks = nn.ModuleList([
+            RWKVBlock(d_model, i, ffn_ratio, num_layers, eps, attention_hidden_size, intermediate_size)
+            for i in range(num_layers)])
+        self.ln_out = nn.LayerNorm(d_model, eps=eps)
+        self.head = nn.Linear(d_model, vocab_size, bias=False)
+        if tie_weights:
+            self.head.weight = self.embeddings.weight
 
     @classmethod
     def from_config(cls, name: str, vocab_size: int = 50277, **kwargs) -> 'RWKV':
         return cls(vocab_size=vocab_size, **{**cls.CONFIGS[name], **kwargs})
 
-    def forward(self, input_ids: Tensor,
-                states: Optional[List[dict]] = None) -> Tensor:
-        """Parallel training forward.
-        input_ids: (B, T) int32
-        Returns: logits (B, T, vocab_size)
-        """
-        ids = input_ids._data
-        B, T = ids.shape
-        d = self.d_model
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        # embed
-        emb_buf = _a.array('f', [0.0] * (B * T * d))
-        for b in range(B):
-            for t in range(T):
-                tok = int(ids[b, t])
-                for j in range(d):
-                    emb_buf[(b*T+t)*d+j] = float(self.emb._data[tok, j])
-        x = Tensor(_ND(emb_buf, (B, T, d), (T*d, d, 1), 'float32'))
-
-        if states is None:
-            states = [None] * len(self.blocks)
+    def forward(self, input_ids, states: Optional[List[list]] = None, return_state: bool = False):
+        x = self.embeddings(_ids(input_ids))
         new_states = []
-        for block, state in zip(self.blocks, states):
-            x, ns = block(x, state)
-            new_states.append(ns)
+        for i, blk in enumerate(self.blocks):
+            x, st = blk(x, None if states is None else states[i])
+            new_states.append([s.detach() for s in st] if not vp.is_grad_enabled() or return_state else st)
+        logits = self.head(self.ln_out(x))
+        return (logits, new_states) if return_state else logits
 
-        x = self.ln_out(x)
-        return self.head(x)   # (B, T, vocab_size)
+    def forward_step(self, token_id, states: Optional[List[list]] = None, temperature: float = 1.0):
+        """One decoding step. token_id: int, list of ints (batch) or (B,) tensor.
+        Returns (logits (B, vocab), new_states)."""
+        t = token_id if isinstance(token_id, Tensor) else vp.tensor(
+            token_id if isinstance(token_id, (list, tuple)) else [token_id])
+        logits, states = self.forward(t.long().reshape(-1, 1), states, return_state=True)
+        logits = logits[:, -1]
+        return (logits / temperature if temperature != 1.0 else logits), states
 
-    def forward_step(self, token_id: int, states: Optional[List[dict]] = None,
-                     batch_size: int = 1) -> Tuple[Tensor, List[dict]]:
-        """Single-token recurrent inference step.
-        Returns: (logits (1, vocab_size), new_states)
-        """
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        d = self.d_model
-        buf = _a.array('f', [float(self.emb._data[token_id, j]) for j in range(d)])
-        emb_nd = _ND(buf, (1, 1, d), (d, d, 1), 'float32')
-        x = Tensor(emb_nd)
-        if states is None:
-            states = [None] * len(self.blocks)
-        new_states = []
-        for block, state in zip(self.blocks, states):
-            x, ns = block(x, state)
-            new_states.append(ns)
-        x = self.ln_out(x)
-        logits = self.head(x)  # (1, 1, vocab_size)
-        d2 = logits._data.shape[-1]
-        final_buf = _a.array('f', [float(logits._data[0, 0, j]) for j in range(d2)])
-        final = _ND(final_buf, (1, d2), (d2, 1), 'float32')
-        return Tensor(final), new_states
+    @vp.no_grad()
+    def generate(self, prompt, max_new_tokens: int = 20, temperature: float = 0.0,
+                 top_k: int = 0, eos_token_id: Optional[int] = None) -> List[int]:
+        """Greedy (temperature 0) or sampled generation from a list of token ids."""
+        ids = list(int(i) for i in (prompt.reshape(-1).tolist() if isinstance(prompt, Tensor) else prompt))
+        logits, states = self.forward(vp.tensor([ids]), None, return_state=True)
+        logits = logits[:, -1]
+        for _ in range(max_new_tokens):
+            if temperature <= 0:
+                nxt = int(logits.argmax(dim=-1).item())
+            else:
+                l = logits / temperature
+                if top_k:
+                    kth = vp.topk(l, top_k, dim=-1)[0][:, -1:]
+                    l = l.masked_fill(l < kth, float('-inf'))
+                nxt = int(vp.multinomial(vp.softmax(l, dim=-1), 1).item())
+            ids.append(nxt)
+            if eos_token_id is not None and nxt == eos_token_id:
+                break
+            logits, states = self.forward_step(nxt, states)
+        return ids
+
+
+__all__ = ['wkv', 'RWKVTimeMixing', 'RWKVChannelMixing', 'RWKVBlock', 'RWKV']

@@ -1349,3 +1349,11 @@ __all__ = [
     'FastBPETokenizer',
     'ByteLevelBPETokenizer',
 ]
+
+
+# Hugging Face `tokenizers`-compatible API (same classes, same tokenizer.json format)
+from .hf import Tokenizer, Encoding, AddedToken, Regex, NormalizedString, PreTokenizedString  # noqa: E402
+from . import models, normalizers, pre_tokenizers, trainers, decoders, processors  # noqa: E402
+
+__all__ += ['Tokenizer', 'Encoding', 'AddedToken', 'Regex', 'NormalizedString', 'PreTokenizedString', 'models', 'normalizers',
+            'pre_tokenizers', 'trainers', 'decoders', 'processors']

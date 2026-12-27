@@ -22,6 +22,7 @@ from vectorphile._core.complex import ComplexNDArray
 from vectorphile._core.dtypes import _DType, _HALF, _KERNEL_CODES, _resolve_dtype
 from vectorphile._core.indexing import Plan, Region, Strided, broadcast_shapes
 from vectorphile._core.ndarray import NDArray, _axis, _cumulative, _last
+from vectorphile._core import flops as _flops
 from vectorphile.core import unary as _u
 from vectorphile.core.engine import enable_grad, grad_mode, record, record_many, wrap
 
@@ -1279,7 +1280,7 @@ def broadcast_tensors(*tensors):
 
 
 def clone(input): return record(input._data.copy(), (input,), _v_same)
-def contiguous(input): return input if input.is_contiguous() else record(_nd(input).contiguous(), (input,), _v_same)
+def contiguous(input, memory_format=None): return input if input.is_contiguous() else record(_nd(input).contiguous(), (input,), _v_same)
 
 
 def cat(tensors, dim=0, *, axis=None):
@@ -1398,7 +1399,7 @@ def tile(input, *dims):
     reps, shape = (1,) * (nd - len(dims)) + tuple(dims), (1,) * (nd - input.ndim) + tuple(input.shape)
     if all_(r == 1 for r in reps): return clone(reshape(input, shape))
     x = expand(reshape(input, tuple(v for n in shape for v in (1, n))), tuple(v for r, n in zip(reps, shape) for v in (r, n)))
-    return reshape(x, tuple(r * n for r, n in zip(reps, shape)))
+    return contiguous(reshape(x, tuple(r * n for r, n in zip(reps, shape))))     # a copy, as torch's repeat and tile give
 
 
 def repeat(input, *repeats):
@@ -1560,6 +1561,7 @@ def matmul(input, other):
     else:
         if any_(away): a, b = _O.as_array(a), _O.as_array(b)
         r = _C.matmul(a, b)
+    if _flops.active[0]: _flops.add_matmul(2 * math.prod(r.shape) * (a.shape[-1] if a.ndim else 1))
     gx, gy = isinstance(input, Tensor) and input.requires_grad, isinstance(other, Tensor) and other.requires_grad
     if gx and gy: return record(r, (input, other), _v_matmul, (a, b))
     if gx: return record(r, (input,), _v_matmul_left, (b, a.ndim))
@@ -1896,7 +1898,7 @@ def install(cls, namespace):
     for n in _CHANGING: setattr(cls, n + '_', _in_place(g[n], n + '_'))
     for n in FUNCTIONS: namespace[n] = g[n]
     for n in UNARY: namespace[n] = g[n]
-    namespace['sort'] = _sorted_values                         # NumPy's sort; Tensor.sort returns (values, indices)
+    namespace['sort'] = sort                                   # torch.sort: (values, indices)
     namespace['complex'] = complex_
     cls.clip, cls.clip_ = clamp, cls.clamp_
     cls.where = lambda self, condition, other: where(condition, self, other)

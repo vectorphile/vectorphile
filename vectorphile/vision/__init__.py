@@ -187,6 +187,9 @@ class Pad(Transform):
 
 class ToTensor(Transform):
     def __call__(self, img):
+        if hasattr(img, 'getbands'):                                     # an image: planes of values in 0..1
+            (W, H), C, d = img.size, len(img.getbands()), img.tobytes()
+            return [[[v / 255.0 for v in d[y * W * C + c:(y + 1) * W * C:C]] for y in range(H)] for c in range(C)]
         # HWC list → CHW list, scale to [0,1]
         if _chw(img): return img
         if isinstance(img, list) and img and isinstance(img[0], list):
@@ -357,34 +360,24 @@ def imagenet_val_transforms(image_size=224) -> Compose:
 
 
 def load_image(path: str, mode: str = 'RGB'):
-    """Load image as list (HWC). Falls back to PIL if available."""
-    try:
-        from PIL import Image
-        img = Image.open(path).convert(mode)
-        pixels = list(img.getdata())
-        W, H = img.size
-        C = len(pixels[0]) if isinstance(pixels[0], tuple) else 1
-        if C == 1:
-            return [[pixels[r*W+c] for c in range(W)] for r in range(H)]
-        return [[[pixels[r*W+c][ch] for c in range(W)] for r in range(H)] for ch in range(C)]
-    except ImportError:
-        raise ImportError("install pillow to load images")
+    """An image file as nested lists: rows of pixels for a one-channel mode, otherwise one such plane a channel (CHW)."""
+    from vectorphile.PIL import Image
+    im = Image.open(path).convert(mode)
+    (W, H), C, d = im.size, len(im.getbands()), im.tobytes()
+    planes = [[list(d[y * W * C + c:(y + 1) * W * C:C]) for y in range(H)] for c in range(C)]
+    return planes[0] if C == 1 else planes
 
 
 def save_image(img, path: str):
-    """Save image list to file."""
-    try:
-        from PIL import Image
-        if _chw(img):
-            C, H, W = _shape(img)
-            pixels = [tuple(int(_clamp(img[c][r][col])*255) for c in range(C)) for r in range(H) for col in range(W)]
-            mode = 'RGB' if C == 3 else ('RGBA' if C == 4 else 'L')
-            pil_img = Image.new(mode, (W, H))
-            pil_img.putdata([(p if isinstance(p, tuple) else (p,)*3) for p in pixels])
-            pil_img.save(path)
-        return
-    except ImportError:
-        raise ImportError("install pillow to save images")
+    """Save a CHW image with values in 0..1 as PNG or BMP."""
+    if not _chw(img):
+        raise ValueError('save_image takes a CHW image')
+    from vectorphile.PIL import Image
+    C, H, W = _shape(img)
+    if C not in (1, 3, 4):
+        raise ValueError(f'an image has 1, 3 or 4 channels, not {C}')
+    data = bytes(int(_clamp(img[c][y][x]) * 255) for y in range(H) for x in range(W) for c in range(C))
+    Image.frombytes({1: 'L', 3: 'RGB', 4: 'RGBA'}[C], (W, H), data).save(path)
 
 
 def make_grid(images, nrow=8, padding=2, normalize=False, value_range=None, pad_value=0.0):

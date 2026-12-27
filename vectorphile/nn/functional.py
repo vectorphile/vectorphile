@@ -11,6 +11,7 @@ from vectorphile._core._load import C as _C
 from vectorphile._core.dtypes import _HALF
 from vectorphile._core.indexing import Plan, Region
 from vectorphile._core.ndarray import NDArray, _prod, array, empty, full, zeros
+from vectorphile._core import flops as _flops
 from vectorphile.core import ops as _o, unary as _u
 from vectorphile.core.engine import enable_grad, grad as _grad, grad_mode, record, wrap
 from vectorphile.core.ops import _CODES, _F32, _F64, _I64, _nd, cat as _cat, where as _where
@@ -140,6 +141,7 @@ def linear(x: Tensor, weight: Tensor, bias: Tensor = None) -> Tensor:
     if w.ndim != 2 or not a.ndim or a.dtype is not w.dtype or (bias is not None and _nd(bias).dtype is not a.dtype):
         out = x @ (weight.transpose(0, 1) if weight.ndim == 2 else weight); return out if bias is None else out + bias
     r = _C.matmul(a, w.T)
+    if _flops.active[0]: _flops.add(2 * _prod(r.shape) * w.shape[1])
     if bias is not None: r += _nd(bias)
     return record(r, (x, weight, bias), _v_linear, (a, w, _needs(x), _needs(weight)))
 
@@ -180,6 +182,7 @@ def _conv(out, x, w, y, dims):
     """The gradient of sum(y * convolve(x, w)) for the one of x, w, y that is given as a shape: out 2 computes y, the convolution itself,
     out 0 computes x, the transposed convolution, and out 1 the gradient of the weight."""
     parts = [x, w, y]; ins = parts[:out] + parts[out + 1:]; calc = [_calc(t) for t in ins]
+    if _flops.active[0] and out != 1: _flops.add(2 * dims[0] * dims[4] * dims[7] * dims[8] * _prod(tuple(w.shape)[1:]))   # outputs (or inputs, transposed) x weights each
     dt = _F64 if any(d.dtype is _F64 for d, _ in calc) else _F32; r = empty(parts[out], dt); bufs = [_as(d, dt)._get_buf() for d, _ in calc]
     bufs.insert(out, r._get_buf()); _C.conv2d((1, 2, 0)[out], _CODES[dt], *bufs, dims); r = _as(r, calc[0][1] if calc[0][1] in _HALF else dt)
     if not any(isinstance(t, Tensor) for t in ins): return r
@@ -304,10 +307,49 @@ def _put(t, new):
 def _stat(t): return _nd(t)
 
 
+def _bn_composite(x, weight, bias, eps):
+    C = x.shape[1]; sh = (1, C) + (1,) * (x.ndim - 2); ax = tuple(i for i in range(x.ndim) if i != 1)
+    mu = x.mean(dim=ax, keepdim=True); xc = x - mu; out = xc * ((xc * xc).mean(dim=ax, keepdim=True) + eps).rsqrt()
+    if weight is not None: out = out * weight.reshape(sh)
+    return out if bias is None else out + bias.reshape(sh)
+
+
+def _v_bn(g, d, w, mean, rstd, N, C, HW, xt, wt, bt, eps):
+    if isinstance(g, Tensor): return _again(lambda x, w, b: _bn_composite(x, w, b, eps), (xt, wt, bt), g)
+    dx = empty(d.shape) if _needs(xt) else None
+    dw = empty((C,)) if _needs(wt) else None; db = empty((C,)) if _needs(bt) else None
+    _C.bn_back_nchw(_f32(g), _f32(d), _f32(mean), _f32(rstd), _f32(w), _f32(dx), _f32(dw), _f32(db), N, C, HW)
+    return dx, (None if dw is None else dw.reshape(tuple(wt.shape))), (None if db is None else db.reshape(tuple(bt.shape)))
+
+
+def _bn_native(x, weight, bias, eps):
+    """(output, batch mean, biased batch variance) from the fused kernel, or None when it does not apply."""
+    d = getattr(x, '_data', None)
+    if type(d) is not NDArray or d.dtype is not _F32 or x.ndim < 2 or not d.size: return None
+    w, b = (None if t is None else _nd(t) for t in (weight, bias))
+    if any(t is not None and (type(t) is not NDArray or t.dtype is not _F32) for t in (w, b)): return None
+    N, C = x.shape[:2]; HW = _prod(x.shape[2:])
+    out = empty(tuple(d.shape)); mean, var, rstd = empty((C,)), empty((C,)), empty((C,))
+    _C.bn_train_nchw(_f32(d), _f32(w), _f32(b), _f32(out), _f32(mean), _f32(var), _f32(rstd), N, C, HW, float(eps))
+    need = _needs(x) or _needs(weight) or _needs(bias)
+    res = record(out, (x, weight, bias), _v_bn, (d, w, mean, rstd, N, C, HW, x, weight, bias, eps)) if need and grad_mode() else wrap(out)
+    return res, mean, var
+
+
 def batch_norm(x: Tensor, running_mean=None, running_var=None, weight=None, bias=None, training=False, momentum=0.1, eps=1e-5) -> Tensor:
     """Normalize every channel (axis 1) over all the other axes; the running statistics are updated when training."""
     C = x.shape[1]; sh = (1, C) + (1,) * (x.ndim - 2); ax = tuple(i for i in range(x.ndim) if i != 1)
     if training or running_mean is None:
+        n = x.numel() // C if C else 0
+        if training and n <= 1: raise ValueError("batch_norm needs more than one value per channel when training")
+        fast = _bn_native(x, weight, bias, eps)
+        if fast is not None:
+            out, mu, var = fast
+            if running_mean is not None and training:
+                m = momentum if momentum is not None else 0.1
+                _put(running_mean, _stat(running_mean).reshape(C) * (1 - m) + mu * m)
+                _put(running_var, _stat(running_var).reshape(C) * (1 - m) + var * (m * n / (n - 1)))
+            return out
         n = x.numel() // C if C else 0
         if training and n <= 1: raise ValueError("batch_norm needs more than one value per channel when training")
         mu = x.mean(dim=ax, keepdim=True); xc = x - mu; var = (xc * xc).mean(dim=ax, keepdim=True)
@@ -1116,6 +1158,7 @@ def flash_attention(query: Tensor, key: Tensor, value: Tensor, causal: bool = Fa
         st = tuple(_prod(sh[i + 1:]) if sh[i] > 1 else 0 for i in range(4))
     sl = None if slopes is None else array([float(x) for x in slopes])._get_buf()
     how = (sl, None if m is None else m._get_buf(), (B, H, G, T, S, d, int(bool(causal)), int(offset), 0 if window is None else int(window) + 1), st, scale)
+    if _flops.active[0]: _flops.add(4 * B * H * T * S * d)
     y = empty((B, H, T, d)); _C.attention(q._get_buf(), k._get_buf(), v._get_buf(), y._get_buf(), None, None, None, None, *how)
     return record(y, (query, key, value), _v_attention, (q, k, v, how, (causal, offset, window, slopes, attn_mask, scale, 0.0)))
 

@@ -7,116 +7,91 @@ Provides:
   - KVCacheQuantized : INT8-compressed KV cache (halves memory vs FP32)
   - ContinuousBatcher: manages a pool of requests with dynamic batching
 
-No third-party dependencies — all storage is built on vectorphile NDArray.
+All storage is preallocated vectorphile NDArrays updated with slice writes.
 """
 from __future__ import annotations
 import math
 from typing import List, Optional, Tuple, Dict
-from vectorphile._core.ndarray import NDArray, array as _nd_array
+
+import vectorphile.numpy as _np
+from vectorphile._core.ndarray import NDArray
+from vectorphile.core.tensor import Tensor
+
+
+def _in(x):
+    """Tensor/NDArray/list → (float32 NDArray of shape (H, T, Dh), was_tensor)."""
+    if isinstance(x, Tensor):
+        d, t = x.detach()._data, True
+    else:
+        d, t = (x if isinstance(x, NDArray) else _np.asarray(x)), False
+    d = d.astype('float32')
+    if d.ndim == 2:
+        d = d.reshape((d.shape[0], 1, d.shape[1]))
+    return d, t
+
+
+def _out(d, as_tensor):
+    return Tensor(d) if as_tensor else d
 
 
 # ── Simple growing KV cache ──────────────────────────────────────────────────
 
 class KVCache:
-    """Per-layer growing KV cache for single-sequence autoregressive decoding.
+    """Per-layer KV cache for single-sequence autoregressive decoding.
+
+    Buffers are preallocated as (num_heads, max_seq_len, head_dim); appends are
+    slice writes. When full the cache rolls (oldest positions are dropped).
 
     Usage::
         cache = KVCache(num_layers=32, num_heads=8, head_dim=64, max_seq_len=2048)
-        # At each decode step:
-        k_full, v_full = cache.append(layer_idx=0, k_new=k, v_new=v)
+        k_full, v_full = cache.append(layer_idx=0, k_new=k, v_new=v)   # k: (H, T, Dh)
     """
 
     def __init__(self, num_layers: int, num_heads: int, head_dim: int,
                  max_seq_len: int = 2048, dtype: str = 'float32'):
-        self.num_layers  = num_layers
-        self.num_heads   = num_heads
-        self.head_dim    = head_dim
+        self.num_layers = num_layers
+        self.num_heads = num_heads
+        self.head_dim = head_dim
         self.max_seq_len = max_seq_len
-        self.dtype       = dtype
-        self._seq_len    = 0
-        # Pre-allocate: list of (K_buf, V_buf) per layer
-        # each buf shape: (num_heads, max_seq_len, head_dim)
-        size = num_heads * max_seq_len * head_dim
-        self._k_bufs = [_nd_array([0.0] * size, dtype=dtype).reshape(
-                            (num_heads, max_seq_len, head_dim))
-                        for _ in range(num_layers)]
-        self._v_bufs = [_nd_array([0.0] * size, dtype=dtype).reshape(
-                            (num_heads, max_seq_len, head_dim))
-                        for _ in range(num_layers)]
+        self.dtype = dtype
+        shape = (num_heads, max_seq_len, head_dim)
+        self._k_bufs = [_np.zeros(shape, dtype=dtype) for _ in range(num_layers)]
+        self._v_bufs = [_np.zeros(shape, dtype=dtype) for _ in range(num_layers)]
+        self._lens = [0] * num_layers
 
     @property
     def seq_len(self) -> int:
-        return self._seq_len
+        return self._lens[-1]
 
-    def append(self, layer_idx: int, k_new: NDArray,
-               v_new: NDArray) -> Tuple[NDArray, NDArray]:
-        """Append a single new K/V step and return the full accumulated K/V.
+    @property
+    def _seq_len(self) -> int:
+        return self._lens[-1]
 
-        k_new, v_new : (num_heads, 1, head_dim)
-        Returns      : (num_heads, seq_len+1, head_dim) each
-        """
-        H, _, Dh = self.num_heads, 1, self.head_dim
-        s = self._seq_len
-        if s >= self.max_seq_len:
-            # Rolling: shift left by 1
-            kfl = self._k_bufs[layer_idx].to_flat_list()
-            vfl = self._v_bufs[layer_idx].to_flat_list()
-            # Drop oldest position for each head
-            new_k = []
-            new_v = []
-            for h in range(H):
-                base = h * self.max_seq_len * Dh
-                new_k.extend(kfl[base + Dh: base + s * Dh])  # drop pos 0
-                new_v.extend(vfl[base + Dh: base + s * Dh])
-            # Append new
-            knfl = k_new.to_flat_list() if hasattr(k_new, 'to_flat_list') else list(k_new)
-            vnfl = v_new.to_flat_list() if hasattr(v_new, 'to_flat_list') else list(v_new)
-            for h in range(H):
-                new_k.extend(knfl[h*Dh:(h+1)*Dh])
-                new_v.extend(vnfl[h*Dh:(h+1)*Dh])
-            self._k_bufs[layer_idx] = _nd_array(new_k, self.dtype).reshape(
-                (H, self.max_seq_len, Dh))
-            self._v_bufs[layer_idx] = _nd_array(new_v, self.dtype).reshape(
-                (H, self.max_seq_len, Dh))
-            seq_len = self.max_seq_len
+    def append(self, layer_idx: int, k_new, v_new):
+        """Append (H, T, Dh) keys/values; return the full (H, seq_len, Dh) K and V."""
+        k, as_t = _in(k_new)
+        v, _ = _in(v_new)
+        T, M = k.shape[1], self.max_seq_len
+        kb, vb = self._k_bufs[layer_idx], self._v_bufs[layer_idx]
+        s = self._lens[layer_idx]
+        if T >= M:
+            kb[:, :, :] = k[:, T - M:]; vb[:, :, :] = v[:, T - M:]; s = M
         else:
-            # Write new token at position s
-            kfl = self._k_bufs[layer_idx].to_flat_list()
-            vfl = self._v_bufs[layer_idx].to_flat_list()
-            knfl = k_new.to_flat_list() if hasattr(k_new, 'to_flat_list') else list(k_new)
-            vnfl = v_new.to_flat_list() if hasattr(v_new, 'to_flat_list') else list(v_new)
-            for h in range(H):
-                base = h * self.max_seq_len * Dh + s * Dh
-                for d in range(Dh):
-                    kfl[base + d] = knfl[h * Dh + d]
-                    vfl[base + d] = vnfl[h * Dh + d]
-            self._k_bufs[layer_idx] = _nd_array(kfl, self.dtype).reshape(
-                (H, self.max_seq_len, Dh))
-            self._v_bufs[layer_idx] = _nd_array(vfl, self.dtype).reshape(
-                (H, self.max_seq_len, Dh))
-            seq_len = s + 1
-            if layer_idx == self.num_layers - 1:
-                self._seq_len = seq_len
-
-        # Return slice [0:seq_len]
-        kfl2 = self._k_bufs[layer_idx].to_flat_list()
-        vfl2 = self._v_bufs[layer_idx].to_flat_list()
-        k_out = []
-        v_out = []
-        for h in range(H):
-            base = h * self.max_seq_len * Dh
-            k_out.extend(kfl2[base: base + seq_len * Dh])
-            v_out.extend(vfl2[base: base + seq_len * Dh])
-        k_ret = _nd_array(k_out, self.dtype).reshape((H, seq_len, Dh))
-        v_ret = _nd_array(v_out, self.dtype).reshape((H, seq_len, Dh))
-        return k_ret, v_ret
+            if s + T > M:                       # roll: drop the oldest positions
+                drop = s + T - M
+                kb[:, :s - drop] = kb[:, drop:s].copy(); vb[:, :s - drop] = vb[:, drop:s].copy()
+                s -= drop
+            kb[:, s:s + T] = k; vb[:, s:s + T] = v
+            s += T
+        self._lens[layer_idx] = s
+        return _out(kb[:, :s].copy(), as_t), _out(vb[:, :s].copy(), as_t)
 
     def reset(self):
-        self._seq_len = 0
+        self._lens = [0] * self.num_layers
 
     def __repr__(self):
         return (f'KVCache(layers={self.num_layers}, heads={self.num_heads}, '
-                f'head_dim={self.head_dim}, seq_len={self._seq_len}/'
+                f'head_dim={self.head_dim}, seq_len={self.seq_len}/'
                 f'{self.max_seq_len})')
 
 
@@ -125,15 +100,14 @@ class KVCache:
 class PagedKVCache:
     """Block-based paged KV cache for continuous batching (vLLM 2023).
 
-    Physical memory is divided into equal-size *blocks*.  Each request gets a
-    *logical* sequence of block IDs from a free-list; blocks are allocated on
-    demand and freed when a request finishes.  This eliminates fragmentation
-    and enables sharing of common prefixes across requests.
+    Physical memory is one (num_layers, num_blocks, num_heads, block_size, head_dim)
+    store per K and V. Each sequence owns a list of block ids taken from a free list
+    on demand and returned when it finishes.
 
     Usage::
         pool  = PagedKVCache(num_layers=32, num_heads=8, head_dim=64,
                              block_size=16, num_blocks=1024)
-        seq_a = pool.allocate()   # returns sequence handle (int)
+        seq_a = pool.allocate()
         k_full, v_full = pool.append(seq_a, layer=0, k_new=k, v_new=v)
         pool.free(seq_a)
     """
@@ -142,22 +116,15 @@ class PagedKVCache:
                  block_size: int = 16, num_blocks: int = 512,
                  dtype: str = 'float32'):
         self.num_layers = num_layers
-        self.num_heads  = num_heads
-        self.head_dim   = head_dim
+        self.num_heads = num_heads
+        self.head_dim = head_dim
         self.block_size = block_size
         self.num_blocks = num_blocks
-        self.dtype      = dtype
-        # Physical block store: (num_layers, num_blocks, num_heads, block_size, head_dim)
-        bsize = num_heads * block_size * head_dim
-        self._k_store: List[List[List[float]]] = [
-            [[0.0] * bsize for _ in range(num_blocks)] for _ in range(num_layers)
-        ]
-        self._v_store: List[List[List[float]]] = [
-            [[0.0] * bsize for _ in range(num_blocks)] for _ in range(num_layers)
-        ]
-        # Free list of block indices
+        self.dtype = dtype
+        shape = (num_layers, num_blocks, num_heads, block_size, head_dim)
+        self._k_store = _np.zeros(shape, dtype=dtype)
+        self._v_store = _np.zeros(shape, dtype=dtype)
         self._free_blocks: List[int] = list(range(num_blocks))
-        # Per-sequence state: {seq_id: {'block_ids': list[int], 'seq_len': int}}
         self._sequences: Dict[int, dict] = {}
         self._next_seq_id = 0
 
@@ -165,73 +132,46 @@ class PagedKVCache:
         """Allocate a new sequence slot and return its ID."""
         sid = self._next_seq_id
         self._next_seq_id += 1
-        self._sequences[sid] = {'block_ids': [], 'seq_len': 0}
+        self._sequences[sid] = {'block_ids': [], 'lens': [0] * self.num_layers}
         return sid
 
     def free(self, seq_id: int):
         """Release all blocks held by this sequence."""
-        if seq_id not in self._sequences:
-            return
-        for bid in self._sequences[seq_id]['block_ids']:
-            self._free_blocks.append(bid)
-        del self._sequences[seq_id]
+        st = self._sequences.pop(seq_id, None)
+        if st:
+            self._free_blocks.extend(st['block_ids'])
 
-    def _ensure_block(self, seq_id: int):
-        """Allocate a new physical block for seq_id if the last block is full."""
-        state = self._sequences[seq_id]
-        seq_len = state['seq_len']
-        blocks  = state['block_ids']
-        # Check if we need a new block
-        if len(blocks) == 0 or (seq_len % self.block_size == 0 and seq_len > 0):
+    def seq_len(self, seq_id: int) -> int:
+        return self._sequences[seq_id]['lens'][0]
+
+    def append(self, seq_id: int, layer: int, k_new, v_new):
+        """Append (H, T, Dh) K/V for one layer; return the sequence's full K/V."""
+        k, as_t = _in(k_new)
+        v, _ = _in(v_new)
+        st = self._sequences[seq_id]
+        blocks, bs = st['block_ids'], self.block_size
+        s = st['lens'][layer]
+        T = k.shape[1]
+        need = -(-(s + T) // bs)
+        while len(blocks) < need:
             if not self._free_blocks:
                 raise RuntimeError('PagedKVCache: out of physical blocks')
             blocks.append(self._free_blocks.pop(0))
-
-    def append(self, seq_id: int, layer: int,
-               k_new: NDArray, v_new: NDArray) -> Tuple[NDArray, NDArray]:
-        """Append a new K/V token and return full K/V for this sequence.
-
-        k_new, v_new : (num_heads, 1, head_dim)
-        Returns      : (num_heads, seq_len, head_dim) each
-        """
-        self._ensure_block(seq_id)
-        state   = self._sequences[seq_id]
-        seq_len = state['seq_len']
-        blocks  = state['block_ids']
-        H, Dh   = self.num_heads, self.head_dim
-        bs      = self.block_size
-        # Write into the last block at offset = seq_len % block_size
-        block_idx    = len(blocks) - 1
-        phys_bid     = blocks[block_idx]
-        offset_in_blk = seq_len % bs
-        kfl = k_new.to_flat_list() if hasattr(k_new, 'to_flat_list') else list(k_new)
-        vfl = v_new.to_flat_list() if hasattr(v_new, 'to_flat_list') else list(v_new)
-        for h in range(H):
-            base = h * bs * Dh + offset_in_blk * Dh
-            for d in range(Dh):
-                self._k_store[layer][phys_bid][base + d] = kfl[h * Dh + d]
-                self._v_store[layer][phys_bid][base + d] = vfl[h * Dh + d]
-        # Update seq_len only once (layer-agnostic; callers must call for all layers)
-        if layer == 0:
-            state['seq_len'] = seq_len + 1
-        # Build full K/V from all blocks
-        new_seq_len = state['seq_len']
-        k_out: List[float] = []
-        v_out: List[float] = []
-        for h in range(H):
-            tokens_written = 0
-            for bid in blocks:
-                phys  = self._k_store[layer][bid]
-                vphys = self._v_store[layer][bid]
-                remain = min(bs, new_seq_len - tokens_written)
-                for t in range(remain):
-                    base = h * bs * Dh + t * Dh
-                    k_out.extend(phys[base: base + Dh])
-                    v_out.extend(vphys[base: base + Dh])
-                tokens_written += remain
-        k_ret = _nd_array(k_out, self.dtype).reshape((H, new_seq_len, Dh))
-        v_ret = _nd_array(v_out, self.dtype).reshape((H, new_seq_len, Dh))
-        return k_ret, v_ret
+        t = 0
+        while t < T:
+            pos = s + t
+            bid, off = blocks[pos // bs], pos % bs
+            n = min(bs - off, T - t)
+            self._k_store[layer, bid, :, off:off + n] = k[:, t:t + n]
+            self._v_store[layer, bid, :, off:off + n] = v[:, t:t + n]
+            t += n
+        s += T
+        st['lens'][layer] = s
+        used = blocks[:-(-s // bs)]
+        H, Dh = self.num_heads, self.head_dim
+        kk = self._k_store[layer][used].transpose(1, 0, 2, 3).reshape((H, len(used) * bs, Dh))[:, :s]
+        vv = self._v_store[layer][used].transpose(1, 0, 2, 3).reshape((H, len(used) * bs, Dh))[:, :s]
+        return _out(kk.copy(), as_t), _out(vv.copy(), as_t)
 
     @property
     def free_block_count(self) -> int:
@@ -247,81 +187,60 @@ class PagedKVCache:
 # ── INT8-quantized KV cache ───────────────────────────────────────────────────
 
 class KVCacheQuantized:
-    """INT8 KV cache — halves memory vs FP32 with minimal accuracy loss.
+    """INT8 KV cache: per-token, per-head absmax quantisation (scale = absmax / 127).
 
-    Per-channel absmax quantization: scale = absmax / 127.
-    Keys and values are stored as int8 (simulated as int list),
-    dequantized on read.
+    Codes are stored as int8 (a quarter of fp32 memory) and dequantised on read.
     """
 
     def __init__(self, num_layers: int, num_heads: int, head_dim: int,
                  max_seq_len: int = 2048):
-        self.num_layers  = num_layers
-        self.num_heads   = num_heads
-        self.head_dim    = head_dim
+        self.num_layers = num_layers
+        self.num_heads = num_heads
+        self.head_dim = head_dim
         self.max_seq_len = max_seq_len
-        self._seq_len    = 0
-        size = num_heads * max_seq_len * head_dim
-        self._k_int8 = [[0] * size for _ in range(num_layers)]
-        self._v_int8 = [[0] * size for _ in range(num_layers)]
-        self._k_scale = [[1.0] * (num_heads * max_seq_len) for _ in range(num_layers)]
-        self._v_scale = [[1.0] * (num_heads * max_seq_len) for _ in range(num_layers)]
+        shape = (num_heads, max_seq_len, head_dim)
+        self._k_int8 = [_np.zeros(shape, dtype='int8') for _ in range(num_layers)]
+        self._v_int8 = [_np.zeros(shape, dtype='int8') for _ in range(num_layers)]
+        self._k_scale = [_np.ones((num_heads, max_seq_len, 1), dtype='float32') for _ in range(num_layers)]
+        self._v_scale = [_np.ones((num_heads, max_seq_len, 1), dtype='float32') for _ in range(num_layers)]
+        self._lens = [0] * num_layers
 
-    def _quantize_token(self, fp_vec: List[float]) -> Tuple[List[int], float]:
-        absmax = max(abs(v) for v in fp_vec) or 1e-9
-        scale  = absmax / 127.0
-        codes  = [max(-128, min(127, round(v / scale))) for v in fp_vec]
-        return codes, scale
+    @property
+    def _seq_len(self) -> int:
+        return self._lens[-1]
 
-    def _dequantize_token(self, codes: List[int], scale: float) -> List[float]:
-        return [c * scale for c in codes]
+    @property
+    def seq_len(self) -> int:
+        return self._lens[-1]
 
-    def append(self, layer_idx: int, k_new: NDArray,
-               v_new: NDArray) -> Tuple[NDArray, NDArray]:
-        """Append and return full FP32 K/V. k_new, v_new: (H, 1, Dh)"""
-        H, Dh = self.num_heads, self.head_dim
-        s     = self._seq_len
-        kfl   = k_new.to_flat_list() if hasattr(k_new, 'to_flat_list') else list(k_new)
-        vfl   = v_new.to_flat_list() if hasattr(v_new, 'to_flat_list') else list(v_new)
-        if s < self.max_seq_len:
-            for h in range(H):
-                k_vec = kfl[h*Dh:(h+1)*Dh]
-                v_vec = vfl[h*Dh:(h+1)*Dh]
-                kc, ks = self._quantize_token(k_vec)
-                vc, vs = self._quantize_token(v_vec)
-                base = h * self.max_seq_len * Dh + s * Dh
-                self._k_int8[layer_idx][base:base+Dh] = kc
-                self._v_int8[layer_idx][base:base+Dh] = vc
-                sidx = h * self.max_seq_len + s
-                self._k_scale[layer_idx][sidx] = ks
-                self._v_scale[layer_idx][sidx]  = vs
-            # Only advance seq_len on the last layer to avoid double-counting
-            if layer_idx == self.num_layers - 1:
-                self._seq_len = s + 1
-        seq_len = self._seq_len
-        # Reconstruct FP32
-        k_out = []
-        v_out = []
-        for h in range(H):
-            for t in range(seq_len):
-                base = h * self.max_seq_len * Dh + t * Dh
-                sidx = h * self.max_seq_len + t
-                k_out.extend(self._dequantize_token(
-                    self._k_int8[layer_idx][base:base+Dh],
-                    self._k_scale[layer_idx][sidx]))
-                v_out.extend(self._dequantize_token(
-                    self._v_int8[layer_idx][base:base+Dh],
-                    self._v_scale[layer_idx][sidx]))
-        k_ret = _nd_array(k_out, 'float32').reshape((H, seq_len, Dh))
-        v_ret = _nd_array(v_out, 'float32').reshape((H, seq_len, Dh))
-        return k_ret, v_ret
+    @staticmethod
+    def _quantize(x):
+        scale = _np.maximum(_np.abs(x).max(axis=-1, keepdims=True), 1e-9) / 127.0
+        codes = _np.clip(_np.round(x / scale), -128, 127).astype('int8')
+        return codes, scale.astype('float32')
+
+    def append(self, layer_idx: int, k_new, v_new):
+        """Append (H, T, Dh) K/V and return the dequantised full fp32 K/V."""
+        k, as_t = _in(k_new)
+        v, _ = _in(v_new)
+        s = self._lens[layer_idx]
+        T = min(k.shape[1], self.max_seq_len - s)
+        if T > 0:
+            kc, ks = self._quantize(k[:, :T]); vc, vs = self._quantize(v[:, :T])
+            self._k_int8[layer_idx][:, s:s + T] = kc; self._k_scale[layer_idx][:, s:s + T] = ks
+            self._v_int8[layer_idx][:, s:s + T] = vc; self._v_scale[layer_idx][:, s:s + T] = vs
+            s += T
+            self._lens[layer_idx] = s
+        kk = self._k_int8[layer_idx][:, :s].astype('float32') * self._k_scale[layer_idx][:, :s]
+        vv = self._v_int8[layer_idx][:, :s].astype('float32') * self._v_scale[layer_idx][:, :s]
+        return _out(kk, as_t), _out(vv, as_t)
 
     def reset(self):
-        self._seq_len = 0
+        self._lens = [0] * self.num_layers
 
     def __repr__(self):
         return (f'KVCacheQuantized(layers={self.num_layers}, heads={self.num_heads}, '
-                f'head_dim={self.head_dim}, seq_len={self._seq_len}/{self.max_seq_len}, '
+                f'head_dim={self.head_dim}, seq_len={self.seq_len}/{self.max_seq_len}, '
                 f'dtype=int8)')
 
 

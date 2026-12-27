@@ -360,51 +360,31 @@ class Image:
 
     @classmethod
     def open(cls, fp: str) -> 'Image':
-        """Open image from file. Supports PNG (native) and formats via PIL fallback."""
-        try:
-            from PIL import Image as PILImage
-            import array as _arr
-            pil_img = PILImage.open(fp)
-            mode = pil_img.mode
-            W, H = pil_img.size
-            raw = list(pil_img.getdata())
-            if mode == 'L':
-                data = [[int(raw[y * W + x]) for x in range(W)] for y in range(H)]
-            else:
-                C = len(raw[0]) if isinstance(raw[0], tuple) else 1
-                data = [[list(raw[y * W + x]) for x in range(W)] for y in range(H)]
-            return cls(data, mode)
-        except ImportError:
-            pass
-        if fp.lower().endswith('.png'):
-            return cls._read_png(fp)
+        """Open an image file (PNG, JPEG, WebP, GIF, BMP, TIFF or PPM)."""
+        fp = str(fp)
         if fp.lower().endswith('.ppm'):
             return cls._read_ppm(fp)
-        raise ValueError(f'Cannot read image format: {fp}. Install Pillow for full format support.')
+        from vectorphile.PIL import Image as Files
+        im = Files.open(fp)
+        if im.mode not in ('L', 'RGB', 'RGBA'):
+            im = im.convert('L' if im.mode in ('1', 'I;16') else 'RGBA' if im.mode == 'LA' or 'transparency' in im.info else 'RGB')
+        (W, H), C, d = im.size, len(im.getbands()), im.tobytes()
+        if C == 1:
+            return cls([list(d[y * W:(y + 1) * W]) for y in range(H)], im.mode)
+        return cls([[list(d[i:i + C]) for i in range(y * W * C, (y + 1) * W * C, C)] for y in range(H)], im.mode)
 
     def save(self, fp: str, format: Optional[str] = None) -> None:
         """Save image to file."""
-        try:
-            from PIL import Image as PILImage
-            sh = _shape(self._data)
-            H, W = sh[0], sh[1]
-            C = sh[2] if len(sh) == 3 else 1
-            if C == 1:
-                flat = bytes(_clamp(self._data[y][x]) for y in range(H) for x in range(W))
-                pil_img = PILImage.frombytes(self.mode, (W, H), flat)
-            else:
-                flat = bytes(_clamp(ch) for y in range(H) for x in range(W) for ch in self._data[y][x])
-                pil_img = PILImage.frombytes(self.mode, (W, H), flat)
-            pil_img.save(fp, format=format)
-            return
-        except ImportError:
-            pass
+        fp = str(fp)
         if fp.lower().endswith('.png') or format == 'PNG':
             self._write_png(fp)
         elif fp.lower().endswith('.ppm') or format == 'PPM':
             self._write_ppm(fp)
         else:
-            raise ValueError(f'Cannot write format: {fp}. Install Pillow for full support.')
+            from vectorphile.PIL import Image as Files
+            sh = _shape(self._data)
+            px = (v for row in self._data for v in row) if len(sh) == 2 else (v for row in self._data for p in row for v in p)
+            Files.frombytes(self.mode, (sh[1], sh[0]), bytes(_clamp(v) for v in px)).save(fp, format=format)
 
     @classmethod
     def fromarray(cls, arr, mode: Optional[str] = None) -> 'Image':

@@ -42,9 +42,13 @@ try:
 except Exception:
     _CUDA_AVAILABLE = False
 
-# Legacy numba path (kept for compat, superseded by vp_cuda_ext)
-_numba_cuda = None
-_NUMBA_AVAILABLE = False
+
+def _gpu():
+    """The compiled layer over the NVIDIA driver, or None without one or without a GPU"""
+    try: from vectorphile._core import _vp_gpu
+    except ImportError: return None
+    return _vp_gpu if _vp_gpu.device_count() else None
+
 
 
 def _flat(x) -> List[float]:
@@ -110,44 +114,28 @@ def driver_available() -> bool:
 
 
 def device_count() -> int:
-    if not _CUDA_AVAILABLE:
-        return 0
-    try:
-        return len(list(_numba_cuda.gpus))
-    except Exception:
-        return 0
+    g = _gpu()
+    return g.device_count() if g else 0
 
 
 def get_device_name(idx: int = 0) -> str:
-    if not _CUDA_AVAILABLE:
-        return "CPU (no CUDA)"
-    try:
-        return _numba_cuda.gpus[idx].name
-    except Exception:
-        return "unknown"
+    g = _gpu()
+    return g.device_name(idx) if g else "CPU (no CUDA)"
 
 
 def memory_info(idx: int = 0) -> dict:
-    if not _CUDA_AVAILABLE:
-        return {'free': 0, 'total': 0}
-    try:
-        with _numba_cuda.gpus[idx]:
-            free, total = _numba_cuda.current_context().get_memory_info()
-        return {'free': free, 'total': total}
-    except Exception:
-        return {'free': 0, 'total': 0}
+    """Bytes of a GPU's memory. What is free is known only for the first device, which this opens."""
+    g = _gpu()
+    if g is None: return {'free': 0, 'total': 0}
+    from vectorphile import gpu
+    total = g.total_memory(idx)
+    return {'free': g.free_memory() if idx == 0 and gpu.device() else total, 'total': total}
 
 
 def synchronize() -> None:
-    if _CUDA_AVAILABLE:
-        try:
-            _numba_cuda.synchronize()
-        except Exception:
-            pass
+    if is_available(): _gpu().synchronize()
 
 
-def to_device(arr, device_id: int = 0):
-    return arr
 
 
 def to_host(arr):
@@ -639,21 +627,12 @@ from vectorphile.cuda.streams import (
 
 # ── Memory management API (torch.cuda.* compatible) ───────────────────────────
 
-_allocated_bytes: int = 0
-_peak_allocated_bytes: int = 0
-_reserved_bytes: int = 0
 _current_device: int = 0
 
 
 def set_device(device_id: int) -> None:
     """Set the current CUDA device."""
-    global _current_device
-    _current_device = device_id
-    if _CUDA_AVAILABLE:
-        try:
-            _numba_cuda.select_device(device_id)
-        except Exception:
-            pass
+    if int(device_id) != 0: raise ValueError(f'vectorphile computes on the first GPU only, not on device {device_id}')
 
 
 def current_device() -> int:
@@ -661,47 +640,38 @@ def current_device() -> int:
     return _current_device
 
 
+def _usage() -> tuple:
+    """Bytes in use, bytes held (in use or kept for reuse) and the most in use so far"""
+    g = _gpu()
+    return g.cache_info() if g else (0, 0, 0)
+
+
 def empty_cache() -> None:
-    """Release all unused cached GPU memory back to the OS."""
-    global _reserved_bytes
-    if _CUDA_AVAILABLE:
-        try:
-            _numba_cuda.defer_cleanup()
-        except Exception:
-            pass
-    _reserved_bytes = _allocated_bytes
+    """Returns memory kept for reuse to the driver."""
+    if is_available(): _gpu().empty_cache()
 
 
 def memory_allocated(device_id: int = 0) -> int:
-    """Return bytes of GPU memory currently occupied by tensors."""
-    if _CUDA_AVAILABLE:
-        info = memory_info(device_id)
-        return info.get('total', 0) - info.get('free', 0)
-    return _allocated_bytes
-
-
-def max_memory_allocated(device_id: int = 0) -> int:
-    """Return peak GPU memory usage since last reset."""
-    return _peak_allocated_bytes
+    """Bytes of GPU memory in use by vectorphile's arrays."""
+    return _usage()[0]
 
 
 def memory_reserved(device_id: int = 0) -> int:
-    """Return bytes managed by the caching allocator."""
-    if _CUDA_AVAILABLE:
-        info = memory_info(device_id)
-        return info.get('total', 0)
-    return _reserved_bytes
+    """Bytes of GPU memory held by vectorphile, in use or kept for reuse."""
+    return _usage()[1]
 
 
-def max_memory_reserved(device_id: int = 0) -> int:
-    """Return peak reserved GPU memory."""
-    return _reserved_bytes
+max_memory_reserved = memory_reserved
+
+
+def max_memory_allocated(device_id: int = 0) -> int:
+    """The most bytes in use at once since the start or reset_peak_memory_stats."""
+    return _usage()[2]
 
 
 def reset_peak_memory_stats(device_id: int = 0) -> None:
-    """Reset the peak memory statistics."""
-    global _peak_allocated_bytes
-    _peak_allocated_bytes = memory_allocated(device_id)
+    g = _gpu()
+    if g: g.reset_peak()
 
 
 def memory_summary(device_id: int = 0, abbreviated: bool = False) -> str:
@@ -720,43 +690,15 @@ def memory_summary(device_id: int = 0, abbreviated: bool = False) -> str:
     return "\n".join(lines)
 
 
-def _track_alloc(nbytes: int) -> None:
-    """Internal: track a VP tensor allocation on GPU."""
-    global _allocated_bytes, _peak_allocated_bytes
-    _allocated_bytes += nbytes
-    if _allocated_bytes > _peak_allocated_bytes:
-        _peak_allocated_bytes = _allocated_bytes
-
-
-def _track_free(nbytes: int) -> None:
-    """Internal: track a VP tensor deallocation on GPU."""
-    global _allocated_bytes
-    _allocated_bytes = max(0, _allocated_bytes - nbytes)
-
-
-# ── Device-aware tensor transfer helpers ─────────────────────────────────────
+# ── Moving arrays ────────────────────────────────────────────────────────────
 
 def to_device(arr, device_id: int = 0):
-    """Move an NDArray to GPU device memory (VP allocation tracking)."""
-    if _CUDA_AVAILABLE:
-        try:
-            gpu_arr = _numba_cuda.to_device(arr)
-            flat = arr.to_flat_list() if hasattr(arr, 'to_flat_list') else list(arr)
-            _track_alloc(len(flat) * 4)  # float32 = 4 bytes each
-            return gpu_arr
-        except Exception:
-            pass
-    return arr
+    """arr in the memory of the GPU; unchanged when tensors do not run there (see is_available)."""
+    from vectorphile import gpu
+    return gpu.to_gpu(arr) if is_available() else arr
 
 
 def to_host(arr):
-    """Copy a GPU array back to host memory."""
-    if _CUDA_AVAILABLE and hasattr(arr, 'copy_to_host'):
-        try:
-            host = arr.copy_to_host()
-            flat = list(host.flat) if hasattr(host, 'flat') else list(host)
-            _track_free(len(flat) * 4)
-            return host
-        except Exception:
-            pass
-    return arr
+    """arr in the memory of the CPU"""
+    from vectorphile import gpu
+    return gpu.to_cpu(arr)

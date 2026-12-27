@@ -1,0 +1,2054 @@
+"""vectorphile.numpy: NumPy's interface on vectorphile arrays, for code written against NumPy.
+
+    import vectorphile.numpy as np
+
+Numeric arrays are vectorphile NDArrays; text and mixed data are ObjectArrays (lists with an array's interface). The rules
+follow NumPy where code tends to depend on them: Python ints become int64 and floats float64, full reductions return Python
+numbers, np.unique/np.sort/np.argsort/np.where/np.percentile give what NumPy gives, .npy/.npz files are NumPy's format (files
+written by either library load in the other). Arithmetic between arrays keeps vectorphile's (PyTorch's) promotion rules, so an
+integer array divided by an integer is float32 here where NumPy gives float64: cast first where the precision matters.
+"""
+from __future__ import annotations
+
+import builtins as _b
+import io as _io
+import math as _math
+import struct as _struct
+import zipfile as _zipfile
+
+from vectorphile._core import ndarray as _N
+from vectorphile._core import ops as _O
+
+try:
+    from vectorphile._core import _vp_core as _C
+except ImportError:
+    _C = None
+from vectorphile._core.ndarray import NDArray as _NDArray
+from vectorphile._core.dtypes import _DType
+
+
+def _fromlist(vals, name):
+    return _N.from_nested(vals, _DType(str(name)))
+
+pi, e, inf, nan, newaxis = _math.pi, _math.e, float('inf'), float('nan'), None
+NaN = NAN = nan
+Inf = PINF = inf
+
+
+# ===================================================================== types
+
+class _ScalarMeta(type):
+    """np.float64 & co: callable converters to Python numbers, dtype arguments, and isinstance checks on Python numbers."""
+    def __instancecheck__(cls, obj):
+        return cls._check(obj)
+
+    def __call__(cls, v=0):
+        return cls._conv(v)
+
+    def __repr__(cls):
+        return f"<class 'numpy.{cls.__name__}'>"
+
+
+def _is_int(v): return isinstance(v, int) and not isinstance(v, bool) or isinstance(v, _NDArray) and v.ndim == 0 and v.dtype.kind == 1
+def _is_float(v): return isinstance(v, float) or isinstance(v, _NDArray) and v.ndim == 0 and v.dtype.kind == 2
+
+
+def _scalar_type(name, conv, check, kind, abstract=False):
+    return _ScalarMeta(name, (), {'_conv': staticmethod(conv), '_check': staticmethod(check), 'kind': kind, 'abstract': abstract,
+                                  'name': name, '_dtname': None if abstract else name.rstrip('_')})
+
+
+generic = _scalar_type('generic', lambda v: v, lambda v: isinstance(v, (int, float, bool, str)), 'O', True)
+number = _scalar_type('number', lambda v: v, lambda v: _is_int(v) or _is_float(v), 'n', True)
+integer = signedinteger = _scalar_type('integer', int, _is_int, 'i', True)
+unsignedinteger = _scalar_type('unsignedinteger', int, lambda v: False, 'u', True)
+floating = inexact = _scalar_type('floating', float, _is_float, 'f', True)
+complexfloating = _scalar_type('complexfloating', complex, lambda v: isinstance(v, complex), 'c', True)
+bool_ = _scalar_type('bool_', bool, lambda v: isinstance(v, bool), 'b')
+str_ = unicode_ = _scalar_type('str_', str, lambda v: isinstance(v, str), 'U')
+bytes_ = _scalar_type('bytes_', bytes, lambda v: isinstance(v, bytes), 'S')
+object_ = _scalar_type('object_', lambda v: v, lambda v: True, 'O')
+float64 = double = float_ = _scalar_type('float64', float, _is_float, 'f')
+float32 = single = _scalar_type('float32', float, _is_float, 'f')
+float16 = half = _scalar_type('float16', float, _is_float, 'f')
+int64 = int_ = intp = _scalar_type('int64', int, _is_int, 'i')
+int32 = intc = _scalar_type('int32', int, _is_int, 'i')
+int16 = _scalar_type('int16', int, _is_int, 'i')
+int8 = _scalar_type('int8', int, _is_int, 'i')
+uint8 = ubyte = _scalar_type('uint8', int, _is_int, 'u')
+uint16 = _scalar_type('uint16', int, _is_int, 'u')
+uint32 = _scalar_type('uint32', int, _is_int, 'u')
+uint64 = _scalar_type('uint64', int, _is_int, 'u')
+complex64 = _scalar_type('complex64', complex, lambda v: isinstance(v, complex), 'c')
+complex128 = cdouble = _scalar_type('complex128', complex, lambda v: isinstance(v, complex), 'c')
+_NUMERIC = {'float64', 'float32', 'float16', 'bfloat16', 'int64', 'int32', 'int16', 'int8', 'uint8', 'uint16', 'uint32', 'uint64',
+            'bool', 'complex64', 'complex128'}
+_KIND = {'bool': 'b', 'str': 'U', 'object': 'O'}
+
+
+class dtype:
+    """A NumPy-style dtype: .kind ('f', 'i', 'u', 'b', 'U', 'O', 'c'), .name, .itemsize, .type; equal to its name and type."""
+    __slots__ = ('name',)
+
+    def __init__(self, spec):
+        self.name = _dtype_name(spec)
+
+    @property
+    def kind(self):
+        n = self.name
+        return _KIND.get(n) or ('f' if n.startswith(('float', 'bfloat')) else 'u' if n.startswith('uint') else 'i' if n.startswith('int')
+                                else 'c' if n.startswith('complex') else 'O')
+
+    @property
+    def itemsize(self):
+        n = self.name
+        return 1 if n in ('bool', 'int8', 'uint8') else 2 if n in ('int16', 'uint16', 'float16', 'bfloat16') else \
+            4 if n in ('int32', 'uint32', 'float32') else 16 if n == 'complex128' else 8
+
+    @property
+    def type(self):
+        return globals().get({'bool': 'bool_', 'str': 'str_', 'object': 'object_'}.get(self.name, self.name), object_)
+
+    char = property(lambda self: {'float64': 'd', 'float32': 'f', 'int64': 'q', 'int32': 'i', 'bool': '?', 'uint8': 'B', 'int8': 'b',
+                                  'str': 'U', 'object': 'O'}.get(self.name, '?'))
+    str = property(lambda self: _NPY_DESCR.get(self.name, '|O'))
+    names = None
+
+    def __eq__(self, other):
+        try:
+            return self.name == _dtype_name(other)
+        except (TypeError, ValueError):
+            return False
+
+    def __hash__(self): return hash(self.name)
+    def __str__(self): return self.name
+    def __repr__(self): return f"dtype('{self.name}')"
+
+
+def _dtype_name(spec):
+    if spec is None:
+        return 'float64'
+    if isinstance(spec, dtype):
+        return spec.name
+    if isinstance(spec, _ScalarMeta):
+        if spec.abstract:
+            raise TypeError(f'{spec.__name__} is an abstract type, not a dtype')
+        return 'bool' if spec is bool_ else 'str' if spec in (str_, bytes_) else 'object' if spec is object_ else spec._dtname
+    if spec is float: return 'float64'
+    if spec is int: return 'int64'
+    if spec is bool: return 'bool'
+    if spec is str or spec is bytes: return 'str'
+    if spec is object: return 'object'
+    if spec is complex: return 'complex128'
+    s = str(getattr(spec, 'name', spec))
+    if s.startswith(('<U', '>U', '|U', 'U', '<S', '|S', 'S')) or s in ('str', 'unicode', 'str_', 'string'):
+        return 'str'
+    if s in ('O', '|O', 'object', 'object_'):
+        return 'object'
+    aliases = {'f8': 'float64', '<f8': 'float64', 'd': 'float64', 'float': 'float64', 'double': 'float64', 'f4': 'float32', '<f4': 'float32',
+               'f': 'float32', 'i8': 'int64', '<i8': 'int64', 'int': 'int64', 'long': 'int64', 'i4': 'int32', '<i4': 'int32', 'i': 'int32',
+               'u1': 'uint8', '|u1': 'uint8', 'B': 'uint8', 'i1': 'int8', '|i1': 'int8', 'b': 'int8', '?': 'bool', '|b1': 'bool',
+               'b1': 'bool', 'bool_': 'bool', 'f2': 'float16', '<f2': 'float16', 'i2': 'int16', '<i2': 'int16', 'u2': 'uint16',
+               'u4': 'uint32', 'u8': 'uint64', 'c8': 'complex64', 'c16': 'complex128', 'complex': 'complex128'}
+    s = aliases.get(s, s)
+    if s not in _NUMERIC:
+        raise TypeError(f'data type {spec!r} not understood')
+    return s
+
+
+def issubdtype(arg, kind):
+    k = dtype(arg).kind if not isinstance(arg, _ScalarMeta) or not arg.abstract else arg.kind
+    want = kind.kind if isinstance(kind, _ScalarMeta) else dtype(kind).kind
+    if kind is number:
+        return k in 'iufc'
+    if kind is integer:
+        return k in 'iu'
+    if kind is signedinteger:
+        return k == 'i'
+    if kind is floating or kind is inexact:
+        return k == 'f' if kind is floating else k in 'fc'
+    if kind is generic:
+        return True
+    if isinstance(kind, _ScalarMeta) and not kind.abstract:
+        return dtype(arg) == kind
+    return k == want
+
+
+class _NDArrayMeta(type):
+    def __instancecheck__(cls, obj):
+        return isinstance(obj, (_NDArray, ObjectArray))
+
+
+class ndarray(metaclass=_NDArrayMeta):
+    """isinstance(x, np.ndarray) holds for NDArrays and ObjectArrays; np.ndarray(shape) makes an uninitialized float64 array."""
+    def __new__(cls, shape, dtype=float):
+        return empty(shape, dtype)
+
+
+# ===================================================================== text and mixed data
+
+def _shape_of(nested):
+    shape, x = [], nested
+    while isinstance(x, (list, tuple)):
+        shape.append(len(x))
+        if not x:
+            break
+        x = x[0]
+    return tuple(shape)
+
+
+def _flat(nested, depth):
+    if depth == 0:
+        return [nested]
+    out = []
+    for v in nested:
+        out.extend(_flat(v, depth - 1) if depth > 1 else [v])
+    return out
+
+
+class ObjectArray:
+    """An array of Python objects (text labels, mixed values): NumPy's '<U' and object arrays, for the operations data code uses."""
+    __array_priority__ = 1001
+
+    def __init__(self, values, shape=None, kind='O'):
+        self._v = list(values)
+        self.shape = tuple(shape) if shape is not None else (len(self._v),)
+        self._kind = kind
+
+    # -- description
+    @property
+    def dtype(self): return dtype('str' if self._kind == 'U' else 'object')
+    @property
+    def ndim(self): return len(self.shape)
+    @property
+    def size(self): return len(self._v)
+    @property
+    def T(self): return self.transpose()
+    def __len__(self): return self.shape[0] if self.shape else 0
+
+    def __repr__(self):
+        return f'array({self.tolist()!r}, dtype={self.dtype.name})'
+
+    def _like(self, values, shape):
+        return ObjectArray(values, shape, self._kind)
+
+    # -- conversion
+    def tolist(self):
+        if self.ndim == 0:
+            return self._v[0]
+        if self.ndim == 1:
+            return list(self._v)
+        step = self.size // self.shape[0] if self.shape[0] else 0
+        return [self._like(self._v[i * step:(i + 1) * step], self.shape[1:]).tolist() for i in range(self.shape[0])]
+
+    def item(self, *i):
+        return self._v[0] if not i else self[i[0] if len(i) == 1 else i]
+
+    def astype(self, spec, copy=True):
+        name = _dtype_name(spec)
+        if name == 'str':
+            return ObjectArray([_text(v) for v in self._v], self.shape, 'U')
+        if name == 'object':
+            return ObjectArray(self._v, self.shape, 'O')
+        conv = bool if name == 'bool' else float if name.startswith(('float', 'bfloat')) else int if name[0] in 'iu' else complex
+        vals = [conv(_num(v)) if conv is not bool else bool(v) for v in self._v]
+        return _fromlist(vals, name).reshape(self.shape) if vals else _N.zeros(self.shape, name)
+
+    def copy(self): return self._like(self._v, self.shape)
+    def ravel(self): return self._like(self._v, (self.size,))
+    flatten = ravel
+
+    def reshape(self, *shape):
+        shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
+        shape = list(shape)
+        if -1 in shape:
+            known = _math.prod(s for s in shape if s != -1)
+            shape[shape.index(-1)] = self.size // known if known else 0
+        if _math.prod(shape) != self.size:
+            raise ValueError(f'cannot reshape array of size {self.size} into shape {tuple(shape)}')
+        return self._like(self._v, shape)
+
+    def transpose(self, *axes):
+        if self.ndim < 2:
+            return self.copy()
+        r, c = self.shape
+        return self._like([self._v[i * c + j] for j in range(c) for i in range(r)], (c, r))
+
+    # -- elements
+    def __iter__(self):
+        if self.ndim <= 1:
+            return iter(self._v)
+        return (self[i] for i in range(self.shape[0]))
+
+    def _rows(self, key):
+        """Positions along axis 0 for a key: int, slice, bool mask, int list/array."""
+        n = self.shape[0]
+        if isinstance(key, slice):
+            return list(range(n))[key], False
+        if isinstance(key, (int,)) and not isinstance(key, bool):
+            k = key + n if key < 0 else key
+            if not 0 <= k < n:
+                raise IndexError(f'index {key} is out of bounds for axis 0 with size {n}')
+            return [k], True
+        if isinstance(key, _NDArray) and key.ndim == 0:
+            return self._rows(int(key))
+        keys = key.tolist() if hasattr(key, 'tolist') else list(key)
+        if keys and isinstance(keys[0], bool) or (isinstance(key, _NDArray) and key.dtype == 'bool'):
+            if len(keys) != n:
+                raise IndexError(f'boolean index did not match indexed array along dimension 0; dimension is {n} but the index is {len(keys)}')
+            return [i for i, k in enumerate(keys) if k], False
+        return [int(k) + n if int(k) < 0 else int(k) for k in keys], False
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple) and len(key) == 1:
+            key = key[0]
+        if self.ndim == 1 or not isinstance(key, tuple):
+            rows, single = self._rows(key)
+            if self.ndim == 1:
+                return self._v[rows[0]] if single else self._like([self._v[i] for i in rows], (len(rows),))
+            c = self.size // self.shape[0]
+            vals = [v for i in rows for v in self._v[i * c:(i + 1) * c]]
+            return self._like(vals, self.shape[1:] if single else (len(rows),) + self.shape[1:])
+        if self.ndim == 2 and len(key) == 2:
+            rows, rs = self._rows(key[0])
+            cols, cs = self.T._rows(key[1])
+            c = self.shape[1]
+            vals = [self._v[i * c + j] for i in rows for j in cols]
+            if rs and cs:
+                return vals[0]
+            return self._like(vals, (len(cols),) if rs else (len(rows),) if cs else (len(rows), len(cols)))
+        raise IndexError(f'ObjectArray supports up to 2 dimensions in an index, got {key!r}')
+
+    def __setitem__(self, key, value):
+        if self.ndim != 1:
+            raise IndexError('ObjectArray assignment supports 1-D arrays')
+        rows, single = self._rows(key)
+        if single:
+            self._v[rows[0]] = value
+            return
+        vals = list(value) if isinstance(value, (list, tuple, ObjectArray, _NDArray)) else [value] * len(rows)
+        for i, v in zip(rows, vals):
+            self._v[i] = v
+
+    # -- comparisons and arithmetic, element by element
+    def _other(self, other):
+        if isinstance(other, (ObjectArray, _NDArray)):
+            ov = other._v if isinstance(other, ObjectArray) else other.reshape(-1).tolist()
+            if len(ov) == 1 and self.size != 1:
+                ov = ov * self.size
+            if len(ov) != self.size:
+                raise ValueError(f'operands could not be broadcast together with shapes {self.shape} {tuple(other.shape)}')
+            return ov
+        if isinstance(other, (list, tuple)):
+            return list(other)
+        return [other] * self.size
+
+    def _cmp(self, other, op):
+        vals = [op(a, b) for a, b in zip(self._v, self._other(other))]
+        return _fromlist(vals, 'bool').reshape(self.shape) if vals else _N.zeros(self.shape, 'bool')
+
+    def __eq__(self, o): return self._cmp(o, lambda a, b: a == b)
+    def __ne__(self, o): return self._cmp(o, lambda a, b: a != b)
+    def __lt__(self, o): return self._cmp(o, lambda a, b: a < b)
+    def __le__(self, o): return self._cmp(o, lambda a, b: a <= b)
+    def __gt__(self, o): return self._cmp(o, lambda a, b: a > b)
+    def __ge__(self, o): return self._cmp(o, lambda a, b: a >= b)
+    __hash__ = None
+
+    def __add__(self, o): return self._like([a + b for a, b in zip(self._v, self._other(o))], self.shape)
+    def __radd__(self, o): return self._like([b + a for a, b in zip(self._v, self._other(o))], self.shape)
+
+    # -- reductions and searches used on labels
+    def argsort(self, axis=-1, kind=None):
+        return _fromlist(sorted(range(self.size), key=lambda i: _sort_key(self._v[i])), 'int64') if self.size else _N.zeros((0,), 'int64')
+
+    def sort(self, axis=-1, kind=None):
+        self._v.sort(key=_sort_key)
+
+    def any(self): return _b.any(self._v)
+    def all(self): return _b.all(self._v)
+    def max(self, axis=None): return _b.max(self._v)
+    def min(self, axis=None): return _b.min(self._v)
+
+    def __array__(self, dtype=None, copy=None):
+        import numpy
+        return numpy.array(self.tolist(), dtype=dtype if dtype is not None else (str if self._kind == 'U' else object))
+
+
+def _text(v):
+    if isinstance(v, float) and v.is_integer() and False:
+        return str(v)
+    return v if isinstance(v, str) else str(v)
+
+
+def _num(v):
+    if isinstance(v, str):
+        v = v.strip()
+        try:
+            return int(v)
+        except ValueError:
+            return float(v)
+    return v
+
+
+def _sort_key(v):
+    # NumPy sorts NaN last; mixed types sort by text, as object arrays of strings do
+    if isinstance(v, float) and v != v:
+        return (2, 0)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return (0, v)
+    if isinstance(v, complex):
+        return (2, 0) if v != v else (0, v.real, v.imag)
+    return (1, str(v))
+
+
+# ===================================================================== making arrays
+
+def _infer(flat):
+    """dtype name for a flat list of Python values, NumPy's way."""
+    if not flat:
+        return 'float64'
+    kinds = set()
+    for v in flat:
+        if isinstance(v, bool):
+            kinds.add('b')
+        elif isinstance(v, int):
+            kinds.add('i')
+        elif isinstance(v, float):
+            kinds.add('f')
+        elif isinstance(v, complex):
+            kinds.add('c')
+        elif isinstance(v, str):
+            kinds.add('U')
+        elif isinstance(v, _NDArray) and v.ndim == 0:
+            kinds.add({0: 'b', 1: 'i', 2: 'f', 3: 'c'}[v.dtype.kind])
+        else:
+            kinds.add('O')
+    if kinds <= {'b'}:
+        return 'bool'
+    if 'O' in kinds or ('U' in kinds and len(kinds) > 1):
+        return 'object'
+    if kinds == {'U'}:
+        return 'str'
+    if 'c' in kinds:
+        return 'complex128'
+    if 'f' in kinds:
+        return 'float64'
+    return 'int64'
+
+
+def array(obj, dtype=None, copy=True, ndmin=0, order=None):
+    name = _dtype_name(dtype) if dtype is not None else None
+    if isinstance(obj, ObjectArray):
+        out = obj.astype(name) if name else obj.copy() if copy else obj
+    elif isinstance(obj, _NDArray):
+        out = obj.astype(name) if name and name not in ('str', 'object') and obj.dtype != name else \
+            ObjectArray([_text(v) if name == 'str' else v for v in obj.reshape(-1).tolist()], obj.shape, 'U' if name == 'str' else 'O') \
+            if name in ('str', 'object') else (obj.copy() if copy else obj)
+    elif hasattr(obj, '_data') and isinstance(getattr(obj, '_data'), _NDArray):   # a Tensor
+        out = array(obj._data, dtype, copy)
+    elif hasattr(obj, 'to_numpy') and not isinstance(obj, (list, tuple)):          # Series / DataFrame
+        out = array(obj.to_numpy(), dtype, copy)
+    elif hasattr(obj, '_ndarray'):                                                   # a vectorphile.PIL image
+        out = array(obj._ndarray(), dtype, False)
+    elif type(obj).__module__ == 'numpy' or hasattr(obj, '__array_interface__'):
+        import numpy
+        a = numpy.asarray(obj)
+        if a.dtype.kind in 'USO':
+            out = ObjectArray(a.ravel().tolist(), a.shape, 'U' if a.dtype.kind in 'US' else 'O')
+            out = out.astype(name) if name else out
+        else:
+            out = _N.array(a, name)
+    else:
+        if isinstance(obj, (set, frozenset, dict)):
+            raise TypeError('array() needs a sequence, not a set or dict')
+        if not isinstance(obj, (list, tuple, range, int, float, bool, complex, str)) and hasattr(obj, '__iter__'):
+            obj = list(obj)
+        if isinstance(obj, range):
+            out = _N.arange(obj.start, obj.stop, obj.step, name or 'int64')
+        elif isinstance(obj, (list, tuple)) and obj and _b.any(isinstance(v, (_NDArray, ObjectArray)) for v in obj):
+            out = stack([array(v) for v in obj]) if _b.all(hasattr(v, 'shape') and v.shape for v in obj) else array([v.tolist() if hasattr(v, 'tolist') else v for v in obj], dtype)
+            out = out.astype(name) if name and out.dtype != name else out
+        else:
+            shape = _shape_of(obj) if isinstance(obj, (list, tuple)) else ()
+            flat = _flat(obj, len(shape)) if shape else ([obj] if not isinstance(obj, (list, tuple)) else [])
+            kind = name or _infer(flat)
+            if kind in ('str', 'object'):
+                out = ObjectArray([_text(v) if kind == 'str' else v for v in flat], shape, 'U' if kind == 'str' else 'O')
+            elif not flat:
+                out = _N.zeros(shape, kind)
+            else:
+                if kind == 'bool':
+                    vals = [bool(v) for v in flat]
+                elif kind[0] in 'iu':
+                    vals = [int(_num(v)) if not isinstance(v, float) else int(v) for v in flat]
+                elif kind.startswith(('float', 'bfloat')):
+                    vals = [float(_num(v)) if v is not None else nan for v in flat]
+                else:
+                    vals = flat
+                out = _fromlist(vals, kind).reshape(shape)
+    while ndmin and out.ndim < ndmin:
+        out = out.reshape((1,) + tuple(out.shape))
+    return out
+
+
+def asarray(a, dtype=None, order=None):
+    if dtype is None and isinstance(a, (_NDArray, ObjectArray)):
+        return a
+    if dtype is not None and isinstance(a, _NDArray) and a.dtype == _dtype_name(dtype):
+        return a
+    return array(a, dtype, copy=False)
+
+
+asanyarray = asarray
+
+
+def frombuffer(buffer, dtype='float64', count=-1, offset=0):
+    """A new array holding a copy of the buffer's bytes (numpy's shares them, read-only when the buffer is)."""
+    import array as _a
+    swap = isinstance(dtype, str) and dtype[:1] == '>'
+    name = dtype.lstrip('<>=|') if isinstance(dtype, str) else _dtype_name(dtype)
+    if len(name) == 2:
+        name = {'u': 'uint', 'i': 'int', 'f': 'float', 'b': 'bool'}.get(name[0], '?') + ('' if name[0] == 'b' else str(8 * int(name[1])))
+    code = {'uint8': 'B', 'bool': 'B', 'int8': 'b', 'uint16': 'H', 'int16': 'h', 'uint32': 'I', 'int32': 'i', 'uint64': 'Q', 'int64': 'q', 'float32': 'f', 'float64': 'd'}.get(name)
+    if code is None:
+        raise TypeError(f'frombuffer does not support dtype {dtype!r}')
+    buf = _a.array(code)
+    raw = memoryview(buffer).cast('B')[offset:]
+    if count >= 0:
+        if len(raw) < count * buf.itemsize:
+            raise ValueError('buffer is smaller than requested size')
+        raw = raw[:count * buf.itemsize]
+    elif len(raw) % buf.itemsize:
+        raise ValueError('buffer size must be a multiple of element size')
+    buf.frombytes(raw)
+    if swap:
+        buf.byteswap()
+    out = _NDArray(buf, (len(buf),), None, 'uint8' if name == 'bool' else name)
+    return out != 0 if name == 'bool' else out
+
+
+def ascontiguousarray(a, dtype=None):
+    a = asarray(a, dtype)
+    return a.contiguous() if isinstance(a, _NDArray) else a
+
+
+def _shape(shape):
+    return (int(shape),) if isinstance(shape, int) or (isinstance(shape, _NDArray) and shape.ndim == 0) else tuple(int(s) for s in shape)
+
+
+def zeros(shape, dtype=float): return _N.zeros(_shape(shape), _dtype_name(dtype))
+def ones(shape, dtype=float): return _N.ones(_shape(shape), _dtype_name(dtype))
+
+
+def empty(shape, dtype=float):
+    return _N.zeros(_shape(shape), _dtype_name(dtype))
+
+
+def full(shape, fill_value, dtype=None):
+    if isinstance(fill_value, str) or (dtype is not None and _dtype_name(dtype) in ('str', 'object')):
+        n = _math.prod(_shape(shape))
+        return ObjectArray([fill_value] * n, _shape(shape), 'U' if isinstance(fill_value, str) else 'O')
+    name = _dtype_name(dtype) if dtype is not None else _infer([fill_value])
+    return _N.full(_shape(shape), fill_value, name)
+
+
+def zeros_like(a, dtype=None): a = asarray(a); return zeros(a.shape, dtype or a.dtype)
+def ones_like(a, dtype=None): a = asarray(a); return ones(a.shape, dtype or a.dtype)
+def empty_like(a, dtype=None): return zeros_like(a, dtype)
+def full_like(a, fill_value, dtype=None): a = asarray(a); return full(a.shape, fill_value, dtype or a.dtype)
+
+
+def arange(start, stop=None, step=1, dtype=None):
+    if stop is None:
+        start, stop = 0, start
+    name = _dtype_name(dtype) if dtype is not None else ('float64' if _b.any(isinstance(v, float) for v in (start, stop, step)) else 'int64')
+    if name.startswith('float'):
+        n = _b.max(0, int(_math.ceil((stop - start) / step)))
+        return _fromlist([start + i * step for i in range(n)], name) if n else _N.zeros((0,), name)
+    return _N.arange(int(start), int(stop), int(step), name)
+
+
+def linspace(start, stop, num=50, endpoint=True, retstep=False, dtype=None):
+    num = int(num)
+    div = (num - 1) if endpoint else num
+    step = (stop - start) / div if div > 0 else nan
+    vals = [start + i * step for i in range(num)]
+    if endpoint and num > 1:
+        vals[-1] = float(stop)
+    out = _fromlist([float(v) for v in vals], 'float64') if vals else _N.zeros((0,), 'float64')
+    out = out.astype(_dtype_name(dtype)) if dtype is not None else out
+    return (out, step) if retstep else out
+
+
+def eye(N, M=None, k=0, dtype=float):
+    M = N if M is None else M
+    out = zeros((N, M), dtype)
+    for i in range(N):
+        if 0 <= i + k < M:
+            out[i, i + k] = 1
+    return out
+
+
+identity = eye
+
+
+# ===================================================================== reductions and maths
+
+def _a(x):
+    return x if isinstance(x, (_NDArray, ObjectArray)) else array(x)
+
+
+def _num_a(x):
+    a = _a(x)
+    if isinstance(a, ObjectArray):
+        a = a.astype('float64')
+    return a
+
+
+def _py(r):
+    """A full reduction as a Python number, as NumPy's scalars behave."""
+    if isinstance(r, _NDArray) and r.ndim == 0:
+        return r.item()
+    return r
+
+
+def _float_for_mean(a):
+    return a if a.dtype.kind == 2 else a.astype('float64')
+
+
+def sum(a, axis=None, dtype=None, keepdims=False):
+    a = _num_a(a)
+    if a.dtype == 'bool':
+        a = a.astype('int64')
+    r = a.sum(axis=axis, keepdims=keepdims) if a.size else _N.zeros((), a.dtype if a.dtype.kind != 2 else 'float64')
+    r = r.astype(_dtype_name(dtype)) if dtype is not None else r
+    return _py(r) if axis is None and not keepdims else r
+
+
+def mean(a, axis=None, dtype=None, keepdims=False):
+    a = _float_for_mean(_num_a(a))
+    if not a.size:
+        return nan
+    r = a.mean(axis=axis, keepdims=keepdims)
+    return _py(r) if axis is None and not keepdims else r
+
+
+def average(a, axis=None, weights=None):
+    if weights is None:
+        return mean(a, axis)
+    a, w = _float_for_mean(_num_a(a)), _float_for_mean(_num_a(weights))
+    return _py((a * w).sum(axis=axis) / w.sum(axis=axis))
+
+
+def _ddof_reduce(a, axis, ddof, keepdims, sq):
+    a = _float_for_mean(_num_a(a))
+    m = a.mean(axis=axis, keepdims=True)
+    n = a.size if axis is None else a.shape[axis]
+    v = ((a - m) ** 2).sum(axis=axis, keepdims=keepdims) / _b.max(n - ddof, 0) if n - ddof > 0 else _N.full((), nan, 'float64')
+    v = v ** 0.5 if sq else v
+    return _py(v) if axis is None and not keepdims else v
+
+
+def var(a, axis=None, dtype=None, ddof=0, keepdims=False): return _ddof_reduce(a, axis, ddof, keepdims, False)
+def std(a, axis=None, dtype=None, ddof=0, keepdims=False): return _ddof_reduce(a, axis, ddof, keepdims, True)
+
+
+def _ext(name):
+    def f(a, axis=None, keepdims=False, **kw):
+        a = _a(a)
+        if isinstance(a, ObjectArray):
+            return getattr(a, name)()
+        if not a.size:
+            raise ValueError(f'zero-size array to reduction operation {name}imum which has no identity')
+        r = getattr(a, name)(axis=axis, keepdims=keepdims) if axis is not None or keepdims else getattr(a, name)()
+        return _py(r) if axis is None and not keepdims else r
+    f.__name__ = name
+    return f
+
+
+max = amax = _ext('max')
+min = amin = _ext('min')
+
+
+def prod(a, axis=None, keepdims=False):
+    a = _num_a(a)
+    r = a.prod(axis=axis, keepdims=keepdims) if axis is not None else a.prod()
+    return _py(r) if axis is None and not keepdims else r
+
+
+def argmax(a, axis=None):
+    a = _num_a(a)
+    return _py(a.reshape(-1).argmax()) if axis is None else a.argmax(axis=axis)
+
+
+def argmin(a, axis=None):
+    a = _num_a(a)
+    return _py(a.reshape(-1).argmin()) if axis is None else a.argmin(axis=axis)
+
+
+def cumsum(a, axis=None, dtype=None):
+    a = _num_a(a)
+    if a.dtype == 'bool':
+        a = a.astype('int64')
+    return a.reshape(-1).cumsum(0) if axis is None else a.cumsum(axis)
+
+
+def cumprod(a, axis=None):
+    a = _num_a(a)
+    return a.reshape(-1).cumprod(0) if axis is None else a.cumprod(axis)
+
+
+def all(a, axis=None, keepdims=False):
+    a = _a(a)
+    if isinstance(a, ObjectArray):
+        return a.all()
+    r = a.all(axis=axis, keepdims=keepdims) if axis is not None else a.all()
+    return bool(_py(r)) if axis is None else r
+
+
+def any(a, axis=None, keepdims=False):
+    a = _a(a)
+    if isinstance(a, ObjectArray):
+        return a.any()
+    r = a.any(axis=axis, keepdims=keepdims) if axis is not None else a.any()
+    return bool(_py(r)) if axis is None else r
+
+
+def count_nonzero(a, axis=None):
+    return sum(asarray(a) != 0, axis=axis)
+
+
+def _nanless(a):
+    a = _float_for_mean(_num_a(a)).reshape(-1)
+    return a[a == a]
+
+
+def nanmean(a, axis=None):
+    if axis is not None:
+        a = _float_for_mean(_num_a(a))
+        ok = a == a
+        return where(ok, a, 0.0).sum(axis=axis) / ok.astype('float64').sum(axis=axis)
+    v = _nanless(a)
+    return _py(v.mean()) if v.size else nan
+
+
+def nansum(a, axis=None):
+    a = _float_for_mean(_num_a(a))
+    r = where(a == a, a, 0.0)
+    return sum(r, axis=axis)
+
+
+def nanmax(a, axis=None): v = _nanless(a); return _py(v.max()) if v.size else nan
+def nanmin(a, axis=None): v = _nanless(a); return _py(v.min()) if v.size else nan
+def nanstd(a, axis=None, ddof=0): return std(_nanless(a), ddof=ddof)
+def nanvar(a, axis=None, ddof=0): return var(_nanless(a), ddof=ddof)
+
+
+def percentile(a, q, axis=None, method='linear', interpolation=None, keepdims=False):
+    return quantile(a, _scale_q(q, 0.01), axis=axis, method=interpolation or method, keepdims=keepdims)
+
+
+def _scale_q(q, f):
+    if isinstance(q, (list, tuple, _NDArray)):
+        return [float(v) * f for v in (q.tolist() if hasattr(q, 'tolist') else q)]
+    return float(q) * f
+
+
+def quantile(a, q, axis=None, method='linear', interpolation=None, keepdims=False):
+    """NumPy's default (linear) quantiles; also 'lower', 'higher', 'nearest', 'midpoint'."""
+    method = interpolation or method
+    a = _float_for_mean(_num_a(a))
+    many = isinstance(q, (list, tuple, _NDArray))
+    qs = [float(v) for v in (q.tolist() if hasattr(q, 'tolist') else q)] if many else [float(q)]
+    if _b.any(not 0.0 <= v <= 1.0 for v in qs):
+        raise ValueError('Quantiles must be in the range [0, 1]')
+    if axis is None:
+        s = _ranked(a.reshape(-1), qs, method)
+        out = [_q1(s, v, method) for v in qs]
+        return array(out) if many else out[0]
+    ax = axis + a.ndim if axis < 0 else axis
+    moved = _O.moveaxis(a, ax, -1)
+    rows = moved.sort(-1).reshape(-1, moved.shape[-1]).tolist()
+    res = [[_q1(r, v, method) for r in rows] for v in qs]
+    lead = tuple(moved.shape[:-1])
+    outs = [array(r).reshape(lead) for r in res]
+    if keepdims:
+        outs = [o.reshape(lead[:ax] + (1,) + lead[ax:]) for o in outs]
+    return stack(outs) if many else outs[0]
+
+
+class _Ranks:
+    """The few order statistics a quantile needs, found by selection in C, looked up by rank like a sorted list."""
+    def __init__(self, n, vals): self.n, self.vals = n, vals
+    def __len__(self): return self.n
+    def __getitem__(self, i): return self.vals[i] if i >= 0 else 0.0       # s[-1] is only read to look for NaN: none here
+
+
+def _ranked(flat, qs, method):
+    """A sorted view of flat, or a _Ranks with only the order statistics the quantiles qs read (C selection, O(n))."""
+    n = flat.size
+    kth = getattr(_C, 'kth_f64', None)
+    if kth is None or n < 64:
+        return flat.sort().tolist()                                 # C sort; NaN goes last, as _q1 expects
+    f = flat.astype('float64') if flat.dtype != 'float64' else flat
+    if bool((f != f).any()):
+        return [nan]                                                # a NaN makes every quantile NaN
+    ks = set()
+    for q in qs:
+        pos = q * (n - 1)
+        ks.update((int(_math.floor(pos)), int(_math.ceil(pos)), int(round(pos))))
+    ks = sorted(k for k in ks if 0 <= k < n)
+    return _Ranks(n, dict(zip(ks, kth(f._get_buf(), n, tuple(ks)))))
+
+
+def _q1(s, q, method):
+    n = len(s)
+    if not n:
+        return nan
+    if s[-1] != s[-1]:
+        return nan
+    pos = q * (n - 1)
+    lo, hi = int(_math.floor(pos)), int(_math.ceil(pos))
+    if method == 'lower':
+        return s[lo]
+    if method == 'higher':
+        return s[hi]
+    if method == 'nearest':
+        return s[int(round(pos))]
+    if method == 'midpoint':
+        return (s[lo] + s[hi]) / 2
+    frac = pos - lo
+    return s[lo] + (s[hi] - s[lo]) * frac if hi != lo else s[lo]
+
+
+def median(a, axis=None, keepdims=False):
+    return quantile(a, 0.5, axis=axis, keepdims=keepdims)
+
+
+def nanmedian(a, axis=None): return median(_nanless(a))
+def nanpercentile(a, q, axis=None): return percentile(_nanless(a), q)
+
+
+def exp(x, out=None): return _unary(x, 'exp', _math.exp)
+def log(x, out=None): return _unary(x, 'log', _math.log)
+def sqrt(x, out=None): return _unary(x, 'sqrt', _math.sqrt)
+def log2(x, out=None): return log(x) / _math.log(2) if not isinstance(x, (int, float)) else _math.log2(x)
+def log10(x, out=None): return log(x) / _math.log(10) if not isinstance(x, (int, float)) else _math.log10(x)
+def log1p(x, out=None): return log(_num_a(x).astype('float64') + 1.0) if not isinstance(x, (int, float)) else _math.log1p(x)
+def expm1(x, out=None): return exp(x) - 1.0 if not isinstance(x, (int, float)) else _math.expm1(x)
+def square(x, out=None): a = _num_a(x) if not isinstance(x, (int, float)) else x; return a * a
+def sin(x, out=None): return _unary(x, 'sin', _math.sin)
+def cos(x, out=None): return _unary(x, 'cos', _math.cos)
+def tan(x, out=None): return _unary(x, 'tan', _math.tan)
+def tanh(x, out=None): return _unary(x, 'tanh', _math.tanh)
+def arctan(x, out=None): return _unary(x, 'atan', _math.atan)
+def arcsin(x, out=None): return _unary(x, 'asin', _math.asin)
+def arccos(x, out=None): return _unary(x, 'acos', _math.acos)
+def floor(x, out=None): return _unary(x, 'floor', _math.floor, keep_int=True)
+def ceil(x, out=None): return _unary(x, 'ceil', _math.ceil, keep_int=True)
+def trunc(x, out=None): return _unary(x, 'trunc', _math.trunc, keep_int=True)
+
+
+def _unary(x, name, scalar, keep_int=False):
+    if isinstance(x, (int, float)) and not isinstance(x, bool):
+        try:
+            return float(scalar(x))
+        except (ValueError, OverflowError):   # NumPy gives nan/inf where math raises
+            return _py(_unary(array([float(x)]), name, scalar, keep_int)[0]) if True else nan
+    a = _num_a(x)
+    if a.dtype.kind != 2:
+        if keep_int and a.dtype.kind == 1:
+            return a.astype('float64')
+        a = a.astype('float64')
+    from vectorphile._core import arith as _A
+    return _A.fn(name, a)
+
+
+def abs(x, out=None):
+    if isinstance(x, (int, float)):
+        return _b.abs(x)
+    return _num_a(x).abs()
+
+
+absolute = abs
+
+
+def negative(x): return -_num_a(x)
+def sign(x): a = _num_a(x); return (a > 0).astype(a.dtype) - (a < 0).astype(a.dtype)
+
+
+def round(a, decimals=0, out=None):
+    if isinstance(a, (int, float)):
+        return _b.round(a, decimals) if decimals else float(_b.round(a))
+    a = _num_a(a)
+    if a.dtype.kind == 1:
+        return a.copy()
+    if not decimals:
+        return a.round()
+    f = 10.0 ** decimals
+    return (a * f).round() / f
+
+
+around = round_ = round
+
+
+def rint(x): return round(x)
+
+
+def clip(a, a_min=None, a_max=None, out=None):
+    a = _num_a(a)
+    return _O.clip(a, a_min, a_max)
+
+
+def maximum(x1, x2, out=None):
+    if isinstance(x1, (int, float)) and isinstance(x2, (int, float)):
+        return _b.max(x1, x2)
+    a, b = _pair(x1, x2)
+    return where(_nan_or(a, b, a >= b), a, b)
+
+
+def minimum(x1, x2, out=None):
+    if isinstance(x1, (int, float)) and isinstance(x2, (int, float)):
+        return _b.min(x1, x2)
+    a, b = _pair(x1, x2)
+    return where(_nan_or(a, b, a <= b), a, b)
+
+
+def _nan_or(a, b, cond):
+    # NumPy's maximum/minimum propagate NaN from either side
+    if isinstance(a, _NDArray) and a.dtype.kind == 2:
+        cond = cond | (a != a)
+    return cond
+
+
+def fmax(x1, x2): a, b = _pair(x1, x2); return where((a >= b) | (b != b), a, b)
+def fmin(x1, x2): a, b = _pair(x1, x2); return where((a <= b) | (b != b), a, b)
+
+
+def _pair(x1, x2):
+    a = _num_a(x1) if not isinstance(x1, (int, float)) else x1
+    b = _num_a(x2) if not isinstance(x2, (int, float)) else x2
+    if isinstance(a, (int, float)):
+        a = full(b.shape, a, 'float64' if isinstance(a, float) else b.dtype)
+    if isinstance(b, (int, float)):
+        b = full(a.shape, b, 'float64' if isinstance(b, float) else a.dtype)
+    return a, b
+
+
+def power(a, b): return _num_a(a) ** b
+def divide(a, b): return _num_a(a) / b
+true_divide = divide
+def multiply(a, b): return _num_a(a) * b
+def add(a, b): return _num_a(a) + b
+def subtract(a, b): return _num_a(a) - b
+def floor_divide(a, b): return _num_a(a) // b
+def mod(a, b): return _num_a(a) % b
+remainder = mod
+
+
+def isnan(x):
+    if isinstance(x, (int, float)):
+        return x != x
+    a = _a(x)
+    if isinstance(a, ObjectArray):
+        return _fromlist([isinstance(v, float) and v != v for v in a._v], 'bool').reshape(a.shape)
+    return a != a if a.dtype.kind == 2 else _N.zeros(a.shape, 'bool')
+
+
+def isinf(x):
+    if isinstance(x, (int, float)):
+        return x in (inf, -inf)
+    a = _num_a(x)
+    return (a == inf) | (a == -inf) if a.dtype.kind == 2 else _N.zeros(a.shape, 'bool')
+
+
+def isfinite(x):
+    if isinstance(x, (int, float)):
+        return _math.isfinite(x)
+    a = _num_a(x)
+    return (a == a) & (a != inf) & (a != -inf) if a.dtype.kind == 2 else _N.ones(a.shape, 'bool')
+
+
+def isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    a, b = _pair(a, b)
+    a, b = a.astype('float64'), b.astype('float64')
+    r = abs(a - b) <= atol + rtol * abs(b)
+    return r | ((a != a) & (b != b)) if equal_nan else r
+
+
+def allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    return bool(all(isclose(a, b, rtol, atol, equal_nan)))
+
+
+def array_equal(a, b):
+    a, b = _a(a), _a(b)
+    return tuple(a.shape) == tuple(b.shape) and a.tolist() == b.tolist()
+
+
+def nan_to_num(x, copy=True, nan=0.0, posinf=None, neginf=None):
+    a = _num_a(x).astype('float64')
+    big = 1.7976931348623157e308
+    a = where(a != a, nan, a)
+    a = where(a == inf, big if posinf is None else posinf, a)
+    return where(a == -inf, -big if neginf is None else neginf, a)
+
+
+def logical_and(a, b): return _num_a(a).astype('bool') & _num_a(b).astype('bool')
+def logical_or(a, b): return _num_a(a).astype('bool') | _num_a(b).astype('bool')
+def logical_not(a): return ~_num_a(a).astype('bool')
+def logical_xor(a, b): return _num_a(a).astype('bool') ^ _num_a(b).astype('bool')
+
+
+def dot(a, b): return _py(_O.dot(_num_a(a), _num_a(b)))
+def matmul(a, b): return _num_a(a) @ _num_a(b)
+def outer(a, b): return _O.outer(_num_a(a).reshape(-1), _num_a(b).reshape(-1))
+def einsum(subscripts, *ops): return _O.einsum(subscripts, *[_num_a(o) for o in ops])
+
+
+# ===================================================================== shape and joins
+
+def reshape(a, shape): return _a(a).reshape(shape)
+def ravel(a): return _a(a).reshape(-1)
+def transpose(a, axes=None): a = _a(a); return a.transpose(*axes) if axes else a.T
+def squeeze(a, axis=None): a = _num_a(a); return a.squeeze(axis) if axis is not None else a.squeeze()
+def expand_dims(a, axis): a = _a(a); return a.reshape(tuple(a.shape[:axis if axis >= 0 else a.ndim + 1 + axis]) + (1,) + tuple(a.shape[axis if axis >= 0 else a.ndim + 1 + axis:]))
+def swapaxes(a, a1, a2): return _num_a(a).swapaxes(a1, a2)
+def moveaxis(a, src, dst): return _O.moveaxis(_num_a(a), src, dst)
+def shape(a): return tuple(_a(a).shape)
+def size(a): return _a(a).size
+def ndim(a): return _a(a).ndim
+def atleast_1d(a): a = _a(a); return a.reshape(1) if a.ndim == 0 else a
+def atleast_2d(a): a = atleast_1d(a); return a.reshape(1, -1) if a.ndim == 1 else a
+
+
+def _join_obj(arrays, axis):
+    vals = []
+    for x in arrays:
+        x = _a(x)
+        vals.extend(x._v if isinstance(x, ObjectArray) else x.reshape(-1).tolist())
+    kinds = {x._kind if isinstance(x, ObjectArray) else 'N' for x in map(_a, arrays)}
+    if axis != 0 and _a(arrays[0]).ndim > 1:
+        raise ValueError('joining text arrays is supported along axis 0')
+    lead = _a(arrays[0]).shape[1:]
+    return ObjectArray(vals, (len(vals) // (_math.prod(lead) or 1),) + tuple(lead), 'U' if kinds == {'U'} else 'O')
+
+
+def concatenate(arrays, axis=0, dtype=None):
+    arrays = [_a(x) for x in arrays]
+    if axis is None:
+        arrays, axis = [x.reshape(-1) for x in arrays], 0
+    if _b.any(isinstance(x, ObjectArray) for x in arrays):
+        return _join_obj(arrays, axis)
+    arrays = _common(arrays)
+    out = _O.concatenate(arrays, axis)
+    return out.astype(_dtype_name(dtype)) if dtype is not None else out
+
+
+def _common(arrays):
+    """NumPy's result type for joins: the widest kind (bool < int < float), float64 when ints meet floats."""
+    names = {str(x.dtype) for x in arrays}
+    if len(names) <= 1:
+        return arrays
+    kinds = {x.dtype.kind for x in arrays}
+    if 2 in kinds:
+        target = 'float64' if (1 in kinds or 'float64' in names) else _b.max((x.dtype for x in arrays if x.dtype.kind == 2), key=lambda d: d.itemsize)
+    elif 1 in kinds:
+        target = 'int64'
+    else:
+        return arrays
+    return [x.astype(target) if x.dtype != target else x for x in arrays]
+
+
+def stack(arrays, axis=0):
+    arrays = [_a(x) for x in arrays]
+    if not arrays:
+        raise ValueError('need at least one array to stack')
+    if _b.any(isinstance(x, ObjectArray) for x in arrays):
+        if axis != 0:
+            raise ValueError('stacking text arrays is supported along axis 0')
+        joined = _join_obj(arrays, 0)
+        return joined.reshape((len(arrays),) + tuple(arrays[0].shape))
+    return _O.stack(_common(arrays), axis)
+
+
+def vstack(tup):
+    return concatenate([atleast_2d(x) for x in tup], 0)
+
+
+row_stack = vstack
+
+
+def hstack(tup):
+    arrs = [atleast_1d(x) for x in tup]
+    return concatenate(arrs, 0 if arrs[0].ndim == 1 else 1)
+
+
+def column_stack(tup):
+    return concatenate([(_a(x).reshape(-1, 1) if _a(x).ndim == 1 else _a(x)) for x in tup], 1)
+
+
+def dstack(tup):
+    return stack([_a(x) for x in tup], -1)
+
+
+class _CClass:
+    """np.c_[a, b, ...]: join along the last axis, 1-D inputs as columns."""
+    def __getitem__(self, key):
+        key = key if isinstance(key, tuple) else (key,)
+        return column_stack([array(k) if not isinstance(k, slice) else arange(k.start or 0, k.stop, k.step or 1) for k in key])
+
+
+class _RClass:
+    """np.r_[a, b, ...]: join along the first axis; slices become ranges."""
+    def __getitem__(self, key):
+        key = key if isinstance(key, tuple) else (key,)
+        parts = [arange(k.start or 0, k.stop, k.step or 1) if isinstance(k, slice) else atleast_1d(array(k)) for k in key]
+        return concatenate(parts, 0)
+
+
+c_, r_ = _CClass(), _RClass()
+
+
+def split(a, indices_or_sections, axis=0):
+    a = _a(a)
+    n = a.shape[axis]
+    if isinstance(indices_or_sections, int):
+        if n % indices_or_sections:
+            raise ValueError('array split does not result in an equal division')
+        step = n // indices_or_sections
+        cuts = [i * step for i in range(1, indices_or_sections)]
+    else:
+        cuts = list(indices_or_sections)
+    return _cut(a, cuts, axis)
+
+
+def array_split(a, sections, axis=0):
+    a = _a(a)
+    n = a.shape[axis]
+    base, extra = _b.divmod(n, sections)
+    cuts, at = [], 0
+    for i in range(sections - 1):
+        at += base + (1 if i < extra else 0)
+        cuts.append(at)
+    return _cut(a, cuts, axis)
+
+
+def _cut(a, cuts, axis):
+    edges = [0] + list(cuts) + [a.shape[axis]]
+    lead = (slice(None),) * (axis if axis >= 0 else a.ndim + axis)
+    return [a[lead + (slice(s, e),)] for s, e in zip(edges[:-1], edges[1:])]
+
+
+def tile(a, reps): return _O.tile(_num_a(a), reps)
+
+
+def repeat(a, repeats, axis=None):
+    a = _a(a)
+    if isinstance(a, ObjectArray):
+        return ObjectArray([v for v in a._v for _ in range(repeats)], (a.size * repeats,), a._kind)
+    if axis is None:
+        a = a.reshape(-1)
+        axis = 0
+    if isinstance(repeats, int):
+        return a.repeat(repeats, axis) if hasattr(a, 'repeat') else _O.concatenate([a] * repeats, axis)
+    idx = [i for i, r in enumerate(repeats.tolist() if hasattr(repeats, 'tolist') else repeats) for _ in range(int(r))]
+    return take(a, idx, axis)
+
+
+def flip(a, axis=None):
+    a = _num_a(a)
+    return _O.flip(a, axis if axis is not None else tuple(range(a.ndim)))
+
+
+def roll(a, shift, axis=None):
+    a = _num_a(a)
+    if axis is None:
+        return _O.roll(a.reshape(-1), shift, 0).reshape(a.shape)
+    return _O.roll(a, shift, axis)
+
+
+def pad(a, pad_width, mode='constant', constant_values=0):
+    return _O.pad(_num_a(a), pad_width, mode=mode, constant_values=constant_values) if mode == 'constant' else _O.pad(_num_a(a), pad_width, mode=mode)
+
+
+def take(a, indices, axis=None):
+    a = _a(a)
+    if axis is None:
+        a = a.reshape(-1)
+        axis = 0
+    idx = _num_a(indices).astype('int64')
+    lead = (slice(None),) * (axis if axis >= 0 else a.ndim + axis)
+    return a[lead + (idx,)] if lead else a[idx]
+
+
+def put_along_axis(arr, indices, values, axis):
+    raise NotImplementedError('put_along_axis is not in vectorphile.numpy yet')
+
+
+def take_along_axis(arr, indices, axis):
+    from vectorphile._core.ops import moveaxis as _mv
+    a, i = _num_a(arr), _num_a(indices).astype('int64')
+    am, im = _mv(a, axis, -1), _mv(i, axis, -1)
+    rows = am.reshape(-1, am.shape[-1])
+    ir = im.reshape(-1, im.shape[-1])
+    out = _fromlist([[r[j] for j in ix] for r, ix in zip(rows.tolist(), ir.tolist())], a.dtype)
+    return _mv(out.reshape(im.shape), -1, axis)
+
+
+def diff(a, n=1, axis=-1): return _O.diff(_num_a(a), n, axis)
+def tril(m, k=0): return _O.tril(_num_a(m), k)
+def triu(m, k=0): return _O.triu(_num_a(m), k)
+def diag(v, k=0): return _O.diag(_num_a(v), k)
+def trace(a): return _py(_num_a(a).trace())
+
+
+def meshgrid(*xi, indexing='xy'):
+    return list(_O.meshgrid(*[_num_a(x) for x in xi], indexing=indexing))
+
+
+# ===================================================================== sorting, searching, sets
+
+def sort(a, axis=-1, kind=None, order=None):
+    a = _a(a)
+    if isinstance(a, ObjectArray):
+        out = a.copy() if axis is not None else a.ravel()
+        out.sort()
+        return out
+    if axis is None:
+        a = a.reshape(-1)
+        axis = -1
+    return _O.sort(a, axis)
+
+
+def argsort(a, axis=-1, kind=None, order=None):
+    a = _a(a)
+    if isinstance(a, ObjectArray):
+        return a.argsort()
+    if axis is None:
+        a, axis = a.reshape(-1), -1
+    return _stable_argsort(a, axis)
+
+
+def _stable_argsort(a, axis):
+    # the native sort is stable and puts NaN last, as NumPy does; complex values have no native order
+    if a.dtype.kind == 3:
+        vals = a.tolist()
+        return _int_arr(sorted(range(len(vals)), key=lambda i: (vals[i].real, vals[i].imag)))
+    return a.argsort(axis)
+
+
+def lexsort(keys, axis=-1):
+    keys = [_a(k) for k in keys]
+    if _b.any(isinstance(k, ObjectArray) or k.dtype.kind == 3 or k.ndim != 1 for k in keys):
+        keys = [k.tolist() for k in keys]
+        return _int_arr(sorted(range(len(keys[0])), key=lambda i: tuple(_sort_key(k[i]) for k in reversed(keys))))
+    order = keys[0].argsort()
+    for k in keys[1:]:
+        order = order[k[order].argsort()]
+    return order
+
+
+def argpartition(a, kth, axis=-1): return argsort(a, axis)
+def partition(a, kth, axis=-1): return sort(a, axis)
+
+
+def unique(ar, return_index=False, return_inverse=False, return_counts=False, axis=None):
+    a = _a(ar)
+    if axis is not None:
+        if axis != 0 or a.ndim != 2:
+            raise NotImplementedError('unique with axis supports rows of a 2-D array')
+        rows = [tuple(r) for r in a.tolist()]
+        vals = sorted(set(rows))
+        out = array([list(r) for r in vals])
+        pos = {r: i for i, r in enumerate(vals)}
+        extra = []
+        if return_index:
+            first = {}
+            for i, r in enumerate(rows):
+                first.setdefault(r, i)
+            extra.append(array([first[r] for r in vals]))
+        if return_inverse:
+            extra.append(array([pos[r] for r in rows]))
+        if return_counts:
+            cnt = {}
+            for r in rows:
+                cnt[r] = cnt.get(r, 0) + 1
+            extra.append(array([cnt[r] for r in vals]))
+        return (out, *extra) if extra else out
+    if not isinstance(a, ObjectArray) and a.dtype.kind != 3 and a.size:
+        return _unique_native(a.reshape(-1), return_index, return_inverse, return_counts)
+    flat = a._v if isinstance(a, ObjectArray) else a.reshape(-1).tolist()
+    n = len(flat)
+    order = sorted(range(n), key=lambda i: _sort_key(flat[i]))
+    uniq, first_idx, counts, inverse = [], [], [], [0] * n
+    prev = object()
+    for i in order:
+        v = flat[i]
+        same = uniq and (v == prev or (isinstance(v, float) and v != v and isinstance(prev, float) and prev != prev))
+        if not same:
+            uniq.append(v)
+            first_idx.append(i)
+            counts.append(0)
+            prev = v
+        counts[-1] += 1
+        inverse[i] = len(uniq) - 1
+    if isinstance(a, ObjectArray):
+        u = ObjectArray(uniq, (len(uniq),), a._kind)
+    else:
+        u = _fromlist(uniq, a.dtype) if uniq else _N.zeros((0,), a.dtype)
+    extra = []
+    if return_index:
+        extra.append(_int_arr(first_idx))
+    if return_inverse:
+        extra.append(_int_arr(inverse))
+    if return_counts:
+        extra.append(_int_arr(counts))
+    return (u, *extra) if extra else u
+
+
+def _unique_native(a, return_index, return_inverse, return_counts):
+    n, order = a.size, a.argsort()
+    v = a[order]
+    new = _N.zeros((n,), 'bool')
+    new[0] = True
+    if n > 1:
+        step = v[1:] != v[:-1]
+        if a.dtype.kind == 2:                            # all NaNs count as one value
+            step = step & (v[:-1] == v[:-1])
+        new[1:] = step
+    start = nonzero(new)[0]
+    out = [v[start]]
+    if return_index:
+        out.append(order[start])
+    if return_inverse:
+        inv = _N.zeros((n,), 'int64')
+        inv[order] = cumsum(new.astype('int64')) - 1
+        out.append(inv)
+    if return_counts:
+        end = _N.zeros((start.size,), 'int64')
+        end[-1] = n
+        if start.size > 1:
+            end[:-1] = start[1:]
+        out.append(end - start)
+    return tuple(out) if len(out) > 1 else out[0]
+
+
+def _int_arr(vals):
+    return _fromlist(vals, 'int64') if vals else _N.zeros((0,), 'int64')
+
+
+def where(condition, x=None, y=None):
+    c = _num_a(condition)
+    if c.dtype != 'bool':
+        c = c != 0
+    if x is None and y is None:
+        return tuple(_O.where(c)) if c.ndim else (_N.zeros((0,), 'int64'),)
+    if isinstance(x, ObjectArray) or isinstance(y, ObjectArray) or isinstance(x, str) or isinstance(y, str):
+        cv = c.reshape(-1).tolist()
+        xv = x._v if isinstance(x, ObjectArray) else _a(x).reshape(-1).tolist() if hasattr(x, 'shape') else [x] * len(cv)
+        yv = y._v if isinstance(y, ObjectArray) else _a(y).reshape(-1).tolist() if hasattr(y, 'shape') else [y] * len(cv)
+        vals = [a if k else b for k, a, b in zip(cv, xv, yv)]
+        return ObjectArray(vals, c.shape, 'U' if _b.all(isinstance(v, str) for v in vals) else 'O')
+    xa = x if not isinstance(x, (int, float)) else x
+    ya = y if not isinstance(y, (int, float)) else y
+    if isinstance(xa, (int, float)) and isinstance(ya, (int, float)):
+        kind = 'float64' if isinstance(xa, float) or isinstance(ya, float) else 'int64'
+        return _N.where_c(c, full(c.shape, xa, kind), full(c.shape, ya, kind))
+    xa = _num_a(xa) if not isinstance(xa, (int, float)) else xa
+    ya = _num_a(ya) if not isinstance(ya, (int, float)) else ya
+    if isinstance(xa, _NDArray) and isinstance(ya, _NDArray):
+        xa, ya = _common([xa, ya])
+    elif isinstance(xa, _NDArray) and isinstance(ya, float) and xa.dtype.kind != 2:
+        xa = xa.astype('float64')
+    elif isinstance(ya, _NDArray) and isinstance(xa, float) and ya.dtype.kind != 2:
+        ya = ya.astype('float64')
+    return _O.where(c, xa, ya)
+
+
+def nonzero(a):
+    a = _num_a(a)
+    return tuple(_O.where(a != 0)) if a.ndim else (_N.zeros((0,), 'int64'),)
+
+
+def flatnonzero(a): return nonzero(ravel(a))[0]
+def argwhere(a): return stack(nonzero(a), 1) if _num_a(a).size else _N.zeros((0, _num_a(a).ndim), 'int64')
+
+
+def searchsorted(a, v, side='left', sorter=None):
+    a = _num_a(a)
+    if sorter is not None:
+        a = a[_num_a(sorter).astype('int64')]
+    scalar = isinstance(v, (int, float))
+    vv = array([v]) if scalar else _num_a(v)
+    a2, v2 = _common([a, vv]) if a.dtype != vv.dtype else (a, vv)
+    r = _O.searchsorted(a2, v2, side)
+    return int(r[0]) if scalar else r
+
+
+def isin(element, test_elements, invert=False):
+    a = _a(element)
+    tv = _a(test_elements)
+    s = set(tv._v if isinstance(tv, ObjectArray) else tv.reshape(-1).tolist())
+    flat = a._v if isinstance(a, ObjectArray) else a.reshape(-1).tolist()
+    r = _fromlist([(v in s) != invert for v in flat], 'bool') if flat else _N.zeros((0,), 'bool')
+    return r.reshape(a.shape)
+
+
+in1d = isin
+
+
+def intersect1d(a, b): return unique(array(sorted(set(_a(a).tolist()) & set(_a(b).tolist()), key=_sort_key)))
+def union1d(a, b): return unique(concatenate([ravel(a), ravel(b)]))
+def setdiff1d(a, b): sb = set(_a(b).tolist()); return unique(array([v for v in _a(a).tolist() if v not in sb]) if _a(a).size else _a(a))
+
+
+def bincount(x, weights=None, minlength=0):
+    x = _num_a(x)
+    if x.size and x.dtype.kind == 2:
+        raise TypeError("Cannot cast array data from dtype('float64') to dtype('int64') according to the rule 'safe'")
+    w = None if weights is None else _num_a(weights).astype('float64')
+    return _O.bincount(x.astype('int64'), w, minlength)
+
+
+def histogram(a, bins=10, range=None, density=False, weights=None):
+    a = _num_a(a).astype('float64').reshape(-1)
+    if range is not None:
+        lo, hi = float(range[0]), float(range[1])
+        keep = (a >= lo) & (a <= hi)
+        a = a[keep]
+        if weights is not None:
+            weights = _num_a(weights).reshape(-1)[keep]
+    counts, edges = _O.histogram(a, bins if not isinstance(bins, (list, tuple)) else array(bins, 'float64'), range, weights)
+    edges = edges.astype('float64')
+    if not isinstance(bins, int):
+        edges = _num_a(bins).astype('float64')
+    if density:
+        widths = edges[1:] - edges[:-1]
+        counts = counts.astype('float64') / (counts.sum() * widths)
+    return counts, edges
+
+
+def digitize(x, bins, right=False):
+    b = _num_a(bins).astype('float64')
+    return searchsorted(b, _num_a(x).astype('float64'), 'left' if right else 'right')
+
+
+def corrcoef(x, y=None):
+    x = _num_a(x).astype('float64')
+    if y is not None:
+        x = stack([x.reshape(-1), _num_a(y).astype('float64').reshape(-1)])
+    c = cov(x)
+    d = sqrt(diag(c))
+    return c / outer(d, d)
+
+
+def cov(m, rowvar=True, ddof=1):
+    m = atleast_2d(_num_a(m).astype('float64'))
+    if not rowvar:
+        m = m.T
+    m = m - m.mean(axis=1, keepdims=True)
+    return (m @ m.T) / (m.shape[1] - ddof)
+
+
+# ===================================================================== random
+
+class Generator:
+    """np.random.Generator on vectorphile's random numbers: the same methods and arguments (the streams differ from NumPy's PCG64)."""
+
+    def __init__(self, seed=None):
+        import random as _random
+        self._r = _random.Random(seed if not isinstance(seed, (list, tuple)) else hash(tuple(seed)))
+
+    def random(self, size=None, dtype=float):
+        if size is None:
+            return self._r.random()
+        n = _math.prod(_shape(size))
+        return _fromlist([self._r.random() for _ in range(n)], 'float64').reshape(_shape(size)) if n else zeros(size)
+
+    def integers(self, low, high=None, size=None, dtype='int64', endpoint=False):
+        if high is None:
+            low, high = 0, low
+        hi = int(high) - (0 if endpoint else 1)
+        if size is None:
+            return self._r.randint(int(low), hi)
+        n = _math.prod(_shape(size))
+        return _fromlist([self._r.randint(int(low), hi) for _ in range(n)], 'int64').reshape(_shape(size)) if n else zeros(size, 'int64')
+
+    def uniform(self, low=0.0, high=1.0, size=None):
+        if size is None:
+            return self._r.uniform(low, high)
+        n = _math.prod(_shape(size))
+        return _fromlist([self._r.uniform(low, high) for _ in range(n)], 'float64').reshape(_shape(size))
+
+    def normal(self, loc=0.0, scale=1.0, size=None):
+        if size is None:
+            return self._r.gauss(loc, scale)
+        n = _math.prod(_shape(size))
+        return _fromlist([self._r.gauss(loc, scale) for _ in range(n)], 'float64').reshape(_shape(size))
+
+    def standard_normal(self, size=None): return self.normal(0.0, 1.0, size)
+
+    def beta(self, a, b, size=None):
+        if size is None:
+            return self._r.betavariate(a, b)
+        n = _math.prod(_shape(size))
+        return _fromlist([self._r.betavariate(a, b) for _ in range(n)], 'float64').reshape(_shape(size))
+
+    def gamma(self, shape, scale=1.0, size=None):
+        if size is None:
+            return self._r.gammavariate(shape, scale)
+        n = _math.prod(_shape(size))
+        return _fromlist([self._r.gammavariate(shape, scale) for _ in range(n)], 'float64').reshape(_shape(size))
+
+    def exponential(self, scale=1.0, size=None):
+        if size is None:
+            return self._r.expovariate(1.0 / scale)
+        n = _math.prod(_shape(size))
+        return _fromlist([self._r.expovariate(1.0 / scale) for _ in range(n)], 'float64').reshape(_shape(size))
+
+    def poisson(self, lam=1.0, size=None):
+        def one():
+            L, k, p = _math.exp(-lam), 0, 1.0
+            while True:
+                p *= self._r.random()
+                if p <= L:
+                    return k
+                k += 1
+        if size is None:
+            return one()
+        n = _math.prod(_shape(size))
+        return _fromlist([one() for _ in range(n)], 'int64').reshape(_shape(size))
+
+    def binomial(self, n, p, size=None):
+        def one():
+            return _b.sum(1 for _ in range(int(n)) if self._r.random() < p)
+        if size is None:
+            return one()
+        m = _math.prod(_shape(size))
+        return _fromlist([one() for _ in range(m)], 'int64').reshape(_shape(size))
+
+    def permutation(self, x):
+        if isinstance(x, int):
+            idx = list(range(x))
+            self._r.shuffle(idx)
+            return _int_arr(idx)
+        a = _a(x)
+        idx = list(range(len(a)))
+        self._r.shuffle(idx)
+        return a[_int_arr(idx)] if len(idx) else a.copy()
+
+    def shuffle(self, x, axis=0):
+        if isinstance(x, list):
+            self._r.shuffle(x)
+            return
+        idx = list(range(len(x)))
+        self._r.shuffle(idx)
+        src = x.copy()
+        if isinstance(x, ObjectArray):
+            x._v = [src._v[i] for i in idx] if x.ndim == 1 else x._v
+            return
+        x[...] = src[_int_arr(idx)]
+
+    def choice(self, a, size=None, replace=True, p=None, shuffle=True):
+        pool = list(range(a)) if isinstance(a, int) else _a(a).tolist()
+        k = 1 if size is None else _math.prod(_shape(size))
+        if p is not None:
+            w = _a(p).tolist() if not isinstance(p, list) else p
+            if not replace:
+                picks, cand, ww = [], list(range(len(pool))), list(w)
+                for _ in range(k):
+                    j = self._r.choices(range(len(cand)), weights=ww)[0]
+                    picks.append(pool[cand.pop(j)])
+                    ww.pop(j)
+            else:
+                picks = self._r.choices(pool, weights=w, k=k)
+        elif replace:
+            picks = [pool[self._r.randrange(len(pool))] for _ in range(k)]
+        else:
+            if k > len(pool):
+                raise ValueError("Cannot take a larger sample than population when replace is False")
+            picks = self._r.sample(pool, k)
+        if size is None:
+            return picks[0]
+        return array(picks).reshape(_shape(size))
+
+    def dirichlet(self, alpha, size=None):
+        def one():
+            g = [self._r.gammavariate(a, 1.0) for a in alpha]
+            s = _b.sum(g)
+            return [v / s for v in g]
+        if size is None:
+            return array(one())
+        n = _math.prod(_shape(size))
+        return array([one() for _ in range(n)]).reshape(_shape(size) + (len(alpha),))
+
+
+def default_rng(seed=None):
+    return seed if isinstance(seed, Generator) else Generator(seed)
+
+
+class RandomState(Generator):
+    """The legacy interface (np.random.RandomState / np.random.rand & co)."""
+    def rand(self, *shape): return self.random(shape if shape else None)
+    def randn(self, *shape): return self.normal(0.0, 1.0, shape if shape else None)
+
+    def randint(self, low, high=None, size=None, dtype='int64'):
+        return self.integers(low, high, size)
+
+    def random_sample(self, size=None): return self.random(size)
+
+    def seed(self, seed=None):
+        self.__init__(seed)
+
+
+class _RandomModule:
+    """np.random: default_rng/Generator/RandomState and the module-level legacy functions on one global state."""
+    Generator, RandomState, default_rng = Generator, RandomState, staticmethod(default_rng)
+
+    def __init__(self):
+        self._state = RandomState()
+
+    def seed(self, seed=None): self._state = RandomState(seed)
+
+    def __getattr__(self, name):
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return getattr(self._state, name)
+
+
+random = _RandomModule()
+
+
+# ===================================================================== files: NumPy's .npy / .npz format
+
+_NPY_DESCR = {'float64': '<f8', 'float32': '<f4', 'float16': '<f2', 'int64': '<i8', 'int32': '<i4', 'int16': '<i2', 'int8': '|i1',
+              'uint8': '|u1', 'uint16': '<u2', 'uint32': '<u4', 'uint64': '<u8', 'bool': '|b1'}
+_NPY_FROM = {v: k for k, v in _NPY_DESCR.items()}
+
+
+def _npy_bytes(arr):
+    a = asarray(arr)
+    if isinstance(a, ObjectArray):
+        if a._kind != 'U':
+            raise ValueError('object arrays cannot be saved without pickling; convert to text or numbers first')
+        width = _b.max((len(v) for v in a._v), default=1) or 1
+        descr = f'<U{width}'
+        raw = b''.join(v.ljust(width, '\0').encode('utf-32-le') for v in a._v)
+    else:
+        name = str(a.dtype)
+        if name == 'bfloat16':
+            a, name = a.astype('float32'), 'float32'
+        descr = _NPY_DESCR[name]
+        raw = bytes(a.contiguous()._get_buf()) if name != 'bool' else bytes(int(v) for v in a.reshape(-1).tolist())
+    shape = tuple(a.shape)
+    header = "{'descr': '%s', 'fortran_order': False, 'shape': %s, }" % (descr, repr(shape) if len(shape) != 1 else f'({shape[0]},)')
+    pad = 64 - (10 + len(header) + 1) % 64
+    header = header + ' ' * pad + '\n'
+    return b'\x93NUMPY\x01\x00' + _struct.pack('<H', len(header)) + header.encode('latin1') + raw
+
+
+def _npy_load(data):
+    if data[:6] != b'\x93NUMPY':
+        raise ValueError('not a .npy file')
+    major = data[6]
+    if major == 1:
+        hl, start = _struct.unpack('<H', data[8:10])[0], 10
+    else:
+        hl, start = _struct.unpack('<I', data[8:12])[0], 12
+    import ast
+    h = ast.literal_eval(data[start:start + hl].decode('latin1'))
+    raw = data[start + hl:]
+    descr, shape, fortran = h['descr'], tuple(h['shape']), h['fortran_order']
+    if descr.startswith(('<U', '>U', '|U')):
+        w = int(descr[2:])
+        n = _math.prod(shape)
+        vals = [raw[i * 4 * w:(i + 1) * 4 * w].decode('utf-32-le' if descr[0] != '>' else 'utf-32-be').rstrip('\0') for i in range(n)]
+        out = ObjectArray(vals, shape, 'U')
+        return out.reshape(tuple(reversed(shape))).transpose() if fortran and len(shape) == 2 else out
+    if descr in ('|O', 'O'):
+        raise ValueError('this .npy file holds Python objects (pickled); vectorphile does not unpickle data files')
+    if descr[0] == '>':
+        raise ValueError('big-endian .npy files are not supported')
+    name = _NPY_FROM.get(descr) or _NPY_FROM.get('<' + descr[1:]) or _NPY_FROM.get('|' + descr[1:])
+    if name is None:
+        raise ValueError(f'unsupported .npy dtype {descr}')
+    n = _math.prod(shape)
+    size = dtype(name).itemsize
+    raw = bytes(raw[:n * size])
+    if name == 'bool':
+        a = _fromlist([b != 0 for b in raw], 'bool') if n else _N.zeros((0,), 'bool')
+    else:
+        import array as _arr
+        tc = {'float64': 'd', 'float32': 'f', 'int64': 'q', 'int32': 'i', 'int16': 'h', 'int8': 'b', 'uint8': 'B', 'uint16': 'H',
+              'uint32': 'I', 'uint64': 'Q'}.get(name)
+        if tc is None:   # float16
+            vals = [_struct.unpack('<e', raw[i * 2:i * 2 + 2])[0] for i in range(n)]
+            a = _fromlist(vals, 'float32').astype('float16') if n else _N.zeros((0,), 'float16')
+        else:
+            buf = _arr.array(tc)
+            buf.frombytes(raw)
+            a = _N.array(buf, name)
+    if fortran and len(shape) > 1:
+        return a.reshape(tuple(reversed(shape))).transpose(*reversed(range(len(shape)))).contiguous()
+    return a.reshape(shape)
+
+
+def save(file, arr, allow_pickle=False):
+    data = _npy_bytes(arr)
+    if hasattr(file, 'write'):
+        file.write(data)
+        return
+    file = str(file)
+    if not file.endswith('.npy'):
+        file += '.npy'
+    with open(file, 'wb') as f:
+        f.write(data)
+
+
+def _savez(file, compress, args, kwds):
+    items = {f'arr_{i}': a for i, a in enumerate(args)}
+    items.update(kwds)
+    if not hasattr(file, 'write'):
+        file = str(file)
+        if not file.endswith('.npz'):
+            file += '.npz'
+    with _zipfile.ZipFile(file, 'w', _zipfile.ZIP_DEFLATED if compress else _zipfile.ZIP_STORED) as z:
+        for k, a in items.items():
+            z.writestr(k + '.npy', _npy_bytes(a))
+
+
+def savez(file, *args, **kwds): _savez(file, False, args, kwds)
+def savez_compressed(file, *args, **kwds): _savez(file, True, args, kwds)
+
+
+class NpzFile:
+    """What np.load returns for .npz: a lazy mapping from names to arrays."""
+    def __init__(self, src):
+        self._z = _zipfile.ZipFile(src)
+        self.files = [n[:-4] if n.endswith('.npy') else n for n in self._z.namelist()]
+
+    def __getitem__(self, key):
+        name = key + '.npy' if key + '.npy' in self._z.namelist() else key
+        if name not in self._z.namelist():
+            raise KeyError(f'{key} is not a file in the archive')
+        return _npy_load(self._z.read(name))
+
+    def __contains__(self, key): return key in self.files
+    def __iter__(self): return iter(self.files)
+    def keys(self): return list(self.files)
+    def items(self): return [(k, self[k]) for k in self.files]
+    def get(self, key, default=None): return self[key] if key in self.files else default
+    def close(self): self._z.close()
+    def __enter__(self): return self
+    def __exit__(self, *a): self.close()
+
+
+def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding='ASCII'):
+    if hasattr(file, 'read'):
+        data = file.read()
+    else:
+        with open(str(file), 'rb') as f:
+            data = f.read()
+    if data[:2] == b'PK':
+        return NpzFile(_io.BytesIO(data))
+    return _npy_load(data)
+
+
+def loadtxt(fname, delimiter=None, dtype=float, skiprows=0, usecols=None):
+    rows = []
+    with open(str(fname), encoding='utf-8') as f:
+        for i, line in enumerate(f):
+            if i < skiprows or not line.strip() or line.lstrip().startswith('#'):
+                continue
+            parts = line.strip().split(delimiter)
+            if usecols is not None:
+                parts = [parts[c] for c in (usecols if isinstance(usecols, (list, tuple)) else [usecols])]
+            rows.append([float(p) for p in parts])
+    out = array(rows, dtype)
+    return out.reshape(-1) if out.ndim == 2 and out.shape[1] == 1 else out
+
+
+def savetxt(fname, X, fmt='%.18e', delimiter=' ', header='', comments='# '):
+    a = atleast_2d(asarray(X))
+    with open(str(fname), 'w', encoding='utf-8') as f:
+        if header:
+            f.write(comments + header + '\n')
+        for row in a.tolist():
+            f.write(delimiter.join(fmt % v for v in row) + '\n')
+
+
+# ===================================================================== odds and ends
+
+def errstate(**kw):
+    import contextlib
+    return contextlib.nullcontext()
+
+
+def seterr(**kw): return {}
+
+
+def iinfo(t):
+    name = _dtype_name(t)
+    bits = dtype(name).itemsize * 8
+    signed = not name.startswith('uint')
+
+    class _I:
+        min = -(1 << (bits - 1)) if signed else 0
+        max = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
+    _I.bits, _I.dtype = bits, dtype(name)
+    return _I
+
+
+def finfo(t):
+    name = _dtype_name(t)
+
+    class _F:
+        pass
+    if name == 'float32':
+        _F.eps, _F.max, _F.min, _F.tiny, _F.bits = 1.1920929e-07, 3.4028235e38, -3.4028235e38, 1.1754944e-38, 32
+    elif name == 'float16':
+        _F.eps, _F.max, _F.min, _F.tiny, _F.bits = 0.000977, 65504.0, -65504.0, 6.104e-05, 16
+    else:
+        _F.eps, _F.max, _F.min, _F.tiny, _F.bits = 2.220446049250313e-16, 1.7976931348623157e308, -1.7976931348623157e308, 2.2250738585072014e-308, 64
+    _F.resolution, _F.dtype = _F.eps, dtype(name)
+    return _F
+
+
+def result_type(*arrays_and_dtypes):
+    names = []
+    for x in arrays_and_dtypes:
+        names.append(str(x.dtype) if hasattr(x, 'dtype') else _infer([x]) if isinstance(x, (int, float, bool)) else _dtype_name(x))
+    if 'object' in names or 'str' in names:
+        return dtype('object')
+    for cand in ('complex128', 'float64', 'float32', 'float16', 'int64', 'int32', 'int16', 'int8', 'uint8', 'bool'):
+        if cand in names:
+            if cand == 'float32' and _b.any(n.startswith('int') and n != 'int8' for n in names):
+                return dtype('float64')
+            return dtype(cand)
+    return dtype(names[0])
+
+
+def can_cast(from_, to, casting='safe'):
+    return True
+
+
+def broadcast_to(a, shape): return _num_a(a).broadcast_to(tuple(shape))
+def broadcast_shapes(*shapes):
+    from vectorphile._core.indexing import broadcast_shapes as _bs
+    return tuple(_bs(*[tuple(s) for s in shapes]))
+
+
+def copy(a): return _a(a).copy()
+def iscomplexobj(x): return False
+def isscalar(x): return isinstance(x, (int, float, complex, bool, str, bytes))
+def ndenumerate(a):
+    a = _a(a)
+    import itertools as _it
+    for idx in _it.product(*[range(s) for s in a.shape]):
+        yield idx, a[idx] if a.ndim > 1 else a[idx[0]]
+
+
+def vectorize(f, otypes=None):
+    def g(*args):
+        arrs = [_a(x) for x in args]
+        vals = [f(*vs) for vs in zip(*[x.reshape(-1).tolist() if isinstance(x, _NDArray) else x._v for x in arrs])]
+        return array(vals).reshape(arrs[0].shape)
+    return g
+
+
+def apply_along_axis(func1d, axis, arr, *args, **kw):
+    a = _num_a(arr)
+    moved = _O.moveaxis(a, axis, -1)
+    rows = moved.reshape(-1, moved.shape[-1])
+    out = [func1d(rows[i], *args, **kw) for i in range(rows.shape[0])]
+    res = array([o.tolist() if hasattr(o, 'tolist') else o for o in out])
+    return res.reshape(tuple(moved.shape[:-1]) + tuple(res.shape[1:]))
+
+
+class _Testing:
+    @staticmethod
+    def assert_allclose(actual, desired, rtol=1e-07, atol=0, err_msg=''):
+        if not allclose(actual, desired, rtol, atol):
+            raise AssertionError(f'Not equal to tolerance rtol={rtol}, atol={atol} {err_msg}')
+
+    @staticmethod
+    def assert_array_equal(x, y, err_msg=''):
+        if not array_equal(x, y):
+            raise AssertionError(f'Arrays are not equal {err_msg}')
+
+    assert_equal = assert_array_equal
+
+
+testing = _Testing()
+
+
+class _Linalg:
+    @staticmethod
+    def norm(x, ord=None, axis=None, keepdims=False):
+        a = _num_a(x).astype('float64')
+        if ord is None or ord == 2 and (axis is not None or a.ndim == 1):
+            r = sqrt((a * a).sum(axis=axis, keepdims=keepdims)) if axis is not None else _math.sqrt(_py((a * a).sum()))
+            return r
+        if ord == 1:
+            return abs(a).sum(axis=axis) if axis is not None else _py(abs(a).sum())
+        if ord == inf:
+            return abs(a).max(axis=axis) if axis is not None else _py(abs(a).max())
+        raise NotImplementedError(f'norm ord={ord!r}')
+
+    @staticmethod
+    def lstsq(a, b, rcond=None):
+        """(x, residuals, rank, singular values) as NumPy gives them (via the SVD)."""
+        A, B = _num_a(a).astype('float64'), _num_a(b).astype('float64')
+        m, n = A.shape
+        u, sv, vt = linalg.svd(A, full_matrices=False)
+        cut = (rcond if rcond is not None else _b.max(m, n) * 2.220446049250313e-16) * (sv.max() if sv.size else 0.0)
+        keep = sv > cut
+        inv = where(keep, 1.0 / where(keep, sv, 1.0), 0.0)
+        ub = u.T @ (B if B.ndim > 1 else B.reshape((-1, 1)))
+        x = vt.T @ (ub * inv.reshape((-1, 1)))
+        rank = int(keep.sum())
+        if B.ndim == 1:
+            x = x.reshape(-1)
+        if rank == n and m > n:
+            r = B - A @ x
+            res = (r * r).sum(axis=0)
+            res = res.reshape((1,)) if B.ndim == 1 else res
+        else:
+            res = zeros((0,))
+        return x, res, rank, sv
+
+    def __getattr__(self, name):
+        import vectorphile.linalg as _la
+        fn = getattr(_la, name)
+        if not callable(fn):
+            return fn
+        from vectorphile.core.tensor import Tensor as _T
+
+        def back(r):
+            if isinstance(r, _T):
+                d = r.detach()._data
+                return d.item() if d.ndim == 0 else d
+            if isinstance(r, tuple):
+                vals = [back(x) for x in r]
+                return type(r)(*vals) if hasattr(r, '_fields') else tuple(vals)
+            return r
+
+        def call(*args, **kw):
+            import vectorphile as _vp
+            conv = [_vp.tensor(x) if isinstance(x, (_NDArray, list)) and not isinstance(x, _T) else x for x in args]
+            return back(fn(*conv, **kw))
+        call.__name__ = name
+        return call
+
+
+linalg = _Linalg()
+
+from vectorphile.numpy._extra import *          # noqa: E402,F401,F403  (the rest of NumPy's functions)
+from vectorphile.numpy._extra import fft        # noqa: E402,F401
+
+
+def _linalg_extra():
+    def matmul(a, b): return asarray(a) @ asarray(b)
+    def matrix_transpose(x): return swapaxes(asarray(x), -1, -2)
+    def vecdot(a, b, axis=-1): return (asarray(a) * asarray(b)).sum(axis=axis)
+    def tensorsolve(a, b, axes=None):
+        a, b = asarray(a), asarray(b)
+        nb = b.ndim
+        out_shape = a.shape[nb:]
+        n = _math.prod(out_shape)
+        return linalg.solve(a.reshape((-1, n)), b.reshape(-1)).reshape(out_shape)
+    def tensorinv(a, ind=2):
+        a = asarray(a)
+        out_shape = a.shape[ind:] + a.shape[:ind]
+        n = _math.prod(a.shape[:ind])
+        return linalg.inv(a.reshape((n, -1))).reshape(out_shape)
+    for f in (matmul, matrix_transpose, vecdot, tensorsolve, tensorinv):
+        setattr(_Linalg, f.__name__, staticmethod(f))
+
+
+_linalg_extra()
+
+# the C-name aliases of the scalar types
+byte, short, intc_, long, longlong = int8, int16, int32, int64, int64
+ushort, uintc, uint, uintp, ulong, ulonglong = uint16, uint32, uint64, uint64, uint64, uint64
+longdouble, csingle, clongdouble = float64, complex64, complex128
+
+
+def geterr():
+    return {'divide': 'warn', 'over': 'warn', 'under': 'ignore', 'invalid': 'warn'}
+
+
+def isfortran(a): return False
+
+
+def mintypecode(typechars, typeset='GDFgdf', default='d'):
+    order = 'GgDdFf'
+    cs = [c for c in typechars if c in typeset]
+    return _b.min(cs, key=order.index) if cs else default
+
+
+def format_float_positional(x, precision=None, unique=True, fractional=True, trim='k', sign=False, pad_left=None, pad_right=None):
+    s = repr(float(x)) if precision is None else f'{float(x):.{precision}f}'
+    if 'e' in s:
+        s = f'{float(x):.17f}'.rstrip('0')
+    if trim == '-' and s.endswith('.0'):
+        s = s[:-2]
+    elif trim in ('.', '-') and s.endswith('.'):
+        s = s[:-1]
+    return ('+' if sign and float(x) >= 0 else '') + s
+
+
+def format_float_scientific(x, precision=None, unique=True, trim='k', sign=False, pad_left=None, exp_digits=None):
+    s = f'{float(x):.{precision}e}' if precision is not None else f'{float(x):e}'
+    m, e = s.split('e')
+    if precision is None:
+        m = m.rstrip('0')
+        m = m + '0' if m.endswith('.') else m
+    ex = int(e)
+    return ('+' if sign and float(x) >= 0 else '') + f"{m}e{'+' if ex >= 0 else '-'}{abs(ex):0{exp_digits or 2}d}"
+
+
+def fromfile(file, dtype='float64', count=-1, sep='', offset=0):
+    if sep:
+        with open(file, encoding='utf-8') as f:
+            return fromstring(f.read(), dtype=dtype, count=count, sep=sep)
+    with open(file, 'rb') as f:
+        f.seek(offset)
+        return frombuffer(f.read(), dtype=dtype, count=count)
+
+
+def genfromtxt(fname, dtype='float64', delimiter=None, skip_header=0, filling_values=None, usecols=None, names=None, **kw):
+    """loadtxt that tolerates missing values (they become nan, or filling_values)."""
+    import io as _io2
+    text = fname.read() if hasattr(fname, 'read') else open(fname, encoding='utf-8').read()
+    if isinstance(text, bytes):
+        text = text.decode()
+    rows = []
+    for ln in text.splitlines()[skip_header:]:
+        ln = ln.split('#', 1)[0].strip()
+        if not ln:
+            continue
+        parts = ln.split(delimiter) if delimiter else ln.split()
+        if usecols is not None:
+            parts = [parts[i] for i in usecols]
+        vals = []
+        for p in parts:
+            p = p.strip()
+            try:
+                vals.append(float(p))
+            except ValueError:
+                vals.append(float('nan') if filling_values is None else float(filling_values))
+        rows.append(vals)
+    out = array(rows, dtype=dtype)
+    return out.reshape(-1) if out.ndim == 2 and 1 in out.shape and len(rows) == 1 else out
+
+
+def __getattr__(name):
+    if name == 'bool':                 # np.bool (kept out of the module globals so the builtin bool stays intact here)
+        return bool_
+    raise AttributeError(f"vectorphile.numpy has no attribute {name!r} yet (it covers the NumPy interface vectorphile's users need; "
+                         'report what is missing)')
+
+
+__version__ = '2.0.0'   # the NumPy interface level this module follows

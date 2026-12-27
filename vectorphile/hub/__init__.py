@@ -310,3 +310,150 @@ def load_state_dict_from_url(url: str, model_dir: Optional[str] = None, map_loca
         m = re.search(r'-([a-f0-9]*)\.', fname) if check_hash else None
         download_url_to_file(url, cached, m.group(1) if m else None, progress)
     return load(cached, map_location=map_location, weights_only=weights_only)
+
+
+# ---------------------------------------------------------------- Hugging Face Hub (same cache layout as huggingface_hub)
+
+def hf_cache_dir() -> str:
+    """$HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub."""
+    if os.environ.get('HF_HUB_CACHE'):
+        return os.environ['HF_HUB_CACHE']
+    home = os.environ.get('HF_HOME') or os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache'), 'huggingface')
+    return os.path.join(home, 'hub')
+
+
+def _hf_token(token=None):
+    if token and token is not True:
+        return token
+    for var in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN'):
+        if os.environ.get(var):
+            return os.environ[var]
+    home = os.environ.get('HF_HOME') or os.path.join(os.path.expanduser('~'), '.cache', 'huggingface')
+    try:
+        with open(os.path.join(home, 'token'), encoding='utf-8') as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _repo_folder(repo_id, repo_type='model'):
+    return f"{repo_type}s--{repo_id.replace('/', '--')}"
+
+
+def hf_hub_download(repo_id: str, filename: str, revision: Optional[str] = None, token=None, cache_dir: Optional[str] = None,
+                    repo_type: str = 'model', subfolder: Optional[str] = None, local_files_only: bool = False,
+                    endpoint: Optional[str] = None) -> str:
+    """Path of `filename` from a Hugging Face Hub repository, downloaded once into the cache (snapshots/<commit>/<file>).
+    Set HF_HUB_OFFLINE=1 or local_files_only=True to use the cache only."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    revision = revision or 'main'
+    if subfolder:
+        filename = f'{subfolder}/{filename}'
+    root = os.path.join(cache_dir or hf_cache_dir(), _repo_folder(repo_id, repo_type))
+    ref_file = os.path.join(root, 'refs', revision)
+
+    def cached():
+        commit = revision
+        if os.path.exists(ref_file):
+            with open(ref_file, encoding='utf-8') as f:
+                commit = f.read().strip()
+        p = os.path.join(root, 'snapshots', commit, *filename.split('/'))
+        return p if os.path.exists(p) else None
+    def known_missing():
+        commit = revision
+        if os.path.exists(ref_file):
+            with open(ref_file, encoding='utf-8') as f:
+                commit = f.read().strip()
+        return os.path.exists(os.path.join(root, '.no_exist', commit, *filename.split('/')))
+    offline = local_files_only or os.environ.get('HF_HUB_OFFLINE', '').lower() in ('1', 'true', 'yes')
+    hit = cached()
+    if hit and (offline or len(revision) == 40 or os.path.exists(ref_file)):
+        return hit
+    if not hit and known_missing():   # a 404 seen before for this commit, recorded as transformers does
+        raise FileNotFoundError(f'{filename} not found in {repo_id}@{revision}')
+    if offline:
+        raise FileNotFoundError(f'{filename} of {repo_id} is not in the cache and the hub is offline')
+    base = endpoint or os.environ.get('HF_ENDPOINT') or 'https://huggingface.co'
+    prefix = '' if repo_type == 'model' else f'{repo_type}s/'
+    url = f"{base}/{prefix}{repo_id}/resolve/{urllib.parse.quote(revision, safe='')}/{urllib.parse.quote(filename)}"
+    headers = {'User-Agent': 'vectorphile'}
+    tok = _hf_token(token)
+    if tok:
+        headers['Authorization'] = f'Bearer {tok}'
+    req = urllib.request.Request(url, headers=headers, method='HEAD')
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            commit = r.headers.get('X-Repo-Commit') or revision
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 307, 308):
+            commit = e.headers.get('X-Repo-Commit') or revision
+        elif e.code == 404:
+            commit = e.headers.get('X-Repo-Commit')
+            if commit and e.headers.get('X-Error-Code') == 'EntryNotFound':
+                marker = os.path.join(root, '.no_exist', commit, *filename.split('/'))
+                os.makedirs(os.path.dirname(marker), exist_ok=True)
+                open(marker, 'w').close()
+                if commit != revision:
+                    os.makedirs(os.path.dirname(ref_file), exist_ok=True)
+                    with open(ref_file, 'w', encoding='utf-8') as f:
+                        f.write(commit)
+            raise FileNotFoundError(f'{filename} not found in {repo_id}@{revision}') from None
+        elif e.code in (401, 403):
+            raise PermissionError(f'{repo_id} is gated or private: set HF_TOKEN') from None
+        else:
+            raise
+    except urllib.error.URLError:
+        if hit:
+            return hit
+        raise
+    dst = os.path.join(root, 'snapshots', commit, *filename.split('/'))
+    if not os.path.exists(dst):
+        _download_with_headers(url, dst, headers)
+    if commit != revision:
+        os.makedirs(os.path.dirname(ref_file), exist_ok=True)
+        with open(ref_file, 'w', encoding='utf-8') as f:
+            f.write(commit)
+    return dst
+
+
+def _download_with_headers(url, dst, headers):
+    import shutil
+    import tempfile
+    import urllib.request
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), suffix='.incomplete')
+    try:
+        with os.fdopen(fd, 'wb') as out, urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as r:
+            shutil.copyfileobj(r, out, 1 << 20)
+        shutil.move(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def hf_list_files(repo_id: str, revision: Optional[str] = None, token=None, repo_type: str = 'model') -> list:
+    """File names in a Hub repository (the cached snapshot's when offline)."""
+    import json as _json
+    import urllib.request
+    revision = revision or 'main'
+    base = os.environ.get('HF_ENDPOINT') or 'https://huggingface.co'
+    if os.environ.get('HF_HUB_OFFLINE', '').lower() not in ('1', 'true', 'yes'):
+        headers = {'User-Agent': 'vectorphile'}
+        tok = _hf_token(token)
+        if tok:
+            headers['Authorization'] = f'Bearer {tok}'
+        url = f'{base}/api/{repo_type}s/{repo_id}/revision/{revision}'
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                return [s['rfilename'] for s in _json.load(r).get('siblings', [])]
+        except Exception:
+            pass
+    root = os.path.join(hf_cache_dir(), _repo_folder(repo_id, repo_type), 'snapshots')
+    out = []
+    if os.path.isdir(root):
+        for snap in os.listdir(root):
+            for dp, _, fs in os.walk(os.path.join(root, snap)):
+                out += [os.path.relpath(os.path.join(dp, f), os.path.join(root, snap)).replace(os.sep, '/') for f in fs]
+    return sorted(set(out))

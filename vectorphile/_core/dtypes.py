@@ -60,6 +60,8 @@ def _foreign(d):
     try: n = _PYTHON.get(d)
     except TypeError: return None                              # not hashable
     if n is not None: return n
+    n = getattr(d, '_dtname', None)                            # vectorphile.numpy's scalar types (np.float64 & co)
+    if n is not None: return n if n in _KNOWN else None
     np = sys.modules.get('numpy')
     if np is not None and (isinstance(d, np.dtype) or isinstance(d, type) and issubclass(d, np.generic)):
         n = np.dtype(d).name

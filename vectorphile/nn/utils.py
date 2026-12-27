@@ -49,25 +49,23 @@ def clip_grad_value_(parameters, clip_value: float, foreach=None) -> None:
     for p in parameters:
         if p.grad is not None:
             g = p.grad._data
-            p.grad._data = g.clip(-c, c) if hasattr(g, 'clip') else _nd([max(-c, min(c, v)) for v in _get_fl(g)], g.shape)
+            p.grad._data = g.clip(-c, c)
 
 
 def parameters_to_vector(parameters) -> Tensor:
-    parts = []
-    for p in parameters:
-        parts.extend(_get_fl(p._data))
-    return Tensor(_nd(parts, (len(parts),)))
+    """Flatten and concatenate the parameters into one vector (differentiable)."""
+    from vectorphile.core.tensor import cat
+    return cat([p.reshape(-1) for p in parameters], 0)
 
 
 def vector_to_parameters(vec: Tensor, parameters) -> None:
-    vf = _get_fl(vec._data)
-    pointer = 0
+    """Copy consecutive slices of ``vec`` into the parameters' data."""
+    d = vec._data.reshape((-1,)) if isinstance(vec, Tensor) else vec
+    at = 0
     for p in parameters:
-        pf = _get_fl(p._data)
-        psh = p._data.shape if hasattr(p._data, 'shape') else (len(pf),)
-        num = len(pf)
-        p._data = _nd(vf[pointer:pointer+num], psh)
-        pointer += num
+        n = p.numel()
+        p._data = d[at:at + n].reshape(tuple(p.shape)).astype(p._data.dtype).copy()
+        at += n
 
 
 def model_summary(model: Module) -> str:
@@ -240,148 +238,6 @@ def _all_named_params(module: Module, prefix: str = ''):
 
 # ── RNN sequence utilities ──────────────────────────────────────────────────
 
-class PackedSequence:
-    """Minimal packed sequence container (batch_sizes, sorted_indices, unsorted_indices)."""
-    def __init__(self, data: 'Tensor', batch_sizes, sorted_indices=None, unsorted_indices=None):
-        self.data = data
-        self.batch_sizes = batch_sizes
-        self.sorted_indices = sorted_indices
-        self.unsorted_indices = unsorted_indices
-
-    def __repr__(self):
-        return f'PackedSequence(data={self.data}, batch_sizes={self.batch_sizes})'
-
-
-def pad_sequence(sequences, batch_first=False, padding_value=0.0) -> 'Tensor':
-    """Pad a list of variable-length Tensors to the same length.
-
-    sequences: list of Tensors (each shape (T, *) or (*,))
-    Returns: (T, B, *) or (B, T, *) if batch_first=True
-    """
-    from vectorphile.core.tensor import Tensor
-    from vectorphile._core.ndarray import array as _nd
-    max_len = max(t._data.shape[0] if hasattr(t._data, 'shape') else len(list(t._data)) for t in sequences)
-    B = len(sequences)
-    # Infer feature dims from first sequence
-    s0 = sequences[0]
-    s0_flat = s0._data.to_flat_list() if hasattr(s0._data, 'to_flat_list') else list(s0._data)
-    s0_shape = s0._data.shape if hasattr(s0._data, 'shape') else (len(s0_flat),)
-    T0 = s0_shape[0]
-    feat_size = len(s0_flat) // T0 if T0 > 0 else 1
-
-    out = []
-    for t in sequences:
-        flat = t._data.to_flat_list() if hasattr(t._data, 'to_flat_list') else list(t._data)
-        sh = t._data.shape if hasattr(t._data, 'shape') else (len(flat),)
-        T = sh[0]
-        pad_steps = max_len - T
-        out.extend(flat)
-        out.extend([padding_value] * (pad_steps * feat_size))
-
-    if batch_first:
-        result = _nd(out, (B, max_len, feat_size) if feat_size > 1 else (B, max_len))
-    else:
-        # transpose: interleave B sequences
-        transposed = []
-        for step in range(max_len):
-            for b in range(B):
-                start = b * max_len * feat_size + step * feat_size
-                transposed.extend(out[start: start + feat_size])
-        result = _nd(transposed, (max_len, B, feat_size) if feat_size > 1 else (max_len, B))
-    return Tensor(result)
-
-
-def pack_padded_sequence(input: 'Tensor', lengths, batch_first=False,
-                         enforce_sorted=True) -> PackedSequence:
-    """Pack a padded sequence into a PackedSequence.
-
-    input: (T, B, *) or (B, T, *) Tensor
-    lengths: list of sequence lengths for each batch element
-    """
-    from vectorphile.core.tensor import Tensor
-    from vectorphile._core.ndarray import array as _nd
-    flat = input._data.to_flat_list() if hasattr(input._data, 'to_flat_list') else list(input._data)
-    sh = input._data.shape if hasattr(input._data, 'shape') else (len(flat),)
-    if batch_first:
-        B, T = sh[0], sh[1]
-        feat_size = len(flat) // (B * T) if B * T else 1
-    else:
-        T, B = sh[0], sh[1]
-        feat_size = len(flat) // (T * B) if T * B else 1
-
-    # Sort by length descending (optional)
-    order = sorted(range(B), key=lambda i: -lengths[i]) if enforce_sorted else list(range(B))
-    sorted_lengths = [lengths[i] for i in order]
-
-    data_flat = []
-    batch_sizes = []
-    for t in range(T):
-        bs = sum(1 for l in sorted_lengths if l > t)
-        batch_sizes.append(bs)
-        for b in range(bs):
-            bi = order[b]
-            if batch_first:
-                start = bi * T * feat_size + t * feat_size
-            else:
-                start = t * B * feat_size + bi * feat_size
-            data_flat.extend(flat[start: start + feat_size])
-
-    data_tensor = Tensor(_nd(data_flat, (sum(batch_sizes), feat_size) if feat_size > 1 else (sum(batch_sizes),)))
-    unsorted = [0] * B
-    for new_i, old_i in enumerate(order):
-        unsorted[old_i] = new_i
-    return PackedSequence(data_tensor, batch_sizes, sorted_indices=order, unsorted_indices=unsorted)
-
-
-def pad_packed_sequence(sequence: PackedSequence, batch_first=False,
-                         padding_value=0.0, total_length=None) -> tuple:
-    """Pad a PackedSequence back into a padded Tensor.
-
-    Returns: (padded, lengths) where padded is (T, B, *) or (B, T, *) and lengths is a list.
-    """
-    from vectorphile.core.tensor import Tensor
-    from vectorphile._core.ndarray import array as _nd
-    batch_sizes = sequence.batch_sizes
-    B = batch_sizes[0]
-    T = len(batch_sizes)
-    flat = sequence.data._data.to_flat_list() if hasattr(sequence.data._data, 'to_flat_list') else list(sequence.data._data)
-    total_packed = sum(batch_sizes)
-    feat_size = len(flat) // total_packed if total_packed else 1
-
-    # lengths per batch element
-    lengths = [0] * B
-    for t, bs in enumerate(batch_sizes):
-        for b in range(bs):
-            lengths[b] = t + 1
-
-    if total_length is not None:
-        T = total_length
-
-    out = [[padding_value] * feat_size for _ in range(T * B)]
-    offset = 0
-    for t, bs in enumerate(batch_sizes):
-        for b in range(bs):
-            vals = flat[offset * feat_size: (offset + 1) * feat_size]
-            out[t * B + b] = vals
-            offset += 1
-
-    out_flat = [v for row in out for v in (row if isinstance(row, list) else [row])]
-    if batch_first:
-        transposed = []
-        for b in range(B):
-            for t in range(T):
-                transposed.extend(out_flat[(t * B + b) * feat_size: (t * B + b + 1) * feat_size])
-        sh = (B, T, feat_size) if feat_size > 1 else (B, T)
-        result = Tensor(_nd(transposed, sh))
-    else:
-        sh = (T, B, feat_size) if feat_size > 1 else (T, B)
-        result = Tensor(_nd(out_flat, sh))
-
-    return result, lengths
-
-
-# ── GradNorm — Adaptive multi-task loss weighting ─────────────────────────────
-
 class GradNorm:
     """GradNorm: Gradient Normalization for Adaptive Loss Balancing in Deep MT Learning.
 
@@ -473,9 +329,16 @@ class parametrizations:
     weight_norm = staticmethod(weight_norm)
 
 
+from vectorphile.nn.recurrent import (PackedSequence, pack_padded_sequence, pad_packed_sequence, pad_sequence,  # noqa: E402
+                                      pack_sequence, unpad_sequence, unpack_sequence)
+
+
 class rnn:
     """torch.nn.utils.rnn: packing variable-length batches for recurrent layers."""
     PackedSequence = PackedSequence
     pack_padded_sequence = staticmethod(pack_padded_sequence)
     pad_packed_sequence = staticmethod(pad_packed_sequence)
     pad_sequence = staticmethod(pad_sequence)
+    pack_sequence = staticmethod(pack_sequence)
+    unpad_sequence = staticmethod(unpad_sequence)
+    unpack_sequence = staticmethod(unpack_sequence)

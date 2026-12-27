@@ -62,3 +62,9 @@ echo vp_nn exit code: %ERRORLEVEL%
 echo Building native preprocessing kernels (_vp_prep)...
 cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_prep.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_prep.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_prep.lib"
 echo vp_prep exit code: %ERRORLEVEL%
+echo Building native image codecs and resampling (_vp_img)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_img.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_img.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_img.lib"
+echo vp_img exit code: %ERRORLEVEL%
+echo Building native spatial algorithms (_vp_spa)...
+cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_spa.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_spa.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_spa.lib"
+echo vp_spa exit code: %ERRORLEVEL%

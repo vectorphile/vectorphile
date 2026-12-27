@@ -761,3 +761,89 @@ def friedmanchisquare(*groups) -> Tuple[float, float]:
     except Exception:
         p = float('nan')
     return float(chi2), float(p)
+
+
+class gaussian_kde:
+    """Gaussian kernel density estimate with scipy.stats.gaussian_kde's interface; dataset is (n,) or (d, n)."""
+
+    def __init__(self, dataset, bw_method=None, weights=None):
+        import vectorphile.numpy as np
+        from vectorphile.spatial.distance import _f64
+        self.dataset = np.atleast_2d(_f64(dataset))
+        if self.dataset.size <= 1:
+            raise ValueError('`dataset` input should have multiple elements.')
+        self.d, self.n = self.dataset.shape
+        w = np.ones(self.n) if weights is None else _f64(weights).reshape(-1)
+        if w.size != self.n:
+            raise ValueError('`weights` input should be of length n')
+        self.weights = w / float(w.sum())
+        self.neff = 1.0 / float((self.weights ** 2).sum())
+        self.set_bandwidth(bw_method)
+
+    def scotts_factor(self): return self.neff ** (-1.0 / (self.d + 4))
+    def silverman_factor(self): return (self.neff * (self.d + 2.0) / 4.0) ** (-1.0 / (self.d + 4))
+
+    def set_bandwidth(self, bw_method=None):
+        import vectorphile.numpy as np
+        if bw_method is None or bw_method == 'scott':
+            f = self.scotts_factor()
+        elif bw_method == 'silverman':
+            f = self.silverman_factor()
+        elif callable(bw_method):
+            f = bw_method(self)
+        elif isinstance(bw_method, str):
+            raise ValueError("`bw_method` should be 'scott', 'silverman', a scalar or a callable.")
+        else:
+            f = bw_method
+        self.factor = float(f)
+        X = self.dataset - (self.dataset * self.weights).sum(axis=1, keepdims=True)
+        self.covariance = (X * self.weights) @ X.T / (1.0 - 1.0 / self.neff) * self.factor ** 2
+        try:
+            self._L = np.linalg.cholesky(self.covariance)
+        except Exception as e:
+            raise ValueError('The data appears to lie in a lower-dimensional subspace, so its covariance is singular.') from e
+        if not all(v > 0 for v in np.diag(self._L).tolist()):
+            raise ValueError('The data appears to lie in a lower-dimensional subspace, so its covariance is singular.')
+        self._white = np.linalg.inv(self._L)
+        self._lognorm = float(np.log(np.diag(self._L)).sum()) + 0.5 * self.d * math.log(2 * math.pi)
+
+    @property
+    def inv_cov(self): return self._white.T @ self._white
+
+    def _energy(self, points):
+        """0.5 * squared Mahalanobis distance, (m, n)."""
+        import vectorphile.numpy as np
+        from vectorphile.spatial.distance import _f64, cdist
+        P = np.atleast_2d(_f64(points))
+        if P.shape[0] != self.d:
+            if P.shape[0] == 1 and P.shape[1] == self.d:
+                P = P.reshape(self.d, 1)
+            else:
+                raise ValueError(f'points have dimension {P.shape[0]}, dataset has dimension {self.d}')
+        return cdist((self._white @ P).T, (self._white @ self.dataset).T, 'sqeuclidean') * 0.5
+
+    def evaluate(self, points):
+        import vectorphile.numpy as np
+        return (np.exp(-self._energy(points)) * self.weights).sum(axis=1) * math.exp(-self._lognorm)
+
+    __call__ = pdf = evaluate
+
+    def logpdf(self, x):
+        import vectorphile.numpy as np
+        a = np.log(self.weights) - self._energy(x)
+        m = a.max(axis=1, keepdims=True)
+        return m.reshape(-1) + np.log(np.exp(a - m).sum(axis=1)) - self._lognorm
+
+    def integrate_box_1d(self, low, high):
+        if self.d != 1:
+            raise ValueError('integrate_box_1d() only handles 1D pdfs')
+        s = float(self._L[0, 0]) * math.sqrt(2)
+        return sum(w * 0.5 * (math.erf((high - x) / s) - math.erf((low - x) / s))
+                   for x, w in zip(self.dataset[0].tolist(), self.weights.tolist()))
+
+    def resample(self, size=None, seed=None):
+        import vectorphile.numpy as np
+        size = int(self.neff if size is None else size)
+        r = seed if hasattr(seed, 'choice') else np.random.default_rng(seed)
+        idx = r.choice(self.n, size=size, p=self.weights)
+        return self.dataset[:, idx] + self._L @ r.normal(size=(self.d, size))

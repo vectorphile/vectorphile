@@ -1,322 +1,483 @@
-"""Recurrent layers — RNN, LSTM, GRU with bidirectional and multi-layer support.
+"""Recurrent layers with the torch.nn API: RNN, LSTM, GRU, their cells, and the nn.utils.rnn packing helpers.
 
-All forward paths use vectorphile Tensor ops + NDArray/C kernels — no numpy or torch.
+Parameter names, shapes, gate order and initialisation follow PyTorch (weight_ih_l0, weight_hh_l0_reverse, ...; LSTM gates
+i, f, g, o; GRU gates r, z, n with the reset gate applied to W_hn h + b_hn), so torch state dicts load as they are.
+The input projection of each layer is done for all time steps in one matmul; the loop only carries the recurrent part.
+Packed sequences are honoured: each sequence stops at its own length, and the reverse direction starts at its last
+element.
 """
 from __future__ import annotations
+
 import math
-import array as _arr
+from collections import namedtuple
+
 from vectorphile.nn.module import Module
-from vectorphile.core.tensor import Tensor, stack as _t_stack, cat as _t_cat
+from vectorphile.nn.parameter import Parameter
+from vectorphile.core.tensor import Tensor
 
 
-def _zeros_tensor(N, H, dtype='float32'):
-    """Create a (N, H) zero Tensor using NDArray."""
-    from vectorphile._core.ndarray import zeros as _nd_zeros
-    if dtype == 'float32':
-        return Tensor(_nd_zeros((N, H), dtype='float32'))
-    # fall back for float64 (gradient checking in tests)
-    import array as _a2
-    buf = _a2.array('d', bytearray(8 * N * H))
-    from vectorphile._core.ndarray import NDArray as _NDA, _c_strides as _cs, _DType as _DT
-    return Tensor(_NDA(buf, (N, H), _cs((N, H)), _DT('float64')))
+def _vp():
+    import vectorphile
+    return vectorphile
 
 
-def _rand_mask(shape, p, dtype_str='float32'):
-    """Create a Bernoulli(1-p) mask using stdlib random — no numpy."""
-    import random
-    n = 1
-    for s in shape: n *= s
-    buf = _arr.array('f', (1.0 if random.random() > p else 0.0 for _ in range(n)))
-    from vectorphile._core.ndarray import NDArray as _NDA, _c_strides as _cs, _DType as _DT
-    nd = _NDA(buf, shape, _cs(shape), _DT('float32'))
-    return Tensor(nd)
+def _F():
+    from vectorphile.nn import functional
+    return functional
 
 
-class RNNCell(Module):
-    def __init__(self, input_size: int, hidden_size: int, nonlinearity='tanh', bias=True):
+# ============================================================================ packing
+
+
+class PackedSequence(namedtuple('PackedSequence', ['data', 'batch_sizes', 'sorted_indices', 'unsorted_indices'])):
+    """Time-major packed batch: data holds step 0 of every sequence, then step 1 of those still running, and so on."""
+
+    def __new__(cls, data, batch_sizes=None, sorted_indices=None, unsorted_indices=None):
+        if unsorted_indices is None and sorted_indices is not None:
+            unsorted_indices = _invert(sorted_indices)
+        return super().__new__(cls, data, batch_sizes, sorted_indices, unsorted_indices)
+
+    def to(self, *args, **kwargs):
+        return self._replace(data=self.data.to(*args, **kwargs))
+
+    def cpu(self):
+        return self
+
+    def float(self):
+        return self._replace(data=self.data.float())
+
+    def double(self):
+        return self._replace(data=self.data.double())
+
+    @property
+    def is_cuda(self):
+        return False
+
+    def is_pinned(self):
+        return False
+
+
+def _as_list(x):
+    if x is None:
+        return None
+    if isinstance(x, Tensor):
+        return [int(v) for v in x.tolist()]
+    return [int(v) for v in x]
+
+
+def _invert(idx):
+    vp = _vp()
+    lst = _as_list(idx)
+    inv = [0] * len(lst)
+    for new, old in enumerate(lst):
+        inv[old] = new
+    return vp.tensor(inv, dtype=vp.int64)
+
+
+def pack_padded_sequence(input, lengths, batch_first=False, enforce_sorted=True):
+    vp = _vp()
+    lens = _as_list(lengths)
+    if enforce_sorted:
+        if any(lens[i] < lens[i + 1] for i in range(len(lens) - 1)):
+            raise RuntimeError('`lengths` array must be sorted in decreasing order when `enforce_sorted` is True. You can pass '
+                               '`enforce_sorted=False` to pack_padded_sequence and/or pack_sequence to sidestep this requirement '
+                               'if you do not need ONNX exportability.')
+        sorted_idx = None
+        order = list(range(len(lens)))
+    else:
+        order = sorted(range(len(lens)), key=lambda i: -lens[i])
+        sorted_idx = vp.tensor(order, dtype=vp.int64)
+    if min(lens) <= 0:
+        raise RuntimeError("Length of all samples has to be greater than 0, but found an element in 'lengths' that is <= 0")
+    x = input.transpose(0, 1) if batch_first else input          # (T, B, *)
+    if sorted_idx is not None:
+        x = x.index_select(1, sorted_idx)
+    slens = [lens[i] for i in order]
+    T = slens[0]
+    batch_sizes = [sum(1 for L in slens if L > t) for t in range(T)]
+    data = vp.cat([x[t, :bs] for t, bs in enumerate(batch_sizes)], 0)
+    return PackedSequence(data, vp.tensor(batch_sizes, dtype=vp.int64), sorted_idx,
+                          _invert(sorted_idx) if sorted_idx is not None else None)
+
+
+def pad_packed_sequence(sequence, batch_first=False, padding_value=0.0, total_length=None):
+    vp = _vp()
+    data, bsz = sequence.data, _as_list(sequence.batch_sizes)
+    B, T = bsz[0], len(bsz)
+    if total_length is not None and total_length < T:
+        raise ValueError(f'Expected total_length to be at least the length of the longest sequence ({T}), got {total_length}')
+    steps, off = [], 0
+    feat = tuple(data.shape[1:])
+    for bs in bsz:
+        piece = data[off:off + bs]
+        if bs < B:
+            piece = vp.cat([piece, vp.full((B - bs,) + feat, padding_value, dtype=data.dtype)], 0)
+        steps.append(piece)
+        off += bs
+    for _ in range((total_length or T) - T):
+        steps.append(vp.full((B,) + feat, padding_value, dtype=data.dtype))
+    out = vp.stack(steps, 0)                                      # (T, B, *) in sorted order
+    lengths = [sum(1 for b in bsz if b > i) for i in range(B)]
+    if sequence.unsorted_indices is not None:
+        out = out.index_select(1, sequence.unsorted_indices)
+        uns = _as_list(sequence.unsorted_indices)
+        lengths = [lengths[uns[i]] for i in range(B)]
+    if batch_first:
+        out = out.transpose(0, 1)
+    return out, vp.tensor(lengths, dtype=vp.int64)
+
+
+def pad_sequence(sequences, batch_first=False, padding_value=0.0, padding_side='right'):
+    vp = _vp()
+    seqs = list(sequences)
+    L = max(s.shape[0] for s in seqs)
+    out = []
+    for s in seqs:
+        n = s.shape[0]
+        if n < L:
+            pad = vp.full((L - n,) + tuple(s.shape[1:]), padding_value, dtype=s.dtype)
+            s = vp.cat([s, pad] if padding_side == 'right' else [pad, s], 0)
+        out.append(s)
+    res = vp.stack(out, 0)                                        # (B, T, *)
+    return res if batch_first else res.transpose(0, 1)
+
+
+def pack_sequence(sequences, enforce_sorted=True):
+    lengths = [s.shape[0] for s in sequences]
+    return pack_padded_sequence(pad_sequence(sequences), lengths, enforce_sorted=enforce_sorted)
+
+
+def unpad_sequence(padded_sequences, lengths, batch_first=False):
+    x = padded_sequences if batch_first else padded_sequences.transpose(0, 1)
+    return [x[i, :L] for i, L in enumerate(_as_list(lengths))]
+
+
+def unpack_sequence(packed_sequences):
+    padded, lengths = pad_packed_sequence(packed_sequences, batch_first=True)
+    return unpad_sequence(padded, lengths, batch_first=True)
+
+
+# ============================================================================ cells
+
+
+def _dtype(dtype):
+    return _vp().float32 if dtype is None else dtype
+
+
+def _uniform(shape, k, dtype):
+    vp = _vp()
+    from vectorphile.nn import init
+    t = vp.empty(*shape, dtype=dtype)
+    init.uniform_(t, -k, k)
+    return Parameter(t)
+
+
+def _lin(x, w, b):
+    out = x @ w.T
+    return out if b is None else out + b
+
+
+def _rnn_step(gi, h, w_hh, b_hh, nonlin):
+    pre = gi + _lin(h, w_hh, b_hh)
+    return pre.tanh() if nonlin == 'tanh' else pre.relu()
+
+
+def _lstm_step(gi, h, c, w_hh, b_hh, w_hr):
+    g = gi + _lin(h, w_hh, b_hh)
+    H = c.shape[-1]
+    i = g[:, :H].sigmoid()
+    f = g[:, H:2 * H].sigmoid()
+    gg = g[:, 2 * H:3 * H].tanh()
+    o = g[:, 3 * H:].sigmoid()
+    c2 = f * c + i * gg
+    h2 = o * c2.tanh()
+    if w_hr is not None:
+        h2 = h2 @ w_hr.T
+    return h2, c2
+
+
+def _gru_step(gi, h, w_hh, b_hh):
+    gh = _lin(h, w_hh, b_hh)
+    H = h.shape[-1]
+    r = (gi[:, :H] + gh[:, :H]).sigmoid()
+    z = (gi[:, H:2 * H] + gh[:, H:2 * H]).sigmoid()
+    n = (gi[:, 2 * H:] + r * gh[:, 2 * H:]).tanh()
+    return (1.0 - z) * n + z * h
+
+
+class RNNCellBase(Module):
+    def __init__(self, input_size, hidden_size, bias, num_chunks, device=None, dtype=None):
         super().__init__()
-        self.input_size = input_size
-        self.hidden_size = hidden_size
+        self.input_size, self.hidden_size, self.bias = input_size, hidden_size, bias
+        k = 1.0 / math.sqrt(hidden_size) if hidden_size > 0 else 0.0
+        dt = _dtype(dtype)
+        self.weight_ih = _uniform((num_chunks * hidden_size, input_size), k, dt)
+        self.weight_hh = _uniform((num_chunks * hidden_size, hidden_size), k, dt)
+        if bias:
+            self.bias_ih = _uniform((num_chunks * hidden_size,), k, dt)
+            self.bias_hh = _uniform((num_chunks * hidden_size,), k, dt)
+        else:
+            self.register_parameter('bias_ih', None)
+            self.register_parameter('bias_hh', None)
+
+    def extra_repr(self):
+        s = f'{self.input_size}, {self.hidden_size}'
+        if not self.bias:
+            s += ', bias=False'
+        if getattr(self, 'nonlinearity', 'tanh') != 'tanh':
+            s += f', nonlinearity={self.nonlinearity}'
+        return s
+
+    def reset_parameters(self):
+        from vectorphile.nn import init
+        k = 1.0 / math.sqrt(self.hidden_size) if self.hidden_size > 0 else 0.0
+        for p in self.parameters():
+            init.uniform_(p, -k, k)
+
+    def _prep(self, x, hx, n_states=1):
+        vp = _vp()
+        batched = x.dim() == 2
+        if not batched:
+            x = x.unsqueeze(0)
+        if hx is None:
+            z = vp.zeros(x.shape[0], self.hidden_size, dtype=x.dtype)
+            hx = z if n_states == 1 else tuple(z for _ in range(n_states))
+        elif not batched:
+            hx = hx.unsqueeze(0) if n_states == 1 else tuple(h.unsqueeze(0) for h in hx)
+        return x, hx, batched
+
+
+class RNNCell(RNNCellBase):
+    def __init__(self, input_size, hidden_size, bias=True, nonlinearity='tanh', device=None, dtype=None):
+        if nonlinearity not in ('tanh', 'relu'):
+            raise ValueError(f'Unknown nonlinearity: {nonlinearity}')
+        super().__init__(input_size, hidden_size, bias, 1, device, dtype)
         self.nonlinearity = nonlinearity
-        # init weights via NDArray uniform
-        from vectorphile._core.ndarray import uniform as _nd_uniform, zeros as _nd_zeros
-        k = 1.0 / math.sqrt(hidden_size)
-        self.weight_ih = Tensor(_nd_uniform(-k, k, (hidden_size, input_size)), requires_grad=True)
-        self.weight_hh = Tensor(_nd_uniform(-k, k, (hidden_size, hidden_size)), requires_grad=True)
-        self._parameters['weight_ih'] = self.weight_ih
-        self._parameters['weight_hh'] = self.weight_hh
-        self.bias_ih = self.bias_hh = None
-        if bias:
-            self.bias_ih = Tensor(_nd_zeros(hidden_size, dtype='float32'), requires_grad=True)
-            self.bias_hh = Tensor(_nd_zeros(hidden_size, dtype='float32'), requires_grad=True)
-            self._parameters['bias_ih'] = self.bias_ih
-            self._parameters['bias_hh'] = self.bias_hh
 
-    def forward(self, x: Tensor, hx: Tensor = None) -> Tensor:
-        N = x.shape[0]
-        if hx is None:
-            hx = _zeros_tensor(N, self.hidden_size)
-        pre = x @ self.weight_ih.T + hx @ self.weight_hh.T
-        if self.bias_ih is not None:
-            pre = pre + self.bias_ih + self.bias_hh
-        return pre.tanh() if self.nonlinearity == 'tanh' else pre.relu()
+    def forward(self, input, hx=None):
+        x, h, batched = self._prep(input, hx)
+        out = _rnn_step(_lin(x, self.weight_ih, self.bias_ih), h, self.weight_hh, self.bias_hh, self.nonlinearity)
+        return out if batched else out.squeeze(0)
 
 
-class LSTMCell(Module):
-    def __init__(self, input_size: int, hidden_size: int, bias=True):
+class LSTMCell(RNNCellBase):
+    def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
+        super().__init__(input_size, hidden_size, bias, 4, device, dtype)
+
+    def forward(self, input, hx=None):
+        x, (h, c), batched = self._prep(input, hx, 2)
+        h2, c2 = _lstm_step(_lin(x, self.weight_ih, self.bias_ih), h, c, self.weight_hh, self.bias_hh, None)
+        return (h2, c2) if batched else (h2.squeeze(0), c2.squeeze(0))
+
+
+class GRUCell(RNNCellBase):
+    def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
+        super().__init__(input_size, hidden_size, bias, 3, device, dtype)
+
+    def forward(self, input, hx=None):
+        x, h, batched = self._prep(input, hx)
+        out = _gru_step(_lin(x, self.weight_ih, self.bias_ih), h, self.weight_hh, self.bias_hh)
+        return out if batched else out.squeeze(0)
+
+
+# ============================================================================ multi-layer recurrent modules
+
+
+class RNNBase(Module):
+    _CHUNKS = {'RNN_TANH': 1, 'RNN_RELU': 1, 'LSTM': 4, 'GRU': 3}
+
+    def __init__(self, mode, input_size, hidden_size, num_layers=1, bias=True, batch_first=False, dropout=0.0,
+                 bidirectional=False, proj_size=0, device=None, dtype=None):
         super().__init__()
-        self.input_size = input_size
-        self.hidden_size = hidden_size
-        from vectorphile._core.ndarray import uniform as _nd_uniform, zeros as _nd_zeros
-        k = 1.0 / math.sqrt(hidden_size)
-        self.weight_ih = Tensor(_nd_uniform(-k, k, (4*hidden_size, input_size)), requires_grad=True)
-        self.weight_hh = Tensor(_nd_uniform(-k, k, (4*hidden_size, hidden_size)), requires_grad=True)
-        self._parameters['weight_ih'] = self.weight_ih
-        self._parameters['weight_hh'] = self.weight_hh
-        self.bias_ih = self.bias_hh = None
-        if bias:
-            b_data = _nd_zeros(4*hidden_size, dtype='float32')
-            # Init forget gate bias to 1 for better gradient flow
-            for i in range(hidden_size, 2*hidden_size):
-                b_data._buf[i] = 1.0
-            self.bias_ih = Tensor(b_data, requires_grad=True)
-            self.bias_hh = Tensor(_nd_zeros(4*hidden_size, dtype='float32'), requires_grad=True)
-            self._parameters['bias_ih'] = self.bias_ih
-            self._parameters['bias_hh'] = self.bias_hh
-
-    def forward(self, x: Tensor, hx=None):
-        N = x.shape[0]
-        if hx is None:
-            h = _zeros_tensor(N, self.hidden_size)
-            c = _zeros_tensor(N, self.hidden_size)
-        else:
-            h, c = hx[0], hx[1]
-        gates = x @ self.weight_ih.T + h @ self.weight_hh.T
-        if self.bias_ih is not None:
-            gates = gates + self.bias_ih + self.bias_hh
-        hs = self.hidden_size
-        i_gate = gates[:, :hs].sigmoid()
-        f_gate = gates[:, hs:2*hs].sigmoid()
-        g_gate = gates[:, 2*hs:3*hs].tanh()
-        o_gate = gates[:, 3*hs:].sigmoid()
-        c_new = f_gate * c + i_gate * g_gate
-        h_new = o_gate * c_new.tanh()
-        return h_new, c_new
-
-
-class GRUCell(Module):
-    def __init__(self, input_size: int, hidden_size: int, bias=True):
-        super().__init__()
-        self.input_size = input_size
-        self.hidden_size = hidden_size
-        from vectorphile._core.ndarray import uniform as _nd_uniform, zeros as _nd_zeros
-        k = 1.0 / math.sqrt(hidden_size)
-        self.weight_ih = Tensor(_nd_uniform(-k, k, (3*hidden_size, input_size)), requires_grad=True)
-        self.weight_hh = Tensor(_nd_uniform(-k, k, (3*hidden_size, hidden_size)), requires_grad=True)
-        self._parameters['weight_ih'] = self.weight_ih
-        self._parameters['weight_hh'] = self.weight_hh
-        self.bias_ih = self.bias_hh = None
-        if bias:
-            from vectorphile._core.ndarray import zeros as _nd_zeros
-            self.bias_ih = Tensor(_nd_zeros(3*hidden_size, dtype='float32'), requires_grad=True)
-            self.bias_hh = Tensor(_nd_zeros(3*hidden_size, dtype='float32'), requires_grad=True)
-            self._parameters['bias_ih'] = self.bias_ih
-            self._parameters['bias_hh'] = self.bias_hh
-
-    def forward(self, x: Tensor, hx: Tensor = None) -> Tensor:
-        N = x.shape[0]
-        _xdt = str(getattr(x._data, 'dtype', 'float32'))
-        if hx is None:
-            hx = _zeros_tensor(N, self.hidden_size, dtype=_xdt)
-        hs = self.hidden_size
-        ih = x @ self.weight_ih.T
-        hh = hx @ self.weight_hh.T
-        if self.bias_ih is not None:
-            ih = ih + self.bias_ih
-            hh = hh + self.bias_hh
-        r = (ih[:, :hs] + hh[:, :hs]).sigmoid()
-        z = (ih[:, hs:2*hs] + hh[:, hs:2*hs]).sigmoid()
-        n = (ih[:, 2*hs:] + r * hh[:, 2*hs:]).tanh()
-        # h_new = (1 - z) * n + z * hx; use scalar 1.0 to avoid dtype mismatch
-        h_new = (1.0 - z) * n + z * hx
-        return h_new
-
-
-def _rnn_forward(cells, x, hx_list, num_layers, num_dir, hidden_size, dropout_p, training, batch_first):
-    """Shared outer loop for RNN/GRU — returns (output_tensor, h_n_list)."""
-    if batch_first:
-        x = x.transpose(0, 1)  # (T, N, H)
-    T, N, _ = x.shape
-    # Slice input into time steps preserving gradient
-    layer_input = [x[t] for t in range(T)]
-    h_n = []
-    for layer in range(num_layers):
-        outputs_fwd = []
-        cell_fwd = cells[layer * num_dir]
-        h_fwd = hx_list[layer * num_dir]
-        for t in range(T):
-            h_fwd = cell_fwd(layer_input[t], h_fwd)
-            outputs_fwd.append(h_fwd)
-        h_n_fwd = h_fwd
-        if num_dir == 2:
-            outputs_bwd = [None] * T
-            cell_bwd = cells[layer * num_dir + 1]
-            h_bwd = hx_list[layer * num_dir + 1]
-            for t in reversed(range(T)):
-                h_bwd = cell_bwd(layer_input[t], h_bwd)
-                outputs_bwd[t] = h_bwd
-            h_n.append(h_n_fwd)
-            h_n.append(h_bwd)
-            layer_input = [_t_cat([f, b], dim=-1) for f, b in zip(outputs_fwd, outputs_bwd)]
-        else:
-            h_n.append(h_n_fwd)
-            layer_input = outputs_fwd
-        if dropout_p > 0 and layer < num_layers - 1 and training:
-            mask = _rand_mask((N, layer_input[0].shape[-1]), dropout_p)
-            scale = 1.0 / (1.0 - dropout_p)
-            layer_input = [t_out * mask * scale for t_out in layer_input]
-    output = _t_stack(layer_input, dim=0)  # (T, N, H)
-    if batch_first:
-        output = output.transpose(0, 1)
-    return output, h_n
-
-
-class RNN(Module):
-    def __init__(self, input_size, hidden_size, num_layers=1, nonlinearity='tanh',
-                 bias=True, batch_first=False, dropout=0.0, bidirectional=False):
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.num_layers = num_layers
-        self.batch_first = batch_first
-        self.bidirectional = bidirectional
-        self.dropout_p = dropout
-        num_dir = 2 if bidirectional else 1
-        self.cells = []
-        for layer in range(num_layers):
-            for d in range(num_dir):
-                in_sz = input_size if layer == 0 else hidden_size * num_dir
-                cell = RNNCell(in_sz, hidden_size, nonlinearity, bias)
-                name = f'cell_{layer}_{d}'
-                setattr(self, name, cell)
-                self.cells.append(cell)
-
-    def forward(self, x: Tensor, hx: Tensor = None):
-        num_dir = 2 if self.bidirectional else 1
-        N = x.shape[0] if self.batch_first else x.shape[1]
-        _xdt = str(getattr(x._data, 'dtype', 'float32'))
-        if hx is None:
-            hx_list = [_zeros_tensor(N, self.hidden_size, dtype=_xdt) for _ in range(self.num_layers * num_dir)]
-        else:
-            hx_list = [hx[i] for i in range(self.num_layers * num_dir)]
-        output, h_n = _rnn_forward(self.cells, x, hx_list, self.num_layers, num_dir,
-                                    self.hidden_size, self.dropout_p, self.training, self.batch_first)
-        return output, _t_stack(h_n, dim=0)
-
-    def __repr__(self):
-        return (f'RNN(hidden_size={self.hidden_size}, num_layers={self.num_layers}, '
-                f'bidirectional={self.bidirectional})')
-
-
-class LSTM(Module):
-    def __init__(self, input_size, hidden_size, num_layers=1, bias=True,
-                 batch_first=False, dropout=0.0, bidirectional=False):
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.num_layers = num_layers
-        self.batch_first = batch_first
-        self.bidirectional = bidirectional
-        self.dropout_p = dropout
-        num_dir = 2 if bidirectional else 1
-        self.cells = []
-        for layer in range(num_layers):
-            for d in range(num_dir):
-                in_sz = input_size if layer == 0 else hidden_size * num_dir
-                cell = LSTMCell(in_sz, hidden_size, bias)
-                name = f'cell_{layer}_{d}'
-                setattr(self, name, cell)
-                self.cells.append(cell)
-
-    def forward(self, x: Tensor, hx=None):
-        num_dir = 2 if self.bidirectional else 1
-        N = x.shape[0] if self.batch_first else x.shape[1]
-        if hx is None:
-            h_list = [_zeros_tensor(N, self.hidden_size) for _ in range(self.num_layers * num_dir)]
-            c_list = [_zeros_tensor(N, self.hidden_size) for _ in range(self.num_layers * num_dir)]
-        else:
-            h_list = [hx[0][i] for i in range(self.num_layers * num_dir)]
-            c_list = [hx[1][i] for i in range(self.num_layers * num_dir)]
-
-        # LSTM outer loop (cells return (h, c) tuples)
-        if self.batch_first:
-            x = x.transpose(0, 1)
-        T, N2, _ = x.shape
-        layer_input = [x[t] for t in range(T)]
-        h_n, c_n = [], []
+        if not (isinstance(dropout, (int, float)) and 0 <= dropout <= 1):
+            raise ValueError('dropout should be a number in range [0, 1]')
+        if proj_size < 0 or (proj_size and mode != 'LSTM'):
+            raise ValueError('proj_size argument is only supported for LSTM, not RNN or GRU')
+        if proj_size and proj_size >= hidden_size:
+            raise ValueError('proj_size has to be smaller than hidden_size')
+        self.mode, self.input_size, self.hidden_size = mode, input_size, hidden_size
+        self.num_layers, self.bias, self.batch_first = int(num_layers), bias, batch_first
+        self.dropout, self.bidirectional, self.proj_size = float(dropout), bidirectional, proj_size
+        dirs = 2 if bidirectional else 1
+        gate = self._CHUNKS[mode] * hidden_size
+        real_h = proj_size if proj_size > 0 else hidden_size
+        k = 1.0 / math.sqrt(hidden_size) if hidden_size > 0 else 0.0
+        dt = _dtype(dtype)
+        names_all = []
         for layer in range(self.num_layers):
-            outputs_fwd = []
-            cell_fwd = self.cells[layer * num_dir]
-            h_fwd, c_fwd = h_list[layer * num_dir], c_list[layer * num_dir]
-            for t in range(T):
-                h_fwd, c_fwd = cell_fwd(layer_input[t], (h_fwd, c_fwd))
-                outputs_fwd.append(h_fwd)
-            if num_dir == 2:
-                outputs_bwd = [None] * T
-                cell_bwd = self.cells[layer * num_dir + 1]
-                h_bwd, c_bwd = h_list[layer * num_dir + 1], c_list[layer * num_dir + 1]
-                for t in reversed(range(T)):
-                    h_bwd, c_bwd = cell_bwd(layer_input[t], (h_bwd, c_bwd))
-                    outputs_bwd[t] = h_bwd
-                h_n.append(h_fwd); h_n.append(h_bwd)
-                c_n.append(c_fwd); c_n.append(c_bwd)
-                layer_input = [_t_cat([f, b], dim=-1) for f, b in zip(outputs_fwd, outputs_bwd)]
-            else:
-                h_n.append(h_fwd); c_n.append(c_fwd)
-                layer_input = outputs_fwd
-            if self.dropout_p > 0 and layer < self.num_layers - 1 and self.training:
-                mask = _rand_mask((N2, layer_input[0].shape[-1]), self.dropout_p)
-                scale = 1.0 / (1.0 - self.dropout_p)
-                layer_input = [t_out * mask * scale for t_out in layer_input]
-        output = _t_stack(layer_input, dim=0)
+            for d in range(dirs):
+                in_sz = input_size if layer == 0 else real_h * dirs
+                sfx = f'_l{layer}' + ('_reverse' if d else '')
+                names = [f'weight_ih{sfx}', f'weight_hh{sfx}']
+                setattr(self, names[0], _uniform((gate, in_sz), k, dt))
+                setattr(self, names[1], _uniform((gate, real_h), k, dt))
+                if bias:
+                    names += [f'bias_ih{sfx}', f'bias_hh{sfx}']
+                    setattr(self, names[2], _uniform((gate,), k, dt))
+                    setattr(self, names[3], _uniform((gate,), k, dt))
+                if proj_size > 0:
+                    names.append(f'weight_hr{sfx}')
+                    setattr(self, names[-1], _uniform((proj_size, hidden_size), k, dt))
+                names_all += names
+        self._flat_weights_names = names_all
+
+    def _upgrade_state_dict(self, prefix, state):
+        """Older checkpoints name the weights cell_<layer>_<direction>.weight_ih; shapes and gate order are the same."""
+        for layer in range(self.num_layers):
+            for d in range(2 if self.bidirectional else 1):
+                for n in ('weight_ih', 'weight_hh', 'bias_ih', 'bias_hh'):
+                    old = f'{prefix}cell_{layer}_{d}.{n}'
+                    if old in state:
+                        state[f'{prefix}{n}_l{layer}' + ('_reverse' if d else '')] = state.pop(old)
+
+    @property
+    def _flat_weights(self):
+        return [getattr(self, n) for n in self._flat_weights_names]
+
+    @property
+    def all_weights(self):
+        dirs = 2 if self.bidirectional else 1
+        per = len(self._flat_weights_names) // (self.num_layers * dirs)
+        w = self._flat_weights
+        return [w[i:i + per] for i in range(0, len(w), per)]
+
+    def flatten_parameters(self):
+        pass
+
+    def reset_parameters(self):
+        from vectorphile.nn import init
+        k = 1.0 / math.sqrt(self.hidden_size) if self.hidden_size > 0 else 0.0
+        for p in self.parameters():
+            init.uniform_(p, -k, k)
+
+    def extra_repr(self):
+        s = f'{self.input_size}, {self.hidden_size}'
+        if self.proj_size:
+            s += f', proj_size={self.proj_size}'
+        if self.num_layers != 1:
+            s += f', num_layers={self.num_layers}'
+        if not self.bias:
+            s += ', bias=False'
         if self.batch_first:
-            output = output.transpose(0, 1)
-        return output, (_t_stack(h_n, dim=0), _t_stack(c_n, dim=0))
+            s += ', batch_first=True'
+        if self.dropout:
+            s += f', dropout={self.dropout}'
+        if self.bidirectional:
+            s += ', bidirectional=True'
+        return s
 
-    def __repr__(self):
-        return (f'LSTM(hidden_size={self.hidden_size}, num_layers={self.num_layers}, '
-                f'bidirectional={self.bidirectional})')
+    def _weights(self, layer, d):
+        sfx = f'_l{layer}' + ('_reverse' if d else '')
+        return tuple(getattr(self, n + sfx, None) for n in ('weight_ih', 'weight_hh', 'bias_ih', 'bias_hh', 'weight_hr'))
 
+    def _run(self, x, lengths, h0, c0):
+        """x: (T, B, F) time-major. lengths: per batch row or None. h0/c0: per (layer, dir) of (B, H)."""
+        vp, F = _vp(), _F()
+        T, B = x.shape[0], x.shape[1]
+        dirs = 2 if self.bidirectional else 1
+        lstm, gru = self.mode == 'LSTM', self.mode == 'GRU'
+        nonlin = 'relu' if self.mode == 'RNN_RELU' else 'tanh'
+        masks = None
+        if lengths is not None and min(lengths) < T:
+            masks = [vp.tensor([[1.0] if L > t else [0.0] for L in lengths], dtype=x.dtype) for t in range(T)]
+        hn, cn = [], []
+        layer_in = x
+        for layer in range(self.num_layers):
+            outs_dir = []
+            for d in range(dirs):
+                w_ih, w_hh, b_ih, b_hh, w_hr = self._weights(layer, d)
+                gi_all = _lin(layer_in.reshape(T * B, layer_in.shape[-1]), w_ih, b_ih).reshape(T, B, w_ih.shape[0])
+                idx = layer * dirs + d
+                h = h0[idx]
+                c = c0[idx] if lstm else None
+                outs = [None] * T
+                for t in (range(T - 1, -1, -1) if d else range(T)):
+                    gi = gi_all[t]
+                    if lstm:
+                        h2, c2 = _lstm_step(gi, h, c, w_hh, b_hh, w_hr)
+                    elif gru:
+                        h2 = _gru_step(gi, h, w_hh, b_hh)
+                    else:
+                        h2 = _rnn_step(gi, h, w_hh, b_hh, nonlin)
+                    if masks is not None:
+                        m = masks[t]
+                        h = h2 * m + h * (1.0 - m)
+                        if lstm:
+                            c = c2 * m + c * (1.0 - m)
+                        outs[t] = h2 * m
+                    else:
+                        h = h2
+                        if lstm:
+                            c = c2
+                        outs[t] = h2
+                hn.append(h)
+                if lstm:
+                    cn.append(c)
+                outs_dir.append(vp.stack(outs, 0))
+            layer_in = outs_dir[0] if dirs == 1 else vp.cat(outs_dir, -1)
+            if self.dropout and self.training and layer < self.num_layers - 1:
+                layer_in = F.dropout(layer_in, self.dropout, True)
+        return layer_in, hn, cn
 
-class GRU(Module):
-    def __init__(self, input_size, hidden_size, num_layers=1, bias=True,
-                 batch_first=False, dropout=0.0, bidirectional=False):
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.num_layers = num_layers
-        self.batch_first = batch_first
-        self.bidirectional = bidirectional
-        self.dropout_p = dropout
-        num_dir = 2 if bidirectional else 1
-        self.cells = []
-        for layer in range(num_layers):
-            for d in range(num_dir):
-                in_sz = input_size if layer == 0 else hidden_size * num_dir
-                cell = GRUCell(in_sz, hidden_size, bias)
-                name = f'cell_{layer}_{d}'
-                setattr(self, name, cell)
-                self.cells.append(cell)
-
-    def forward(self, x: Tensor, hx: Tensor = None):
-        num_dir = 2 if self.bidirectional else 1
-        N = x.shape[0] if self.batch_first else x.shape[1]
-        _xdt = str(getattr(x._data, 'dtype', 'float32'))
-        if hx is None:
-            hx_list = [_zeros_tensor(N, self.hidden_size, dtype=_xdt) for _ in range(self.num_layers * num_dir)]
+    def forward(self, input, hx=None):
+        vp = _vp()
+        packed = isinstance(input, PackedSequence)
+        lstm = self.mode == 'LSTM'
+        if packed:
+            x, lens_t = pad_packed_sequence(input)                       # (T, B, F) in the caller's batch order
+            lengths = _as_list(lens_t)
+            batched = True
         else:
-            hx_list = [hx[i] for i in range(self.num_layers * num_dir)]
-        output, h_n = _rnn_forward(self.cells, x, hx_list, self.num_layers, num_dir,
-                                    self.hidden_size, self.dropout_p, self.training, self.batch_first)
-        return output, _t_stack(h_n, dim=0)
+            batched = input.dim() == 3
+            x = input if batched else input.unsqueeze(1)
+            if batched and self.batch_first:
+                x = x.transpose(0, 1)
+            lengths = None
+        B = x.shape[1]
+        n = self.num_layers * (2 if self.bidirectional else 1)
+        real_h = self.proj_size if self.proj_size > 0 else self.hidden_size
+        if hx is None:
+            h0 = [vp.zeros(B, real_h, dtype=x.dtype) for _ in range(n)]
+            c0 = [vp.zeros(B, self.hidden_size, dtype=x.dtype) for _ in range(n)] if lstm else None
+        else:
+            hh, cc = hx if lstm else (hx, None)
+            if not batched:
+                hh = hh.unsqueeze(1)
+                cc = cc.unsqueeze(1) if cc is not None else None
+            h0 = [hh[i] for i in range(n)]
+            c0 = [cc[i] for i in range(n)] if lstm else None
+        out, hn, cn = self._run(x, lengths, h0, c0)
+        h_n = vp.stack(hn, 0)
+        c_n = vp.stack(cn, 0) if lstm else None
+        if packed:
+            out_p = pack_padded_sequence(out, lengths, enforce_sorted=False)
+            out = PackedSequence(out_p.data, input.batch_sizes, input.sorted_indices, input.unsorted_indices)
+        elif not batched:
+            out, h_n = out.squeeze(1), h_n.squeeze(1)
+            c_n = c_n.squeeze(1) if lstm else None
+        elif self.batch_first:
+            out = out.transpose(0, 1)
+        return (out, (h_n, c_n)) if lstm else (out, h_n)
 
-    def __repr__(self):
-        return (f'GRU(hidden_size={self.hidden_size}, num_layers={self.num_layers}, '
-                f'bidirectional={self.bidirectional})')
+
+class RNN(RNNBase):
+    def __init__(self, input_size, hidden_size, num_layers=1, nonlinearity='tanh', bias=True, batch_first=False, dropout=0.0,
+                 bidirectional=False, device=None, dtype=None):
+        if nonlinearity not in ('tanh', 'relu'):
+            raise ValueError(f"Unknown nonlinearity '{nonlinearity}'. Select from 'tanh' or 'relu'.")
+        super().__init__('RNN_TANH' if nonlinearity == 'tanh' else 'RNN_RELU', input_size, hidden_size, num_layers, bias,
+                         batch_first, dropout, bidirectional, 0, device, dtype)
+        self.nonlinearity = nonlinearity
+
+
+class LSTM(RNNBase):
+    def __init__(self, input_size, hidden_size, num_layers=1, bias=True, batch_first=False, dropout=0.0, bidirectional=False,
+                 proj_size=0, device=None, dtype=None):
+        super().__init__('LSTM', input_size, hidden_size, num_layers, bias, batch_first, dropout, bidirectional, proj_size,
+                         device, dtype)
+
+
+class GRU(RNNBase):
+    def __init__(self, input_size, hidden_size, num_layers=1, bias=True, batch_first=False, dropout=0.0, bidirectional=False,
+                 device=None, dtype=None):
+        super().__init__('GRU', input_size, hidden_size, num_layers, bias, batch_first, dropout, bidirectional, 0, device, dtype)

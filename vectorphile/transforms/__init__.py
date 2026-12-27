@@ -51,6 +51,10 @@ class ToTensor:
     def __call__(self, x) -> Tensor:
         if isinstance(x, Tensor):
             return x
+        if hasattr(x, 'getbands') and hasattr(x, '_ndarray'):            # a vectorphile.PIL image
+            a = x._ndarray()
+            a = a.reshape((1,) + tuple(a.shape)) if a.ndim == 2 else a.transpose((2, 0, 1))
+            return Tensor(a.astype('float32') / 255.0)
         try:
             if isinstance(x, NDArray):
                 nd = x

@@ -20,239 +20,152 @@ Variants implemented
 """
 from __future__ import annotations
 import math as _math
-from typing import Optional, Tuple
-from vectorphile._core.ndarray import (
-    NDArray, zeros as _nd_zeros, ones as _nd_ones, array as _nd_array,
-)
+from typing import Optional
+
+import vectorphile as vp
+import vectorphile.nn as nn
+from vectorphile.nn import functional as F
 from vectorphile.nn.module import Module
 from vectorphile.core.tensor import Tensor
-from vectorphile._vp_helpers import *
-from vectorphile.nn.architectures.attention import (
-    GroupedQueryAttention, scaled_dot_product_attention,
-)
+from vectorphile.nn.architectures.attention import GroupedQueryAttention
 
 
-def _hash(x):
-    x = x ^ (x >> 16)
-    x = (x * 0x45d9f3b) & 0xFFFFFFFF
-    x = x ^ (x >> 16)
-    return x
-
-class _Lin(Module):
-    def __init__(self, i, o, bias=True, zero_init=False):
-        super().__init__()
-        s = _math.sqrt(1.0 / i)
-        self.w = Tensor(_nd_array([[(_hash(i*o+j+100)%2000)/1000.0-1 for j in range(i)] for _ in range(o)], dtype='float32') * (0.0 if zero_init else s), requires_grad=True)
-        self._parameters['w'] = self.w
-        if bias:
-            self.b = Tensor(_nd_zeros(o, dtype='float32'), requires_grad=True)
-            self._parameters['b'] = self.b
-        else:
-            self.b = None
-    def forward(self, x: Tensor) -> Tensor:
-        out = x._data @ self.w._data.transpose()
-        if self.b is not None:
-            out = out + self.b._data
-        return Tensor(out.astype('float32'), device=x.device)
-
-class _LN(Module):
-    def __init__(self, d, eps=1e-6, affine=False):
-        super().__init__()
-        self.eps = eps
-        if affine:
-            self.w = Tensor(_nd_ones(d, dtype='float32'), requires_grad=True)
-            self.b = Tensor(_nd_zeros(d, dtype='float32'), requires_grad=True)
-            self._parameters['w'] = self.w; self._parameters['b'] = self.b
-        else:
-            self.w = None; self.b = None
-    def forward(self, x: Tensor) -> Tensor:
-        d = x._data
-        m = d.mean(axis=-1, keepdims=True)
-        v = d.var(axis=-1, keepdims=True)
-        out = (d - m) / (v + self.eps)**0.5
-        if self.w is not None:
-            out = out * self.w._data + self.b._data
-        return Tensor(out.astype('float32'), device=x.device)
+def _t(x):
+    return x if isinstance(x, Tensor) else vp.tensor(x)
 
 
-# ── Sinusoidal timestep embedding ─────────────────────────────────────────────
+def timestep_sinusoid(t: Tensor, dim: int, max_period: float = 10000.0) -> Tensor:
+    """(B,) timesteps → (B, dim) [cos | sin] features (as in DiT / ADM)."""
+    t = _t(t).float().reshape(-1)
+    half = dim // 2
+    freqs = vp.exp(vp.arange(half).float() * (-_math.log(max_period) / half))
+    args = t[:, None] * freqs[None, :]
+    emb = vp.cat([vp.cos(args), vp.sin(args)], dim=-1)
+    if dim % 2:
+        emb = vp.cat([emb, vp.zeros(emb.shape[0], 1)], dim=-1)
+    return emb
+
+
+def sincos_pos_embed_2d(dim: int, grid: int) -> Tensor:
+    """Fixed 2-D sin/cos position embedding, (grid*grid, dim) — as in MAE / DiT."""
+    def one_d(d, pos):
+        omega = 1.0 / (10000 ** (vp.arange(d // 2).float() / (d / 2.0)))
+        out = pos.reshape(-1)[:, None] * omega[None, :]
+        return vp.cat([vp.sin(out), vp.cos(out)], dim=1)
+    g = vp.arange(grid).float()
+    gh = g[:, None].expand(grid, grid).reshape(-1)   # row index
+    gw = g[None, :].expand(grid, grid).reshape(-1)   # column index
+    return vp.cat([one_d(dim // 2, gw), one_d(dim // 2, gh)], dim=1)
+
 
 class TimestepEmbedding(Module):
-    """Sinusoidal timestep embedding → 2-layer MLP → hidden_size.
+    """Sinusoidal timestep features → Linear → SiLU → Linear.
 
-    t: (B,) integer or float timesteps
-    output: (B, hidden_size)
+    t: (B,) integer or float timesteps → (B, hidden_size)
     """
     def __init__(self, freq_dim: int = 256, hidden_size: int = 512):
         super().__init__()
         self.freq_dim = freq_dim
-        self.mlp1 = _Lin(freq_dim, hidden_size)
-        self.mlp2 = _Lin(hidden_size, hidden_size)
-        self._modules.update({'mlp1': self.mlp1, 'mlp2': self.mlp2})
+        self.mlp1 = nn.Linear(freq_dim, hidden_size)
+        self.mlp2 = nn.Linear(hidden_size, hidden_size)
+        for l in (self.mlp1, self.mlp2):
+            nn.init.normal_(l.weight, std=0.02)
 
     def forward(self, t: Tensor) -> Tensor:
-        d = t._data  # (B,)
-        B = d.shape[0] if d.ndim > 0 else 1
-        half = self.freq_dim // 2
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        # sinusoidal frequencies
-        freqs = [_math.exp(-_math.log(10000.0) * i / (half - 1)) for i in range(half)]
-        emb_buf = _a.array('f', [0.0] * (B * self.freq_dim))
-        for b in range(B):
-            tv = float(d[b]) if d.ndim > 0 else float(d)
-            for i, f in enumerate(freqs):
-                emb_buf[b * self.freq_dim + i]        = _math.sin(tv * f)
-                emb_buf[b * self.freq_dim + half + i] = _math.cos(tv * f)
-        emb = _ND(emb_buf, (B, self.freq_dim), (self.freq_dim, 1), 'float32')
-        x = self.mlp1(Tensor(emb))
-        x = Tensor(x._data / (1.0 + _math_exp(-x._data)))  # SiLU
-        return self.mlp2(x)  # (B, hidden_size)
+        return self.mlp2(F.silu(self.mlp1(timestep_sinusoid(t, self.freq_dim))))
 
 
 class LabelEmbedding(Module):
-    """Class label embedding for conditional DiT."""
+    """Class-label embedding with a learned null class for classifier-free guidance."""
     def __init__(self, num_classes: int, hidden_size: int, dropout_prob: float = 0.1):
         super().__init__()
+        self.num_classes = num_classes
         self.dropout_prob = dropout_prob
-        self.embedding_table = Tensor(
-            _nd_array([[(_hash(i*hidden_size+j)%2000)/1000.0-1
-                        for j in range(hidden_size)] for i in range(num_classes + 1)],
-                      dtype='float32') * _math.sqrt(1.0/hidden_size),
-            requires_grad=True)
-        self._parameters['embedding_table'] = self.embedding_table
+        self.embedding_table = nn.Embedding(num_classes + 1, hidden_size)
+        nn.init.normal_(self.embedding_table.weight, std=0.02)
 
-    def forward(self, labels: Tensor, train: bool = False) -> Tensor:
-        ids = labels._data
-        B = ids.shape[0]
-        d = self.embedding_table._data.shape[-1]
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        buf = _a.array('f', [0.0] * (B * d))
-        for b in range(B):
-            c = int(ids[b])
-            # classifier-free guidance: randomly replace with null class (last row)
-            if train and _math.random() < self.dropout_prob:
-                c = self.embedding_table._data.shape[0] - 1
-            for j in range(d):
-                buf[b * d + j] = float(self.embedding_table._data[c, j])
-        return Tensor(_ND(buf, (B, d), (d, 1), 'float32'))
+    def forward(self, labels: Tensor, train: Optional[bool] = None,
+                force_drop: Optional[Tensor] = None) -> Tensor:
+        ids = _t(labels).long().reshape(-1)
+        train = self.training if train is None else train
+        if force_drop is not None:
+            ids = vp.where(_t(force_drop).bool(), vp.full_like(ids, self.num_classes), ids)
+        elif train and self.dropout_prob > 0:
+            drop = vp.rand(ids.shape[0]) < self.dropout_prob
+            ids = vp.where(drop, vp.full_like(ids, self.num_classes), ids)
+        return self.embedding_table(ids)
 
-
-# ── AdaLN-Zero ────────────────────────────────────────────────────────────────
 
 class AdaLNZero(Module):
-    """Adaptive LayerNorm-Zero block.
+    """SiLU → zero-initialised Linear producing ``n`` modulation vectors.
 
-    Computes 6 modulation params from conditioning vector c:
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
-
-    shift/scale applied to pre-norm; gate (init=0) multiplied after block.
+    c: (B, cond_size) → (B, n, hidden_size). With n=6 the order is
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp.
     """
-    def __init__(self, hidden_size: int, cond_size: int):
+    def __init__(self, hidden_size: int, cond_size: int, n: int = 6):
         super().__init__()
-        self.silu = lambda x: x / (1.0 + _math_exp(-x))
-        self.linear = _Lin(cond_size, 6 * hidden_size, zero_init=True)
-        self._modules['linear'] = self.linear
+        self.n = n
+        self.linear = nn.Linear(cond_size, n * hidden_size)
+        nn.init.zeros_(self.linear.weight); nn.init.zeros_(self.linear.bias)
 
     def forward(self, c: Tensor) -> Tensor:
-        """c: (B, cond_size) → (B, 6, hidden_size)."""
-        h = self.silu(c._data)
-        out = h @ self.linear.w._data.transpose()
-        if self.linear.b is not None:
-            out = out + self.linear.b._data
-        B = out.shape[0]
-        d = out.shape[-1] // 6
-        return Tensor(out.reshape(B, 6, d).astype('float32'), device=c.device)
+        out = self.linear(F.silu(c))
+        return out.reshape(out.shape[0], self.n, -1)
 
 
-# ── DiT Block ─────────────────────────────────────────────────────────────────
+def _modulate(x, shift, scale):
+    return x * (1 + scale[:, None, :]) + shift[:, None, :]
+
 
 class DiTBlock(Module):
-    """Single DiT block with AdaLN-Zero conditioning.
+    """DiT block with adaLN-Zero conditioning.
 
-    Flow:
-        c_params = AdaLNZero(c)      # 6 params: s1,sh1,g1, s2,sh2,g2
-        x = x + g1 * Attn(s1 * LN(x) + sh1)
-        x = x + g2 * MLP(s2 * LN(x) + sh2)
+        x = x + g1 * Attn(LN(x) * (1 + s1) + b1)
+        x = x + g2 * MLP (LN(x) * (1 + s2) + b2)
     """
     def __init__(self, hidden_size: int, num_heads: int, cond_size: int, mlp_ratio: float = 4.0):
         super().__init__()
-        self.ln1 = _LN(hidden_size)
-        self.ln2 = _LN(hidden_size)
+        self.ln1 = nn.LayerNorm(hidden_size, eps=1e-6, elementwise_affine=False)
+        self.ln2 = nn.LayerNorm(hidden_size, eps=1e-6, elementwise_affine=False)
         self.attn = GroupedQueryAttention(hidden_size, num_heads, num_heads, bias=True)
         ffn = int(hidden_size * mlp_ratio)
-        self.mlp1 = _Lin(hidden_size, ffn)
-        self.mlp2 = _Lin(ffn, hidden_size, zero_init=True)
-        self.adaLN = AdaLNZero(hidden_size, cond_size)
-        for k, v in [('ln1', self.ln1), ('ln2', self.ln2), ('attn', self.attn),
-                     ('mlp1', self.mlp1), ('mlp2', self.mlp2), ('adaLN', self.adaLN)]:
-            self._modules[k] = v
+        self.mlp1 = nn.Linear(hidden_size, ffn)
+        self.mlp2 = nn.Linear(ffn, hidden_size)
+        self.adaLN = AdaLNZero(hidden_size, cond_size, 6)
 
     def forward(self, x: Tensor, c: Tensor) -> Tensor:
-        # c: (B, cond_size) → 6 modulation params each (B, hidden_size)
-        params = self.adaLN(c)._data  # (B, 6, D)
-        B, _, D = params.shape
-        s1 = params[:, 0, :][:, None, :]; sh1 = params[:, 1, :][:, None, :]
-        g1 = params[:, 2, :][:, None, :]
-        s2 = params[:, 3, :][:, None, :]; sh2 = params[:, 4, :][:, None, :]
-        g2 = params[:, 5, :][:, None, :]
-
-        # Attention sub-block
-        normed1 = Tensor((1 + s1) * self.ln1(x)._data + sh1)
-        a = self.attn(normed1)
-        x = Tensor(x._data + g1 * a._data)
-
-        # MLP sub-block
-        normed2 = Tensor((1 + s2) * self.ln2(x)._data + sh2)
-        h = self.mlp1(normed2)._data
-        h = h / (1.0 + _math_exp(-h))  # SiLU
-        mlp_out = self.mlp2(Tensor(h))
-        x = Tensor(x._data + g2 * mlp_out._data)
-        return x
+        p = self.adaLN(c)
+        sh1, s1, g1, sh2, s2, g2 = (p[:, i] for i in range(6))
+        x = x + g1[:, None, :] * self.attn(_modulate(self.ln1(x), sh1, s1))
+        h = self.mlp2(F.gelu(self.mlp1(_modulate(self.ln2(x), sh2, s2)), approximate='tanh'))
+        return x + g2[:, None, :] * h
 
 
 class FinalLayer(Module):
-    """Final DiT layer: AdaLN-Zero + linear → patch output."""
+    """adaLN (shift, scale) → zero-initialised Linear → per-patch outputs."""
     def __init__(self, hidden_size: int, patch_size: int, out_channels: int, cond_size: int):
         super().__init__()
-        self.ln = _LN(hidden_size)
-        self.adaLN = AdaLNZero(hidden_size, cond_size)
-        out_dim = patch_size * patch_size * out_channels
-        self.linear = _Lin(hidden_size, out_dim, zero_init=True)
-        for k, v in [('ln', self.ln), ('adaLN', self.adaLN), ('linear', self.linear)]:
-            self._modules[k] = v
+        self.ln = nn.LayerNorm(hidden_size, eps=1e-6, elementwise_affine=False)
+        self.adaLN = AdaLNZero(hidden_size, cond_size, 2)
+        self.linear = nn.Linear(hidden_size, patch_size * patch_size * out_channels)
+        nn.init.zeros_(self.linear.weight); nn.init.zeros_(self.linear.bias)
+
     def forward(self, x: Tensor, c: Tensor) -> Tensor:
-        params = self.adaLN(c)._data
-        s1 = params[:, 0, :][:, None, :]; sh1 = params[:, 1, :][:, None, :]
-        normed = Tensor((1 + s1) * self.ln(x)._data + sh1)
-        return self.linear(normed)
+        p = self.adaLN(c)
+        return self.linear(_modulate(self.ln(x), p[:, 0], p[:, 1]))
 
-
-# ── DiT ───────────────────────────────────────────────────────────────────────
 
 class DiT(Module):
-    """Diffusion Transformer (Peebles & Xie 2022, Stability AI / Meta).
+    """Diffusion Transformer (Peebles & Xie 2022).
 
-    Takes a noisy latent image + timestep + class label and predicts noise.
-    Can also predict (noise, log_variance) for learned variance (learn_sigma=True).
-
-    Args:
-        input_size   : spatial size of the latent (default 32 → 256px with VAE-8×)
-        patch_size   : patch size for patchification (2 or 4)
-        in_channels  : latent channels (SD: 4)
-        hidden_size  : transformer hidden dimension
-        depth        : number of DiT blocks
-        num_heads    : attention heads
-        mlp_ratio    : FFN expansion ratio (default 4.0)
-        num_classes  : conditioning classes (1000 for ImageNet)
-        learn_sigma  : predict both noise and log variance (doubles out_channels)
+    Takes a noisy latent + timestep + class label and predicts noise
+    (or noise and log-variance when ``learn_sigma=True``).
 
     Configurations::
-        DiT.from_config('XL/2')   # 675M params, patch=2, d=1152, 28 layers
-        DiT.from_config('L/4')    # 458M params, patch=4, d=1024, 24 layers
-        DiT.from_config('B/4')    # 130M params, patch=4, d=768,  12 layers
-        DiT.from_config('S/2')    # 33M  params, patch=2, d=384,  12 layers
+        DiT.from_config('XL/2')   # 675M params
+        DiT.from_config('L/4')    # 458M
+        DiT.from_config('B/4')    # 130M
+        DiT.from_config('S/2')    # 33M
     """
 
     CONFIGS = {
@@ -268,118 +181,64 @@ class DiT(Module):
 
     def __init__(self, input_size=32, patch_size=2, in_channels=4,
                  hidden_size=1152, depth=28, num_heads=16, mlp_ratio=4.0,
-                 num_classes=1000, learn_sigma=True):
+                 num_classes=1000, learn_sigma=True, class_dropout_prob=0.1):
         super().__init__()
-        self.patch_size   = patch_size
-        self.in_channels  = in_channels
+        self.patch_size = patch_size
+        self.in_channels = in_channels
         self.out_channels = in_channels * 2 if learn_sigma else in_channels
-        self.num_patches  = (input_size // patch_size) ** 2
-        cond_size         = hidden_size
-
-        # Patch embedding
-        patch_dim = in_channels * patch_size * patch_size
-        self.x_embedder  = _Lin(patch_dim, hidden_size, bias=True)
-        self.t_embedder  = TimestepEmbedding(freq_dim=256, hidden_size=hidden_size)
-        self.y_embedder  = LabelEmbedding(num_classes, hidden_size)
-
-        # Fixed sinusoidal position embedding
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        pos_buf = _a.array('f', [0.0] * (self.num_patches * hidden_size))
-        half = hidden_size // 2
-        for i in range(self.num_patches):
-            for j in range(half):
-                freq = _math.exp(-_math.log(10000.0) * j / max(half - 1, 1))
-                pos_buf[i * hidden_size + j]        = _math.sin(i * freq)
-                pos_buf[i * hidden_size + half + j] = _math.cos(i * freq)
-        self.pos_embed = _ND(pos_buf, (1, self.num_patches, hidden_size),
-                             (self.num_patches * hidden_size, hidden_size, 1), 'float32')
-
-        self.blocks = [DiTBlock(hidden_size, num_heads, cond_size, mlp_ratio)
-                       for _ in range(depth)]
-        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels, cond_size)
-
-        self._modules['x_embedder']   = self.x_embedder
-        self._modules['t_embedder']   = self.t_embedder
-        self._modules['y_embedder']   = self.y_embedder
-        self._modules['final_layer']  = self.final_layer
-        for i, b in enumerate(self.blocks):
-            self._modules[f'block_{i}'] = b
+        self.grid = input_size // patch_size
+        self.num_patches = self.grid ** 2
+        self.x_embedder = nn.Linear(in_channels * patch_size * patch_size, hidden_size)
+        self.t_embedder = TimestepEmbedding(freq_dim=256, hidden_size=hidden_size)
+        self.y_embedder = LabelEmbedding(num_classes, hidden_size, class_dropout_prob)
+        self.register_buffer('pos_embed', sincos_pos_embed_2d(hidden_size, self.grid)[None])
+        self.blocks = nn.ModuleList([DiTBlock(hidden_size, num_heads, hidden_size, mlp_ratio)
+                                     for _ in range(depth)])
+        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels, hidden_size)
 
     @classmethod
     def from_config(cls, name: str, **kwargs) -> 'DiT':
         cfg = cls.CONFIGS[name.upper().replace(' ', '/')]
         return cls(**{**cfg, **kwargs})
 
-    def _patchify(self, x: NDArray) -> NDArray:
-        """(B, C, H, W) → (B, num_patches, C*p*p)."""
+    def _patchify(self, x: Tensor) -> Tensor:
+        """(B, C, H, W) → (B, N, C*p*p), channel-major within a patch."""
         B, C, H, W = x.shape
         p = self.patch_size
-        H_p, W_p = H // p, W // p
-        patch_dim = C * p * p
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        buf = _a.array('f', [0.0] * (B * H_p * W_p * patch_dim))
-        for b in range(B):
-            for hi in range(H_p):
-                for wi in range(W_p):
-                    idx = hi * W_p + wi
-                    offset = (b * H_p * W_p + idx) * patch_dim
-                    for c in range(C):
-                        for ph in range(p):
-                            for pw in range(p):
-                                buf[offset + c*p*p + ph*p + pw] = \
-                                    float(x[b, c, hi*p+ph, wi*p+pw])
-        return _ND(buf, (B, H_p*W_p, patch_dim), (H_p*W_p*patch_dim, patch_dim, 1), 'float32')
+        x = _t(x).reshape(B, C, H // p, p, W // p, p).permute(0, 2, 4, 1, 3, 5)
+        return x.reshape(B, (H // p) * (W // p), C * p * p)
 
-    def _unpatchify(self, x: NDArray, H: int, W: int) -> NDArray:
-        """(B, num_patches, out_channels*p*p) → (B, out_channels, H, W)."""
-        B, N, Cpp2 = x.shape
+    def _unpatchify(self, x: Tensor, H: int, W: int) -> Tensor:
+        """(B, N, C*p*p) → (B, C, H, W)."""
+        B = x.shape[0]
         p = self.patch_size
-        C = Cpp2 // (p * p)
-        H_p, W_p = H // p, W // p
-        import array as _a
-        from vectorphile._core.ndarray import NDArray as _ND
-        buf = _a.array('f', [0.0] * (B * C * H * W))
-        for b in range(B):
-            for hi in range(H_p):
-                for wi in range(W_p):
-                    idx = hi * W_p + wi
-                    for c in range(C):
-                        for ph in range(p):
-                            for pw in range(p):
-                                val = float(x[b, idx, c*p*p + ph*p + pw])
-                                buf[((b * C + c) * H + hi*p+ph) * W + wi*p+pw] = val
-        return _ND(buf, (B, C, H, W), (C*H*W, H*W, W, 1), 'float32')
+        C = x.shape[-1] // (p * p)
+        x = x.reshape(B, H // p, W // p, C, p, p).permute(0, 3, 1, 4, 2, 5)
+        return x.reshape(B, C, H, W)
 
-    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
-        """
-        Args:
-            x : (B, C, H, W)  noisy latent
-            t : (B,)           diffusion timestep
-            y : (B,)           class label (int)
-        Returns:
-            out : (B, out_channels, H, W) predicted noise (or noise + log_var)
-        """
-        d_in = x._data
-        B, C, H, W = d_in.shape
-
-        # 1. Patchify + embed
-        patches = self._patchify(d_in)       # (B, N, patch_dim)
-        xe = self.x_embedder(Tensor(patches)) # (B, N, hidden)
-        xe = Tensor(xe._data + self.pos_embed)
-
-        # 2. Conditioning
-        te = self.t_embedder(t)   # (B, hidden)
-        ye = self.y_embedder(y)   # (B, hidden)
-        c  = Tensor(te._data + ye._data)   # (B, hidden)
-
-        # 3. Transformer blocks
+    def forward(self, x: Tensor, t: Tensor, y: Tensor, force_drop: Optional[Tensor] = None) -> Tensor:
+        x = _t(x)
+        B, C, H, W = x.shape
+        h = self.x_embedder(self._patchify(x))
+        if h.shape[1] == self.num_patches:
+            h = h + self.pos_embed
+        else:
+            h = h + sincos_pos_embed_2d(h.shape[-1], H // self.patch_size)[None]
+        c = self.t_embedder(t) + self.y_embedder(y, force_drop=force_drop)
         for block in self.blocks:
-            xe = block(xe, c)
+            h = block(h, c)
+        return self._unpatchify(self.final_layer(h, c), H, W)
 
-        # 4. Final layer → (B, N, out_channels*p*p)
-        out_patches = self.final_layer(xe, c)
-        # 5. Unpatchify
-        out_nd = self._unpatchify(out_patches._data, H, W)
-        return Tensor(out_nd, device=x.device)
+    def forward_with_cfg(self, x: Tensor, t: Tensor, y: Tensor, cfg_scale: float) -> Tensor:
+        """Classifier-free guidance: eps = eps_uncond + s * (eps_cond - eps_uncond)."""
+        x = _t(x); B = x.shape[0]
+        out = self.forward(vp.cat([x, x]), vp.cat([_t(t), _t(t)]), vp.cat([_t(y), _t(y)]),
+                           force_drop=vp.cat([vp.zeros(B), vp.ones(B)]))
+        eps, rest = out[:, :self.in_channels], out[:, self.in_channels:]
+        cond, uncond = eps[:B], eps[B:]
+        guided = uncond + cfg_scale * (cond - uncond)
+        return vp.cat([guided, rest[:B]], dim=1) if rest.shape[1] else guided
+
+
+__all__ = ['TimestepEmbedding', 'LabelEmbedding', 'AdaLNZero', 'DiTBlock', 'FinalLayer', 'DiT',
+           'timestep_sinusoid', 'sincos_pos_embed_2d']

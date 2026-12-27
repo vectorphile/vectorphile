@@ -178,6 +178,8 @@ def load_model(model, filename, strict=True, device='cpu'):
     """Load filename into model. Returns (missing, unexpected) key lists; strict=True raises if either is non-empty
     (shared weights stored once are not counted as missing)."""
     state = load_file(filename, device)
+    if hasattr(model, '_upgraded_state_dict'):
+        state = model._upgraded_state_dict(state)
     own = model.state_dict()
     missing = [k for k in own if k not in state]
     if missing:   # a tied weight is saved under one name; find it by identity

@@ -21,12 +21,12 @@ class ImageClassification:
         if one: x = x.unsqueeze(0)
         is_int = 'int' in str(x.dtype)
         x = x.float()
-        if is_int: x = x / 255.0
         H, W = x.shape[-2:]; r = self.resize_size[0]
         nh, nw = (r, max(1, int(r * W / H))) if H <= W else (max(1, int(r * H / W)), r)
         mode = 'bicubic' if self.interpolation == 'bicubic' else 'bilinear' if self.interpolation == 'bilinear' else 'nearest'
         x = F.interpolate(x, size=(nh, nw), mode=mode, align_corners=False if mode != 'nearest' else None, antialias=self.antialias) if mode != 'nearest' \
             else F.interpolate(x, size=(nh, nw), mode='nearest')
+        if is_int: x = x.round().clamp(0, 255) / 255.0                  # torchvision resizes uint8 images in uint8
         c = self.crop_size[0]; top, left = int(round((nh - c) / 2.0)), int(round((nw - c) / 2.0))
         x = x[..., top:top + c, left:left + c]
         m = vp.tensor(self.mean).view(1, -1, 1, 1); s = vp.tensor(self.std).view(1, -1, 1, 1)

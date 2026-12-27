@@ -9,6 +9,11 @@ from vectorphile.core.engine import enable_grad, no_grad
 from vectorphile.core.tensor import Tensor
 
 
+class State(dict):
+    """The state of an optimizer. A parameter without an entry gets an empty one when it is asked for with [], as optimizers written for PyTorch expect."""
+    def __missing__(self, p): s = self[p] = {}; return s
+
+
 class Optimizer:
     """Changes parameters by their gradients.
 
@@ -21,7 +26,7 @@ class Optimizer:
 
     def __init__(self, params, defaults: dict):
         if isinstance(params, Tensor): raise TypeError("the parameters must be a list of tensors or of groups, not one tensor")
-        self.defaults, self.param_groups, self.state = dict(defaults), [], {}
+        self.defaults, self.param_groups, self.state = dict(defaults), [], State()
         params = list(params.values() if isinstance(params, dict) else params)
         for g in params if params and isinstance(params[0], dict) else [{'params': params}]: self.add_param_group(g)
 
@@ -64,8 +69,8 @@ class Optimizer:
 
     def _step(self, p, o):
         s = self.state.get(p)
-        if s is None: s = self.state[p] = {'step': 0}
-        s['step'] += 1
+        if s is None: s = self.state[p] = {}
+        s['step'] = s.get('step', 0) + 1
         g = p.grad._data; _C.own(p); x = p._data                 # a graph that still needs the old values keeps them
         if type(x) is NDArray:
             t = calc(x)
@@ -89,7 +94,7 @@ class Optimizer:
         if [len(g['params']) for g in groups] != [len(g['params']) for g in self.param_groups]: raise ValueError("the saved groups of parameters have other sizes")
         ps = [p for g in self.param_groups for p in g['params']]; at = [i for g in groups for i in g['params']]
         for g, new in zip(self.param_groups, groups): g.update({k: v for k, v in new.items() if k != 'params'})
-        self.state = {}
+        self.state = State()
         for p, i in zip(ps, at):
             s = d['state'].get(i, d['state'].get(str(i)))
             if s is not None: self.state[p] = {k: _state_value(v, p) for k, v in s.items()}

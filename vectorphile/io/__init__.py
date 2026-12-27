@@ -5,113 +5,48 @@ import json
 import pickle
 from pathlib import Path
 
-# ── MAT files (scipy.io) ──────────────────────────────────────────────────────
-try:
-    from scipy.io import loadmat as _loadmat, savemat as _savemat
-    def loadmat(file_name, mdict=None, appendmat=True, **kwargs):
-        return _loadmat(file_name, mdict=mdict, appendmat=appendmat, **kwargs)
-    def savemat(file_name, mdict, appendmat=True, format='5', long_field_names=False, do_compression=False, oned_as='row'):
-        return _savemat(file_name, mdict, appendmat=appendmat, format=format,
-                        long_field_names=long_field_names, do_compression=do_compression, oned_as=oned_as)
-except ImportError:
-    def loadmat(*args, **kwargs): raise ImportError("scipy required for loadmat")
-    def savemat(*args, **kwargs): raise ImportError("scipy required for savemat")
+# ── MAT files (MATLAB 5, as scipy.io) ─────────────────────────────────────────
+from vectorphile.io.matlab import loadmat, savemat  # noqa: E402
 
-# ── WAV files ─────────────────────────────────────────────────────────────────
-try:
-    from scipy.io import wavfile as _wavfile
-    def wavfile_read(filename):
-        return _wavfile.read(filename)
-    def wavfile_write(filename, rate, data):
-        _wavfile.write(filename, rate, data)
-except ImportError:
-    def _wav_read_pure(filename):
-        """Pure Python PCM WAV reader (16-bit or 8-bit, mono or stereo)."""
-        import wave, array as _arr
-        with wave.open(str(filename), 'rb') as wf:
-            rate = wf.getframerate()
-            n_ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            n_frames = wf.getnframes()
-            raw = wf.readframes(n_frames)
-        fmt = {1: 'b', 2: 'h', 4: 'l'}.get(sw, 'h')
-        samples = _arr.array(fmt, raw)
-        samples = list(samples)
-        if n_ch > 1:
-            channels = [samples[i::n_ch] for i in range(n_ch)]
-            return rate, [list(ch) for ch in channels]
-        return rate, samples
+# ── WAV and Matrix Market files (as scipy.io) ────────────────────────────────
+from vectorphile.io.wav import read as wavfile_read, write as wavfile_write  # noqa: E402
+from vectorphile.io.mmio import mminfo, mmread, mmwrite  # noqa: E402
 
-    def _wav_write_pure(filename, rate, data):
-        """Pure Python PCM WAV writer (16-bit)."""
-        import wave, array as _arr
-        if isinstance(data[0], (list, tuple)):
-            n_ch = len(data)
-            n_frames = len(data[0])
-            interleaved = []
-            for i in range(n_frames):
-                for ch in data:
-                    interleaved.append(int(max(-32768, min(32767, ch[i]))))
-        else:
-            n_ch = 1
-            n_frames = len(data)
-            interleaved = [int(max(-32768, min(32767, v))) for v in data]
-        samples = _arr.array('h', interleaved)
-        with wave.open(str(filename), 'wb') as wf:
-            wf.setnchannels(n_ch)
-            wf.setsampwidth(2)
-            wf.setframerate(int(rate))
-            wf.writeframes(samples.tobytes())
-
-    def wavfile_read(filename): return _wav_read_pure(filename)
-    def wavfile_write(filename, rate, data): return _wav_write_pure(filename, rate, data)
-
-# ── Matrix Market format ──────────────────────────────────────────────────────
-try:
-    from scipy.io import mmread as _mmread, mmwrite as _mmwrite, mminfo as _mminfo
-    mmread = _mmread
-    mmwrite = _mmwrite
-    mminfo = _mminfo
-except ImportError:
-    def mmread(*a, **k): raise ImportError("scipy required for mmread")
-    def mmwrite(*a, **k): raise ImportError("scipy required for mmwrite")
-    def mminfo(*a, **k): raise ImportError("scipy required for mminfo")
 
 # ── Parquet / Arrow ──────────────────────────────────────────────────────────
-try:
-    import pyarrow as _pa
-    import pyarrow.parquet as _pq
-    import pyarrow.feather as _feather
+def read_parquet(source, columns=None, use_threads=True):
+    """{column: list of values}"""
+    from vectorphile.io.parquet import read_parquet_columns
+    return {k: v.tolist() if hasattr(v, 'tolist') else list(v) for k, v in read_parquet_columns(source, columns)[0].items()}
 
-    def read_parquet(source, columns=None, use_threads=True, **kwargs):
-        table = _pq.read_table(source, columns=columns, use_threads=use_threads, **kwargs)
-        return table.to_pydict()
 
-    def write_parquet(table_dict, where, compression='snappy', **kwargs):
-        arrays = {k: _pa.array(v) for k, v in table_dict.items()}
-        table = _pa.table(arrays)
-        _pq.write_table(table, where, compression=compression, **kwargs)
+def write_parquet(table_dict, where, compression='zstd', **kwargs):
+    from vectorphile.io.parquet import write_parquet_columns
+    write_parquet_columns(where, table_dict, compression=compression, **kwargs)
 
-    def read_feather(source, columns=None, use_threads=True, **kwargs):
-        table = _feather.read_table(source, columns=columns, use_threads=use_threads, **kwargs)
-        return table.to_pydict()
 
-    def write_feather(table_dict, dest, compression='lz4', **kwargs):
-        arrays = {k: _pa.array(v) for k, v in table_dict.items()}
-        table = _pa.table(arrays)
-        _feather.write_feather(table, dest, compression=compression, **kwargs)
+def _feather():
+    try:
+        import pyarrow.feather as f
+    except ImportError:
+        raise ImportError('Feather files need pyarrow; vectorphile reads and writes Parquet without it') from None
+    return f
 
-    def read_csv_arrow(input_file, **kwargs):
-        from pyarrow import csv as _csv
-        table = _csv.read_csv(input_file, **kwargs)
-        return table.to_pydict()
 
-except ImportError:
-    def read_parquet(*a, **k): raise ImportError("pyarrow required for parquet I/O. pip install pyarrow")
-    def write_parquet(*a, **k): raise ImportError("pyarrow required for parquet I/O. pip install pyarrow")
-    def read_feather(*a, **k): raise ImportError("pyarrow required for feather I/O. pip install pyarrow")
-    def write_feather(*a, **k): raise ImportError("pyarrow required for feather I/O. pip install pyarrow")
-    def read_csv_arrow(*a, **k): raise ImportError("pyarrow required. pip install pyarrow")
+def read_feather(source, columns=None, use_threads=True, **kwargs):
+    return _feather().read_table(source, columns=columns, use_threads=use_threads, **kwargs).to_pydict()
+
+
+def write_feather(table_dict, dest, compression='lz4', **kwargs):
+    f = _feather()
+    import pyarrow as pa
+    f.write_feather(pa.table({k: pa.array(v) for k, v in table_dict.items()}), dest, compression=compression, **kwargs)
+
+
+def read_csv_arrow(input_file, **kwargs):
+    from pyarrow import csv
+    return csv.read_csv(input_file, **kwargs).to_pydict()
+
 
 # ── HDF5 ─────────────────────────────────────────────────────────────────────
 try:

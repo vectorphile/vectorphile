@@ -194,6 +194,25 @@ def load(
     # 3. Read config and derive vectorphile model kwargs
     hf_cfg = load_hf_config(model_dir)
 
+    # Model types that vectorphile.transformers implements exactly (verified against HF)
+    # load through it: same classes, same state_dict names, tokenizer-compatible.
+    from vectorphile.transformers.auto import _REGISTRY as _TF
+    mt = hf_cfg.get('model_type')
+    if mt in _TF and entry.get('model_class') not in ('T5', 'ViT'):
+        import vectorphile.transformers as _T
+        tasks = _TF[mt][2]
+        archs = ' '.join(hf_cfg.get('architectures') or [])
+        if 'causal' in tasks:
+            cls = _T.AutoModelForCausalLM
+        elif 'mlm' in tasks and ('MaskedLM' in archs or 'ForPreTraining' in archs or not archs):
+            cls = _T.AutoModelForMaskedLM
+        elif 'seqcls' in tasks and 'SequenceClassification' in archs:
+            cls = _T.AutoModelForSequenceClassification
+        else:
+            cls = _T.AutoModel
+        print(f'[pretrained] Loading {model_name} as vectorphile.transformers.{cls.__name__} ({mt})')
+        return cls.from_pretrained(str(model_dir)).eval()
+
     # Infer model class from config if not in registry
     if model_class is None:
         arch = hf_cfg.get('architectures', [''])[0].lower()
@@ -201,7 +220,7 @@ def load(
             model_class = 'GPT2'
         elif 'bert' in arch or 'roberta' in arch:
             model_class = 'BERT'
-        elif 't5' in arch:
+        elif 't5' in arch or hf_cfg.get('model_type') == 't5':
             model_class = 'T5'
         elif 'llama' in arch:
             model_class = 'LLaMA'

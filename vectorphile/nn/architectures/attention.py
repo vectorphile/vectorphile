@@ -1,55 +1,76 @@
-"""Advanced attention mechanisms — RoPE, ALiBi, GQA, MQA, sliding-window, causal."""
+"""Attention building blocks: rotary and ALiBi positions, grouped-query, multi-query, sliding-window,
+cross, linear and differential attention.
+
+Everything is computed with vectorphile tensor operations, so gradients reach every weight.
+Masks passed to these classes follow the convention of this module: a value of 1 (or True) marks a
+position that must NOT be attended to. (F.scaled_dot_product_attention uses the opposite convention
+for boolean masks: True = attend.)
+"""
 from __future__ import annotations
+
 import math as _math
-import random as _random
 from typing import Optional, Tuple
-from vectorphile.nn.module import Module
+
+import vectorphile as vp
+import vectorphile.nn as nn
+import vectorphile.nn.functional as F
 from vectorphile.core.tensor import Tensor
-from vectorphile._core.ndarray import array as _nd_arr, NDArray
-import vectorphile.backend as _backend
+from vectorphile.nn.module import Module
 
 try:
-    from vectorphile._core import _vp_core as _CE_attn
-    _vp_rope_fn = getattr(_CE_attn, 'vp_rope', None)
-except Exception:
-    _vp_rope_fn = None
+    from vectorphile._core.ndarray import NDArray
+except Exception:                                    # pragma: no cover
+    NDArray = type(None)
+
+__all__ = [
+    'rotate_half', 'apply_rotary_pos_emb', 'RotaryEmbedding', 'ALiBiPositionBias',
+    'scaled_dot_product_attention', 'causal_mask', 'sliding_window_mask',
+    'GroupedQueryAttention', 'MultiQueryAttention', 'SlidingWindowAttention',
+    'CrossAttention', 'LinearAttention', 'DifferentialAttention',
+]
 
 
-def _nd_randn(shape, scale=1.0):
-    n = 1
-    for s in shape: n *= s
-    flat = [_math.sqrt(-2*_math.log(max(_random.random(),1e-10)))*_math.cos(2*_math.pi*_random.random())*scale
-            for _ in range(n)]
-    return _nd_arr(flat, dtype='float32').reshape(shape)
+def _t(x):
+    """Tensor view of x (a Tensor, an NDArray or anything vp.tensor accepts)."""
+    if isinstance(x, Tensor):
+        return x
+    if isinstance(x, NDArray):
+        return Tensor(x)
+    return vp.tensor(x)
 
 
-# ── Positional Encoding helpers ───────────────────────────────────────────────
-
-def rotate_half(x: NDArray) -> NDArray:
-    """Rotate last dim by swapping and negating halves (RoPE helper)."""
-    sh = x.shape
-    half = sh[-1] // 2
-    flat = x.to_flat_list()
-    n_rows = 1
-    for s in sh[:-1]: n_rows *= s
-    d = sh[-1]
-    result = []
-    for r in range(n_rows):
-        row = flat[r*d:(r+1)*d]
-        result.extend([-v for v in row[half:]] + row[:half])
-    return _nd_arr(result, dtype='float32').reshape(sh)
+def _blocked(mask) -> Optional[Tensor]:
+    """Boolean tensor, True where attention is NOT allowed, from a mask in this module's convention."""
+    if mask is None:
+        return None
+    m = _t(mask)
+    if str(m.dtype) == 'bool':
+        return m
+    return m > 0.5
 
 
-def apply_rotary_pos_emb(q: NDArray, k: NDArray,
-                          cos: NDArray, sin: NDArray) -> Tuple[NDArray, NDArray]:
-    """Apply RoPE to query and key tensors."""
-    q_rot = q * cos + rotate_half(q) * sin
-    k_rot = k * cos + rotate_half(k) * sin
-    return q_rot, k_rot
+# ── Rotary position embedding ─────────────────────────────────────────────────
+
+def rotate_half(x):
+    """Rotate the last dimension by swapping its halves and negating the second: [-x2, x1]."""
+    nd = not isinstance(x, Tensor)
+    t = _t(x)
+    h = t.shape[-1] // 2
+    out = vp.cat([-t[..., h:], t[..., :h]], dim=-1)
+    return out._data if nd else out
+
+
+def apply_rotary_pos_emb(q, k, cos, sin):
+    """Apply RoPE to queries and keys (cos and sin broadcast against them)."""
+    nd = not isinstance(q, Tensor)
+    q, k, cos, sin = _t(q), _t(k), _t(cos), _t(sin)
+    qr = q * cos + rotate_half(q) * sin
+    kr = k * cos + rotate_half(k) * sin
+    return (qr._data, kr._data) if nd else (qr, kr)
 
 
 class RotaryEmbedding(Module):
-    """Rotary Position Embedding (RoPE) — Su et al. 2021."""
+    """Rotary Position Embedding (RoPE) — Su et al. 2021. Halves layout, as in LLaMA / Hugging Face."""
 
     def __init__(self, dim: int, max_seq_len: int = 8192, base: int = 10000):
         super().__init__()
@@ -57,51 +78,25 @@ class RotaryEmbedding(Module):
         self.max_seq_len = max_seq_len
         self.base = base
         self._inv_freq = [1.0 / (base ** (i / dim)) for i in range(0, dim, 2)]
-        self._build_cache(max_seq_len)
+        self._build_cache(min(max_seq_len, 4096))
 
     def _build_cache(self, seq_len: int) -> None:
-        half = len(self._inv_freq)
-        # freqs[t, i] = t * inv_freq[i]
-        freqs = [[t * self._inv_freq[i] for i in range(half)] for t in range(seq_len)]
-        # emb = concat(freqs, freqs) → (seq, dim)
-        emb = [freqs[t] + freqs[t] for t in range(seq_len)]
-        cos_flat = [_math.cos(v) for row in emb for v in row]
-        sin_flat = [_math.sin(v) for row in emb for v in row]
-        d = self.dim
-        # shape (1, 1, seq, dim)
-        self._cos = _nd_arr(cos_flat, dtype='float32').reshape((1, 1, seq_len, d))
-        self._sin = _nd_arr(sin_flat, dtype='float32').reshape((1, 1, seq_len, d))
+        inv = vp.tensor(self._inv_freq, dtype='float32')
+        freqs = vp.arange(seq_len).float().unsqueeze(1) * inv.unsqueeze(0)
+        emb = vp.cat([freqs, freqs], dim=-1)
+        self._cos = emb.cos().reshape(1, 1, seq_len, self.dim).detach()
+        self._sin = emb.sin().reshape(1, 1, seq_len, self.dim).detach()
+        self._cached = seq_len
 
-    def forward(self, q: Tensor, k: Tensor, seq_offset: int = 0) -> Tuple[Tensor, Tensor]:
-        seq_len = q._data.shape[-2] + seq_offset
-        if seq_len > self.max_seq_len:
-            self._build_cache(seq_len)
-            self.max_seq_len = seq_len
-        # Slice along axis 2: [seq_offset : seq_offset + T]
-        T = q._data.shape[-2]
-        d = self.dim
-        cos_flat = self._cos.to_flat_list()
-        sin_flat = self._sin.to_flat_list()
-        # _cos shape (1,1,max_seq,d); take [seq_offset:seq_offset+T]
-        cos_slice = cos_flat[seq_offset*d:(seq_offset+T)*d]
-        sin_slice = sin_flat[seq_offset*d:(seq_offset+T)*d]
-        cos = _nd_arr(cos_slice, dtype='float32').reshape((1, 1, T, d))
-        sin = _nd_arr(sin_slice, dtype='float32').reshape((1, 1, T, d))
-        # Triton fused RoPE fast path (inference only, no grad)
-        if not q.requires_grad and not k.requires_grad:
-            try:
-                from vectorphile.cuda.triton_kernels import fused_rope as _fr
-                q_nd = _nd_arr(list(q._data.to_flat_list() if hasattr(q._data, 'to_flat_list') else q._data),
-                               dtype='float32').reshape(q._data.shape)
-                k_nd = _nd_arr(list(k._data.to_flat_list() if hasattr(k._data, 'to_flat_list') else k._data),
-                               dtype='float32').reshape(k._data.shape)
-                q_rope = _fr(q_nd, cos, sin)
-                k_rope = _fr(k_nd, cos, sin)
-                return Tensor(q_rope), Tensor(k_rope)
-            except Exception:
-                pass
-        q_rot, k_rot = apply_rotary_pos_emb(q._data, k._data, cos, sin)
-        return Tensor(q_rot), Tensor(k_rot)
+    def cos_sin(self, T: int, seq_offset: int = 0):
+        if T + seq_offset > self._cached:
+            self._build_cache(max(T + seq_offset, 2 * self._cached))
+            self.max_seq_len = max(self.max_seq_len, self._cached)
+        return self._cos[:, :, seq_offset:seq_offset + T], self._sin[:, :, seq_offset:seq_offset + T]
+
+    def forward(self, q, k, seq_offset: int = 0):
+        cos, sin = self.cos_sin(_t(q).shape[-2], seq_offset)
+        return apply_rotary_pos_emb(_t(q), _t(k), cos, sin)
 
 
 class ALiBiPositionBias(Module):
@@ -110,440 +105,296 @@ class ALiBiPositionBias(Module):
     def __init__(self, num_heads: int):
         super().__init__()
         self.num_heads = num_heads
-        self._slopes = [2.0 ** (-8.0 * (i+1) / num_heads) for i in range(num_heads)]
+        self._slopes = [2.0 ** (-8.0 * (i + 1) / num_heads) for i in range(num_heads)]
 
     def get_bias(self, seq_len: int):
-        """Return (num_heads, seq_len, seq_len) bias as NDArray."""
-        result = []
-        for h in range(self.num_heads):
-            for i in range(seq_len):
-                for j in range(seq_len):
-                    result.append(-self._slopes[h] * abs(i - j))
-        return _nd_arr(result, dtype='float32').reshape((self.num_heads, seq_len, seq_len))
+        """(num_heads, seq_len, seq_len) additive bias: -slope_h * |i - j|."""
+        pos = vp.arange(seq_len).float()
+        dist = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs()
+        slopes = vp.tensor(self._slopes, dtype='float32').reshape(self.num_heads, 1, 1)
+        return (-slopes * dist.unsqueeze(0))._data
+
+    def forward(self, seq_len: int) -> Tensor:
+        return Tensor(self.get_bias(seq_len))
 
 
-# ── Core attention functions ──────────────────────────────────────────────────
+# ── Core attention function and masks ─────────────────────────────────────────
 
-def scaled_dot_product_attention(q, k, v, mask=None, dropout_p: float = 0.0,
-                                  training: bool = False):
-    """Scaled dot-product attention — Triton Flash Attention v2 fast path, then backend."""
-    # Flash Attention v2: use when no mask, no dropout, ndim==4 (B,H,N,D)
-    if mask is None and dropout_p == 0.0 and not training:
-        try:
-            qsh = q.shape if hasattr(q, 'shape') else None
-            if qsh and len(qsh) == 4:
-                from vectorphile.cuda.triton_kernels import flash_attention_v2 as _fa2
-                out_nd = _fa2(q, k, v)
-                # Return (out_nd, None) to match (output, weights) contract
-                return out_nd, None
-        except Exception:
-            pass
-    return _backend.attention(q, k, v, mask=mask, dropout_p=dropout_p, training=training)
+def _attend(q: Tensor, k: Tensor, v: Tensor, blocked=None, bias=None, dropout_p: float = 0.0,
+            training: bool = False, scale: Optional[float] = None, causal: bool = False,
+            need_weights: bool = False):
+    """Attention over (..., T, D) queries and (..., S, D) keys/values.
 
-
-def _softmax_nd(x: NDArray, axis: int = -1) -> NDArray:
-    flat = x.to_flat_list()
-    sh = list(x.shape)
-    ax = axis % len(sh)
-    ax_size = sh[ax]
-    n_outer = 1
-    for s in sh[:ax]: n_outer *= s
-    n_inner = 1
-    for s in sh[ax+1:]: n_inner *= s
-    result = flat[:]
-    for outer in range(n_outer):
-        for inner in range(n_inner):
-            row = [flat[outer*ax_size*n_inner + k*n_inner + inner] for k in range(ax_size)]
-            mx = max(row)
-            exps = [_math.exp(v - mx) for v in row]
-            s = sum(exps) + 1e-9
-            for k in range(ax_size):
-                result[outer*ax_size*n_inner + k*n_inner + inner] = exps[k] / s
-    return _nd_arr(result, dtype='float32').reshape(tuple(sh))
+    blocked: boolean, True = not allowed. bias: additive float bias.
+    Returns (output, weights or None)."""
+    if not need_weights and bias is None:
+        keep = None if blocked is None else ~blocked
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=keep,
+                                             dropout_p=dropout_p if training else 0.0,
+                                             is_causal=causal and keep is None, scale=scale)
+        return out, None
+    s = scale if scale is not None else 1.0 / _math.sqrt(q.shape[-1])
+    scores = (q @ k.transpose(-2, -1)) * s
+    if bias is not None:
+        scores = scores + _t(bias)
+    if causal:
+        T, S = scores.shape[-2], scores.shape[-1]
+        cm = vp.arange(S).unsqueeze(0) > vp.arange(T).unsqueeze(1) + (S - T)
+        blocked = cm if blocked is None else (blocked | cm)
+    if blocked is not None:
+        scores = scores.masked_fill(blocked, float('-inf'))
+    w = F.softmax(scores, dim=-1)
+    if blocked is not None:                               # rows with every position blocked → zeros, not NaN
+        w = vp.where(w != w, vp.zeros_like(w), w)
+    if training and dropout_p > 0:
+        w = F.dropout(w, dropout_p, True)
+    return w @ v, w
 
 
-def causal_mask(seq_len: int) -> NDArray:
-    """Upper-triangular causal mask — True (1.0) means masked."""
-    flat = [1.0 if j > i else 0.0 for i in range(seq_len) for j in range(seq_len)]
-    return _nd_arr(flat, dtype='float32').reshape((seq_len, seq_len))
+def scaled_dot_product_attention(q, k, v, mask=None, dropout_p: float = 0.0, training: bool = False):
+    """Attention returning (output, weights). mask: 1/True = blocked (this module's convention).
+
+    Accepts Tensors (gradients flow) or NDArrays (results come back as NDArrays)."""
+    nd = not isinstance(q, Tensor)
+    out, w = _attend(_t(q), _t(k), _t(v), _blocked(mask), None, dropout_p, training, need_weights=True)
+    return (out._data, w._data) if nd else (out, w)
 
 
-def sliding_window_mask(seq_len: int, window_size: int) -> NDArray:
-    """Sliding window attention mask — True means masked."""
-    flat = [1.0 if (i - j < 0 or i - j > window_size) else 0.0
-            for i in range(seq_len) for j in range(seq_len)]
-    return _nd_arr(flat, dtype='float32').reshape((seq_len, seq_len))
+def _softmax_nd(x, axis: int = -1):
+    return F.softmax(_t(x), dim=axis)._data
 
 
-# ── Attention layer variants ──────────────────────────────────────────────────
+def causal_mask(seq_len: int):
+    """(seq_len, seq_len) float mask, 1.0 above the diagonal (future positions)."""
+    i = vp.arange(seq_len)
+    return (i.unsqueeze(0) > i.unsqueeze(1)).float()._data
+
+
+def sliding_window_mask(seq_len: int, window_size: int):
+    """(seq_len, seq_len) float mask, 1.0 where |i - j| >= window_size."""
+    i = vp.arange(seq_len)
+    return ((i.unsqueeze(0) - i.unsqueeze(1)).abs() >= window_size).float()._data
+
+
+def _heads(x: Tensor, n: int) -> Tensor:
+    B, T, C = x.shape
+    return x.reshape(B, T, n, C // n).transpose(1, 2)
+
+
+def _merge(x: Tensor) -> Tensor:
+    B, H, T, D = x.shape
+    return x.transpose(1, 2).reshape(B, T, H * D)
+
+
+def _repeat_kv(x: Tensor, groups: int) -> Tensor:
+    return x if groups == 1 else x.repeat_interleave(groups, dim=1)
+
+
+# ── Grouped / multi-query / sliding-window attention ──────────────────────────
 
 class GroupedQueryAttention(Module):
-    """Grouped Query Attention (GQA) — Ainslie et al. 2023."""
+    """Grouped Query Attention (GQA) — Ainslie et al. 2023.
+
+    forward(x, mask=None, kv_cache=None, seq_offset=0, causal=False): mask in this module's convention
+    (1 = blocked), broadcastable to (B, H, T, S). kv_cache: a dict that keeps keys and values between
+    calls; when it already holds keys, the RoPE offset is taken from it."""
 
     def __init__(self, embed_dim: int, num_q_heads: int, num_kv_heads: int,
                  dropout: float = 0.0, bias: bool = False,
-                 rope: Optional[RotaryEmbedding] = None):
+                 rope: Optional[RotaryEmbedding] = None, head_dim: Optional[int] = None):
         super().__init__()
-        assert embed_dim % num_q_heads == 0
-        assert num_q_heads % num_kv_heads == 0
+        if num_q_heads % num_kv_heads:
+            raise ValueError('num_q_heads must be a multiple of num_kv_heads')
         self.embed_dim = embed_dim
         self.num_q_heads = num_q_heads
         self.num_kv_heads = num_kv_heads
         self.num_groups = num_q_heads // num_kv_heads
-        self.head_dim = embed_dim // num_q_heads
+        self.head_dim = head_dim or embed_dim // num_q_heads
         self.dropout = dropout
-        self.rope = rope
-        scale = _math.sqrt(2.0 / (embed_dim + self.head_dim))
-        self.w_q = self._param(embed_dim, num_q_heads * self.head_dim, scale)
-        self.w_k = self._param(embed_dim, num_kv_heads * self.head_dim, scale)
-        self.w_v = self._param(embed_dim, num_kv_heads * self.head_dim, scale)
-        self.w_o = self._param(num_q_heads * self.head_dim, embed_dim, scale)
+        if rope is True:
+            rope = RotaryEmbedding(self.head_dim)
+        self.rope = rope or None
+        self.w_q = nn.Linear(embed_dim, num_q_heads * self.head_dim, bias=bias)
+        self.w_k = nn.Linear(embed_dim, num_kv_heads * self.head_dim, bias=bias)
+        self.w_v = nn.Linear(embed_dim, num_kv_heads * self.head_dim, bias=bias)
+        self.w_o = nn.Linear(num_q_heads * self.head_dim, embed_dim, bias=bias)
 
-    def _param(self, in_f, out_f, scale):
-        w = Tensor(_nd_randn((in_f, out_f), scale))
-        w.requires_grad = True
-        self._parameters[f'w_{len(self._parameters)}'] = w
-        return w
-
-    def _split_heads(self, x: NDArray, num_heads: int) -> NDArray:
-        B, T, _ = x.shape
-        return x.reshape((B, T, num_heads, self.head_dim)).transpose([0, 2, 1, 3])
-
-    def forward(self, x: Tensor, mask=None, kv_cache=None, seq_offset: int = 0) -> Tensor:
-        B, T, _ = x._data.shape
-        # Route Q/K/V projections through VP CUDA when available
-        try:
-            from vectorphile._core import _vp_cuda as _cu
-            import ctypes
-            from vectorphile._core.ndarray import array as _nd_vp
-            if hasattr(_cu, 'gemm_f32'):
-                def _vp_mm(x_nd, w_nd):
-                    xfl = x_nd.to_flat_list(); wfl = w_nd.to_flat_list()
-                    sh_x = x_nd.shape; sh_w = w_nd.shape
-                    M, K_ = sh_x[0]*sh_x[1], sh_x[2]
-                    K2, N_ = sh_w
-                    xa = (ctypes.c_float * len(xfl))(*xfl)
-                    wa = (ctypes.c_float * len(wfl))(*wfl)
-                    xbuf = _cu.alloc(len(xfl)*4); _cu.h2d(xa, xbuf)
-                    wbuf = _cu.alloc(len(wfl)*4); _cu.h2d(wa, wbuf)
-                    out_buf = _cu.gemm_f32(xbuf, wbuf, M, K_, N_)
-                    out_arr = (ctypes.c_float * (M*N_))()
-                    _cu.d2h(out_buf, out_arr)
-                    return _nd_vp(list(out_arr), 'float32').reshape((B, T, N_))
-                q = _vp_mm(x._data, self.w_q._data)
-                k = _vp_mm(x._data, self.w_k._data)
-                v = _vp_mm(x._data, self.w_v._data)
-            else:
-                raise AttributeError
-        except Exception:
-            q = x._data @ self.w_q._data
-            k = x._data @ self.w_k._data
-            v = x._data @ self.w_v._data
-        q = self._split_heads(q, self.num_q_heads)
-        k = self._split_heads(k, self.num_kv_heads)
-        v = self._split_heads(v, self.num_kv_heads)
+    def forward(self, x: Tensor, mask=None, kv_cache: Optional[dict] = None, seq_offset: int = 0,
+                causal: bool = False) -> Tensor:
+        q = _heads(self.w_q(x), self.num_q_heads)
+        k = _heads(self.w_k(x), self.num_kv_heads)
+        v = _heads(self.w_v(x), self.num_kv_heads)
+        if kv_cache is not None and 'k' in kv_cache and not seq_offset:
+            seq_offset = kv_cache['k'].shape[2]
         if self.rope is not None:
-            q_t, k_t = self.rope(Tensor(q.reshape((B, self.num_q_heads, T, self.head_dim))),
-                                   Tensor(k.reshape((B, self.num_kv_heads, T, self.head_dim))),
-                                   seq_offset)
-            q, k = q_t._data, k_t._data
+            q, k = self.rope(q, k, seq_offset)
         if kv_cache is not None:
             if 'k' in kv_cache:
-                from vectorphile.core.tensor import _nd_concatenate
-                k = _nd_concatenate([kv_cache['k'], k], axis=2)
-                v = _nd_concatenate([kv_cache['v'], v], axis=2)
-            kv_cache['k'] = k
-            kv_cache['v'] = v
-        if self.num_groups > 1:
-            # Repeat KV heads
-            Hq, Hkv, Tk, d = self.num_q_heads, self.num_kv_heads, k.shape[2], self.head_dim
-            k_flat = k.to_flat_list()
-            v_flat = v.to_flat_list()
-            k_rep, v_rep = [], []
-            for b in range(B):
-                for hq in range(Hq):
-                    hkv = hq // self.num_groups
-                    for t in range(Tk):
-                        for di in range(d):
-                            k_rep.append(k_flat[b*Hkv*Tk*d + hkv*Tk*d + t*d + di])
-                            v_rep.append(v_flat[b*Hkv*Tk*d + hkv*Tk*d + t*d + di])
-            k = _nd_arr(k_rep, dtype='float32').reshape((B, Hq, Tk, d))
-            v = _nd_arr(v_rep, dtype='float32').reshape((B, Hq, Tk, d))
-        out, _ = scaled_dot_product_attention(q, k, v, mask=mask,
-                                               dropout_p=self.dropout, training=self.training)
-        out = out.transpose([0, 2, 1, 3]).reshape((B, T, -1))
-        return Tensor(out @ self.w_o._data)
+                k = vp.cat([kv_cache['k'], k], dim=2)
+                v = vp.cat([kv_cache['v'], v], dim=2)
+            kv_cache['k'], kv_cache['v'] = k.detach(), v.detach()
+        k, v = _repeat_kv(k, self.num_groups), _repeat_kv(v, self.num_groups)
+        blocked = _blocked(mask)
+        T, S = q.shape[2], k.shape[2]
+        if blocked is not None and blocked.shape[-1] != S:   # a (T, T) mask with cached keys before it
+            if blocked.shape[-1] < S:
+                pad = vp.zeros(*blocked.shape[:-1], S - blocked.shape[-1]) > 0.5
+                blocked = vp.cat([pad, blocked], dim=-1)
+            else:
+                blocked = blocked[..., -S:]
+        if causal and S > T and blocked is None:
+            blocked = vp.arange(S).unsqueeze(0) > vp.arange(T).unsqueeze(1) + (S - T)
+            causal = False
+        out, _ = _attend(q, k, v, blocked, None, self.dropout, self.training, causal=causal and T > 1)
+        return self.w_o(_merge(out))
 
 
-class MultiQueryAttention(Module):
-    """Multi-Query Attention (MQA) — Shazeer 2019."""
+class MultiQueryAttention(GroupedQueryAttention):
+    """Multi-Query Attention (MQA) — Shazeer 2019: one key/value head shared by every query head."""
 
-    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.0,
-                 bias: bool = True):
-        super().__init__()
-        self.embed_dim = embed_dim
+    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.0, bias: bool = True):
+        super().__init__(embed_dim, num_heads, 1, dropout=dropout, bias=bias)
         self.num_heads = num_heads
-        self.head_dim = embed_dim // num_heads
-        self.dropout = dropout
-        scale = 0.02
-        self.w_q = Tensor(_nd_randn((embed_dim, embed_dim), scale))
-        self.w_k = Tensor(_nd_randn((embed_dim, self.head_dim), scale))
-        self.w_v = Tensor(_nd_randn((embed_dim, self.head_dim), scale))
-        self.w_o = Tensor(_nd_randn((embed_dim, embed_dim), scale))
-        for name, p in [('w_q', self.w_q), ('w_k', self.w_k),
-                         ('w_v', self.w_v), ('w_o', self.w_o)]:
-            p.requires_grad = True
-            self._parameters[name] = p
 
-    def forward(self, x: Tensor, mask=None) -> Tensor:
-        B, T, _ = x._data.shape
-        q = (x._data @ self.w_q._data).reshape((B, T, self.num_heads, self.head_dim)).transpose([0, 2, 1, 3])
-        # k, v: (B, T, head_dim) → insert heads dim
-        k_2d = x._data @ self.w_k._data  # (B, T, head_dim)
-        v_2d = x._data @ self.w_v._data
-        kf, vf = k_2d.to_flat_list(), v_2d.to_flat_list()
-        d = self.head_dim
-        # Broadcast to (B, num_heads, T, head_dim)
-        k_rep = [kf[b*T*d + t*d + di] for b in range(B) for _ in range(self.num_heads) for t in range(T) for di in range(d)]
-        v_rep = [vf[b*T*d + t*d + di] for b in range(B) for _ in range(self.num_heads) for t in range(T) for di in range(d)]
-        k = _nd_arr(k_rep, dtype='float32').reshape((B, self.num_heads, T, d))
-        v = _nd_arr(v_rep, dtype='float32').reshape((B, self.num_heads, T, d))
-        out, _ = scaled_dot_product_attention(q, k, v, mask=mask)
-        out = out.transpose([0, 2, 1, 3]).reshape((B, T, -1))
-        return Tensor(out @ self.w_o._data)
+    def forward(self, x: Tensor, mask=None, causal: bool = False) -> Tensor:
+        return super().forward(x, mask=mask, causal=causal)
 
 
 class SlidingWindowAttention(Module):
-    """Sliding-window local attention (Mistral / Longformer-style)."""
+    """Sliding-window local attention (Mistral / Longformer-style): each position sees the
+    window_size positions closest to it (only earlier ones when causal)."""
 
-    def __init__(self, embed_dim: int, num_heads: int, window_size: int = 4096,
-                 dropout: float = 0.0):
+    def __init__(self, embed_dim: int, num_heads: int, window_size: int = 4096, dropout: float = 0.0):
         super().__init__()
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.head_dim = embed_dim // num_heads
         self.window_size = window_size
         self.dropout = dropout
-        scale = 0.02
-        for name in ['w_q', 'w_k', 'w_v', 'w_o']:
-            p = Tensor(_nd_randn((embed_dim, embed_dim), scale))
-            p.requires_grad = True
-            setattr(self, name, p)
-            self._parameters[name] = p
+        self.w_q = nn.Linear(embed_dim, embed_dim)
+        self.w_k = nn.Linear(embed_dim, embed_dim)
+        self.w_v = nn.Linear(embed_dim, embed_dim)
+        self.w_o = nn.Linear(embed_dim, embed_dim)
 
     def forward(self, x: Tensor, causal: bool = True) -> Tensor:
-        B, T, _ = x._data.shape
-        q = (x._data @ self.w_q._data).reshape((B, T, self.num_heads, self.head_dim)).transpose([0, 2, 1, 3])
-        k = (x._data @ self.w_k._data).reshape((B, T, self.num_heads, self.head_dim)).transpose([0, 2, 1, 3])
-        v = (x._data @ self.w_v._data).reshape((B, T, self.num_heads, self.head_dim)).transpose([0, 2, 1, 3])
-        mask = sliding_window_mask(T, self.window_size)
+        T = x.shape[1]
+        i = vp.arange(T)
+        rel = i.unsqueeze(0) - i.unsqueeze(1)                 # j - i
+        blocked = rel.abs() >= self.window_size
         if causal:
-            cm = causal_mask(T)
-            mf = mask.to_flat_list()
-            cf = cm.to_flat_list()
-            combined = [1.0 if (mf[i] > 0.5 or cf[i] > 0.5) else 0.0 for i in range(len(mf))]
-            mask = _nd_arr(combined, dtype='float32').reshape((T, T))
-        # Reshape mask to (1, 1, T, T) for broadcasting
-        mf = mask.to_flat_list()
-        mask_4d = _nd_arr(mf, dtype='float32').reshape((1, 1, T, T))
-        out, _ = scaled_dot_product_attention(q, k, v, mask=mask_4d)
-        out = out.transpose([0, 2, 1, 3]).reshape((B, T, -1))
-        return Tensor(out @ self.w_o._data)
+            blocked = blocked | (rel > 0)
+        q, k, v = (_heads(m(x), self.num_heads) for m in (self.w_q, self.w_k, self.w_v))
+        out, _ = _attend(q, k, v, blocked, None, self.dropout, self.training)
+        return self.w_o(_merge(out))
 
-
-# =============================================================================
-# Session 11 - CrossAttention, LinearAttention, PerceiverAttention
-# =============================================================================
-from vectorphile.nn.layers import Linear  # noqa: E402  (placed after forward refs resolved)
 
 class CrossAttention(Module):
-    """Cross-attention: query from x, key/value from context.
+    """Cross-attention: queries from x, keys and values from a context sequence.
 
-    Used in encoder-decoder architectures (T5, Stable Diffusion UNet, etc.)
-    where x attends over a separate context sequence.
+    Used in encoder-decoder models (T5, Stable Diffusion's UNet, ...).
 
     Args:
         d_model: query/output dimension
-        d_context: key/value source dimension (default same as d_model)
-        num_heads: number of attention heads
-        bias: add bias to projections
+        d_context: key/value source dimension (default d_model)
+        num_heads: attention heads
+        bias: biases in the projections
 
-    Usage::
-        from vectorphile.nn.architectures import CrossAttention
-        attn = CrossAttention(d_model=512, d_context=768, num_heads=8)
-        y = attn(x, context)
-    """
+    forward(x, context, mask=None): mask 1/True = blocked, broadcastable to (B, H, T, S)."""
 
-    def __init__(self, d_model: int, d_context: int = None, num_heads: int = 8,
-                 bias: bool = True):
+    def __init__(self, d_model: int, d_context: int = None, num_heads: int = 8, bias: bool = True):
         super().__init__()
         d_context = d_context or d_model
         self.num_heads = num_heads
-        self.head_dim  = d_model // num_heads
-        self.scale     = self.head_dim ** -0.5
-        self.w_q  = Linear(d_model,   d_model,   bias=bias)
-        self.w_k  = Linear(d_context, d_model,   bias=bias)
-        self.w_v  = Linear(d_context, d_model,   bias=bias)
-        self.w_o  = Linear(d_model,   d_model,   bias=bias)
+        self.head_dim = d_model // num_heads
+        self.scale = self.head_dim ** -0.5
+        self.w_q = nn.Linear(d_model, d_model, bias=bias)
+        self.w_k = nn.Linear(d_context, d_model, bias=bias)
+        self.w_v = nn.Linear(d_context, d_model, bias=bias)
+        self.w_o = nn.Linear(d_model, d_model, bias=bias)
 
-    def forward(self, x: Tensor, context: Tensor, mask: Tensor = None) -> Tensor:
-        q = self.w_q(x)
-        k = self.w_k(context)
-        v = self.w_v(context)
-        qf  = list(q._data.to_flat_list() if hasattr(q._data, 'to_flat_list') else q._data)
-        kf  = list(k._data.to_flat_list() if hasattr(k._data, 'to_flat_list') else k._data)
-        vf  = list(v._data.to_flat_list() if hasattr(v._data, 'to_flat_list') else v._data)
-        sh  = x._data.shape; B, T, D = sh
-        _, S, _ = context._data.shape
-        import math as _m
-        out = []
-        for b in range(B):
-            for t in range(T):
-                qi = qf[b*T*D + t*D : b*T*D + t*D + D]
-                scores = []
-                for s in range(S):
-                    kj = kf[b*S*D + s*D : b*S*D + s*D + D]
-                    sc = sum(qi[d]*kj[d] for d in range(D)) * self.scale
-                    scores.append(sc)
-                m_ = max(scores)
-                exps = [_m.exp(s - m_) for s in scores]
-                denom = sum(exps)
-                row = [0.0] * D
-                for s in range(S):
-                    vj = vf[b*S*D + s*D : b*S*D + s*D + D]
-                    w  = exps[s] / denom
-                    for d in range(D): row[d] += w * vj[d]
-                out.extend(row)
-        import array as _a2
-        from vectorphile._core.ndarray import NDArray, _c_strides, _DType
-        t_out = Tensor(NDArray(_a2.array('f', [float(v) for v in out]),
-                               sh, _c_strides(sh), _DType('float32')))
-        return self.w_o(t_out)
+    def forward(self, x: Tensor, context: Tensor, mask=None) -> Tensor:
+        q = _heads(self.w_q(x), self.num_heads)
+        k = _heads(self.w_k(context), self.num_heads)
+        v = _heads(self.w_v(context), self.num_heads)
+        out, _ = _attend(q, k, v, _blocked(mask), scale=self.scale)
+        return self.w_o(_merge(out))
 
 
 class LinearAttention(Module):
-    """Linear Attention (Katharopoulos et al. 2020) - O(N) complexity.
+    """Linear attention (Katharopoulos et al. 2020), O(N) in sequence length.
 
-    Uses elu+1 kernel: phi(Q)(phi(K)^T V) / (phi(Q) sum(phi(K)))
-
-    Args:
-        d_model: input/output dimension
-        num_heads: number of attention heads
-        eps: denominator stabiliser
-    """
+    phi(x) = elu(x) + 1;  out = phi(Q) (phi(K)^T V) / (phi(Q) sum_j phi(K_j))"""
 
     def __init__(self, d_model: int, num_heads: int = 4, eps: float = 1e-6):
         super().__init__()
         self.num_heads = num_heads
-        self.head_dim  = d_model // num_heads
-        self.eps       = eps
-        self.w_q = Linear(d_model, d_model, bias=False)
-        self.w_k = Linear(d_model, d_model, bias=False)
-        self.w_v = Linear(d_model, d_model, bias=False)
-        self.w_o = Linear(d_model, d_model, bias=False)
+        self.head_dim = d_model // num_heads
+        self.eps = eps
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, d_model, bias=False)
+        self.w_v = nn.Linear(d_model, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
 
     @staticmethod
     def _phi(x):
-        import math as _m
-        return [max(v, _m.exp(v) - 1) + 1 for v in x]
+        if isinstance(x, Tensor):
+            return F.elu(x) + 1.0
+        return [v + 1.0 if v > 0 else _math.exp(v) for v in x]
 
-    def forward(self, x: Tensor) -> Tensor:
-        import array as _a2
-        from vectorphile._core.ndarray import NDArray, _c_strides, _DType
-        q = self.w_q(x); k = self.w_k(x); v = self.w_v(x)
-        sh = x._data.shape; B, N, D = sh; Dh = self.head_dim
-        qf = list(q._data.to_flat_list() if hasattr(q._data, 'to_flat_list') else q._data)
-        kf = list(k._data.to_flat_list() if hasattr(k._data, 'to_flat_list') else k._data)
-        vf = list(v._data.to_flat_list() if hasattr(v._data, 'to_flat_list') else v._data)
-        out = [0.0] * (B * N * D)
-        for b in range(B):
-            kv = [[0.0]*Dh for _ in range(Dh)]
-            k_sum = [0.0] * Dh
-            for n in range(N):
-                offset = b*N*D + n*D
-                kn = self._phi(kf[offset:offset+Dh])
-                vn = vf[offset:offset+Dh]
-                for i in range(Dh):
-                    for j in range(Dh): kv[i][j] += kn[i] * vn[j]
-                for i in range(Dh): k_sum[i] += kn[i]
-            for n in range(N):
-                offset = b*N*D + n*D
-                qn = self._phi(qf[offset:offset+Dh])
-                denom = sum(qn[i] * k_sum[i] for i in range(Dh)) + self.eps
-                for j in range(Dh):
-                    num = sum(qn[i] * kv[i][j] for i in range(Dh))
-                    out[offset + j] = num / denom
-        t_out = Tensor(NDArray(_a2.array('f', [float(v) for v in out]),
-                               sh, _c_strides(sh), _DType('float32')))
-        return self.w_o(t_out)
+    def forward(self, x: Tensor, causal: bool = False) -> Tensor:
+        q = self._phi(_heads(self.w_q(x), self.num_heads))   # (B, H, T, D)
+        k = self._phi(_heads(self.w_k(x), self.num_heads))
+        v = _heads(self.w_v(x), self.num_heads)
+        if causal:                                           # prefix sums over time
+            kv = (k.unsqueeze(-1) * v.unsqueeze(-2)).cumsum(dim=2)         # (B, H, T, D, D)
+            num = (q.unsqueeze(-2) @ kv).squeeze(-2)
+            den = (q * k.cumsum(dim=2)).sum(dim=-1, keepdim=True)
+        else:
+            kv = k.transpose(-2, -1) @ v                     # (B, H, D, D)
+            num = q @ kv
+            den = q @ k.sum(dim=2, keepdim=True).transpose(-2, -1)
+        return self.w_o(_merge(num / (den + self.eps)))
 
 
 class DifferentialAttention(Module):
-    """Differential Attention (Ye et al., Microsoft Research 2024).
+    """Differential attention (Ye et al., Microsoft Research 2024).
 
-    Two parallel softmax heads cancel noise via their difference:
-        DiffAttn(X) = (softmax(Q1 K1^T / √d) - λ * softmax(Q2 K2^T / √d)) V
+    DiffAttn(X) = (softmax(Q1 K1^T / sqrt(d)) - lambda * softmax(Q2 K2^T / sqrt(d))) V, per head,
+    followed by a per-head norm scaled by (1 - lambda_init). lambda is a learnable per-head value,
+    kept in logit space."""
 
-    λ is a learnable per-head scalar, sigmoid-parameterized for stability.
-    Outperforms standard MHA on long-context tasks with the same parameter count.
-
-    Paper: https://arxiv.org/abs/2410.05258
-    """
-
-    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.0,
-                 lambda_init: float = 0.8):
+    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.0, lambda_init: float = 0.8):
         super().__init__()
-        assert embed_dim % num_heads == 0
+        if embed_dim % num_heads:
+            raise ValueError('embed_dim must be divisible by num_heads')
         self.num_heads = num_heads
         self.head_dim = embed_dim // num_heads
         self.dropout_p = dropout
-
-        from vectorphile.nn.layers import Linear
-        import array as _ar
-        # Doubled projection for Q and K to get Q1, Q2 and K1, K2
-        self.w_q = Linear(embed_dim, embed_dim * 2, bias=False)
-        self.w_k = Linear(embed_dim, embed_dim * 2, bias=False)
-        self.w_v = Linear(embed_dim, embed_dim, bias=False)
-        self.w_o = Linear(embed_dim, embed_dim, bias=False)
-        # Per-head λ in logit space (sigmoid output = λ)
+        self.lambda_init = lambda_init
+        self.w_q = nn.Linear(embed_dim, embed_dim * 2, bias=False)
+        self.w_k = nn.Linear(embed_dim, embed_dim * 2, bias=False)
+        self.w_v = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.w_o = nn.Linear(embed_dim, embed_dim, bias=False)
         init_logit = _math.log(lambda_init / (1.0 - lambda_init + 1e-6))
-        self._lambda_logit = Tensor(
-            NDArray(_ar.array('f', [init_logit] * num_heads),
-                    (num_heads,), (4,), _DType('float32')),
-            requires_grad=True)
-        self._parameters['lambda_logit'] = self._lambda_logit
-        from vectorphile.nn import LayerNorm
-        self.sub_norm = LayerNorm(self.head_dim)
+        self.lambda_logit = nn.Parameter(vp.full((num_heads,), init_logit))
+        self.sub_norm = nn.LayerNorm(self.head_dim)
 
-    @staticmethod
-    def _split_proj(t: Tensor, B: int, N: int, D: int) -> Tuple['Tensor', 'Tensor']:
-        import array as _ar3
-        sh = (B, N, D)
-        flat = list(t._data.to_flat_list() if hasattr(t._data, 'to_flat_list') else t._data)
-        total = B * N * D
-        nd1 = NDArray(_ar3.array('f', [float(v) for v in flat[:total]]),
-                      sh, _c_strides(sh), _DType('float32'))
-        nd2 = NDArray(_ar3.array('f', [float(v) for v in flat[total:]]),
-                      sh, _c_strides(sh), _DType('float32'))
-        return Tensor(nd1), Tensor(nd2)
+    @property
+    def _lambda_logit(self):
+        return self.lambda_logit
 
-    def forward(self, x: Tensor, mask=None) -> Tensor:
-        import vectorphile.nn.functional as _F
-        sh = x._data.shape; B, N, D = sh
-
-        q_all = self.w_q(x); k_all = self.w_k(x); v = self.w_v(x)
-        q1, q2 = self._split_proj(q_all, B, N, D)
-        k1, k2 = self._split_proj(k_all, B, N, D)
-
-        lam_t = _F.sigmoid(self._lambda_logit)
-        lam_vals = list(lam_t._data.to_flat_list() if hasattr(lam_t._data, 'to_flat_list') else lam_t._data)
-        lam = sum(float(v) for v in lam_vals) / max(len(lam_vals), 1)
-
-        a1 = _F.scaled_dot_product_attention(q1, k1, v, attn_mask=mask,
-                                             dropout_p=self.dropout_p if self.training else 0.0)
-        a2 = _F.scaled_dot_product_attention(q2, k2, v, attn_mask=mask,
-                                             dropout_p=self.dropout_p if self.training else 0.0)
-        return self.w_o(a1 - a2 * lam)
+    def forward(self, x: Tensor, mask=None, causal: bool = False) -> Tensor:
+        B, T, _ = x.shape
+        H, D = self.num_heads, self.head_dim
+        q = self.w_q(x).reshape(B, T, H, 2, D).permute(3, 0, 2, 1, 4)    # (2, B, H, T, D)
+        k = self.w_k(x).reshape(B, T, H, 2, D).permute(3, 0, 2, 1, 4)
+        v = _heads(self.w_v(x), H)
+        blocked = _blocked(mask)
+        a1, _ = _attend(q[0], k[0], v, blocked, None, self.dropout_p, self.training, causal=causal)
+        a2, _ = _attend(q[1], k[1], v, blocked, None, self.dropout_p, self.training, causal=causal)
+        lam = F.sigmoid(self.lambda_logit).reshape(1, H, 1, 1)
+        out = self.sub_norm(a1 - lam * a2) * (1.0 - self.lambda_init)
+        return self.w_o(_merge(out))
 
     def extra_repr(self) -> str:
         return f"num_heads={self.num_heads}, head_dim={self.head_dim}"

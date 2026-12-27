@@ -12,7 +12,6 @@ authors = [{ name = "vectorphile", email = "saadsalmanakram1@gmail.com" }]
 requires-python = ">=3.9"
 dependencies = [
     "numpy>=1.24.0",
-    "scipy>=1.10.0",
 ]
 
 [project.optional-dependencies]
@@ -20,8 +19,6 @@ io = ["pyarrow>=12.0.0", "h5py>=3.8.0", "netCDF4>=1.6.0"]
 viz = ["matplotlib>=3.7.0"]
 # GPU acceleration via CuPy (pick the right CUDA variant for your driver)
 cuda = ["cupy-cuda12x>=12.0.0"]
-# Numba CUDA kernels — custom GPU kernels, no PyTorch required
-numba = ["numba>=0.57.0"]
 # OpenAI Triton fused kernels — maximum GPU throughput (requires torch + CUDA)
 triton = ["triton>=2.1.0"]
 # Reinforcement learning extras (compatible environment wrappers)
@@ -35,12 +32,10 @@ coreml = ["coremltools>=7.0"]
 # Pretrained model hub (huggingface-hub is optional — urllib used by default)
 pretrained = ["huggingface-hub>=0.20.0", "safetensors>=0.4.0"]
 full = [
-    "scipy>=1.10.0",
     "pyarrow>=12.0.0",
     "h5py>=3.8.0",
     "netCDF4>=1.6.0",
     "matplotlib>=3.7.0",
-    "numba>=0.57.0",
     "triton>=2.1.0",
     "gymnasium>=0.29.0",
     "onnx>=1.14.0",

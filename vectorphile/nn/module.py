@@ -29,8 +29,11 @@ class Module:
     def __setattr__(self, name: str, value):
         if isinstance(value, Tensor) and type(value).__name__ == 'Buffer':
             self._buffers[name] = value
-        elif isinstance(value, Tensor) and (value.requires_grad or type(value).__name__ == 'Parameter' or name in self.__dict__.get('_parameters', ())):
-            self._parameters[name] = value
+        elif isinstance(value, Tensor) and (type(value).__name__ == 'Parameter' or (value.requires_grad and value.grad_fn is None)
+                                            or (name in self.__dict__.get('_parameters', ()) and value.grad_fn is None)):
+            self._parameters[name] = value                      # a computed tensor (with a grad_fn) is never a parameter, as in torch
+        elif isinstance(value, Tensor) and name in self.__dict__.get('_parameters', ()):
+            self._parameters.pop(name)
         elif isinstance(value, Module):
             self._modules[name] = value
         elif 'training' in self.__dict__:                       # the name no longer stands for what was registered
@@ -78,17 +81,31 @@ class Module:
 
     def _entries(self, prefix=''):
         """Every parameter and buffer under every name it has, so shared ones appear more than once."""
-        for name, v in [*self._parameters.items(), *self._buffers.items()]:
+        skip = self.__dict__.get('_non_persistent_buffers_set', ())
+        for name, v in [*self._parameters.items(), *((n, b) for n, b in self._buffers.items() if n not in skip)]:
             if v is not None: yield prefix + name, v
         for name, m in self._modules.items():
             if m is not None: yield from m._entries(f'{prefix}{name}.')
 
-    def state_dict(self) -> OrderedDict:
-        """Copies of all parameters and buffers."""
-        return OrderedDict((k, (v._data if isinstance(v, Tensor) else v).copy()) for k, v in self._entries())
+    def state_dict(self, *args, destination=None, prefix='', keep_vars=False) -> OrderedDict:
+        """Copies of all parameters and persistent buffers (with keep_vars, the tensors themselves)."""
+        if args: destination, prefix = args[0], (args[1] if len(args) > 1 else prefix)
+        out = OrderedDict() if destination is None else destination
+        for k, v in self._entries(prefix):
+            out[k] = v if keep_vars else (v._data if isinstance(v, Tensor) else v).copy()
+        return out
+
+    def _upgraded_state_dict(self, state_dict):
+        """state_dict with the key names of older checkpoints rewritten by the modules that define _upgrade_state_dict."""
+        ups = [(n, m) for n, m in self.named_modules() if hasattr(type(m), '_upgrade_state_dict')]
+        if not ups: return state_dict
+        state_dict = dict(state_dict)
+        for n, m in ups: m._upgrade_state_dict(n + '.' if n else '', state_dict)
+        return state_dict
 
     def load_state_dict(self, state_dict: dict, strict=True):
         """Copy the values into the parameters and buffers. Arrays, tensors and nested lists are accepted."""
+        state_dict = self._upgraded_state_dict(state_dict)
         own = dict(self._entries()); unexpected = [k for k in state_dict if k not in own]
         missing = [k for k in own if k not in state_dict and not k.endswith('num_batches_tracked')]   # older BatchNorm checkpoints lack it, as torch allows
         if strict and unexpected: raise KeyError(f'Unexpected key "{unexpected[0]}" in state_dict')
@@ -251,6 +268,9 @@ class Module:
     def register_buffer(self, name: str, tensor, persistent=True):
         if isinstance(tensor, NDArray): tensor = Tensor(tensor)          # buffers are tensors without gradients, as in torch
         self._buffers[name] = tensor
+        nps = self.__dict__.get('_non_persistent_buffers_set')
+        if nps is None: nps = set(); object.__setattr__(self, '_non_persistent_buffers_set', nps)
+        (nps.discard if persistent else nps.add)(name)
         object.__setattr__(self, name, tensor)
 
     def apply(self, fn) -> 'Module':

@@ -246,37 +246,10 @@ def _f16_to_f32(blob: bytes) -> list:
     return out
 
 
-def load_safetensors(path: Path) -> Dict[str, list]:
-    """Parse .safetensors file → {name: flat float32 list}."""
-    with open(path, 'rb') as f:
-        raw = f.read()
-
-    header_len = struct.unpack_from('<Q', raw, 0)[0]
-    header = json.loads(raw[8: 8 + header_len])
-    data_start = 8 + header_len
-
-    out: Dict[str, list] = {}
-    for name, meta in header.items():
-        if name == '__metadata__': continue
-        dtype_str = meta['dtype']; shape = meta['shape']
-        begin, end = meta['data_offsets']
-        blob = raw[data_start + begin: data_start + end]
-
-        if dtype_str == 'BF16':
-            arr = _bf16_to_f32(blob)
-        elif dtype_str == 'F16':
-            arr = _f16_to_f32(blob)
-        elif dtype_str in _ST_STRUCT_FMT and _ST_STRUCT_FMT[dtype_str]:
-            fmt_char, item_size = _ST_STRUCT_FMT[dtype_str]
-            n = len(blob)//item_size
-            arr = [float(v) for v in struct.unpack(f'<{n}{fmt_char}', blob)]
-        else:
-            n = len(blob)//4
-            arr = list(struct.unpack(f'<{n}f', blob))
-
-        out[name] = arr
-
-    return out
+def load_safetensors(path: Path) -> Dict[str, object]:
+    """Parse a .safetensors file → {name: vectorphile Tensor} (all dtypes, shapes kept)."""
+    from vectorphile import safetensors as _st
+    return _st.load_file(str(path))
 
 
 # ── PyTorch .bin loader ────────────────────────────────────────────────────────
@@ -312,42 +285,20 @@ class _SafeUnpickler(pickle.Unpickler):
             return lambda *a, **k: None
 
 
-def load_pytorch_bin(path: Path) -> Dict[str, np.ndarray]:
-    """Load pytorch_model.bin → {name: float32 ndarray}."""
-    try:
-        import torch
-        state = torch.load(str(path), map_location='cpu', weights_only=True)
-        return {k: v.float().numpy() for k, v in state.items() if hasattr(v, 'numpy')}
-    except Exception:
-        pass
-    with open(path, 'rb') as f:
-        try:
-            state = _SafeUnpickler(f).load()
-        except Exception as exc:
-            raise RuntimeError(f'Cannot load {path}: {exc}') from exc
-    result: Dict[str, np.ndarray] = {}
-    if isinstance(state, dict):
-        for k, v in state.items():
-            if isinstance(v, np.ndarray):
-                result[k] = v.astype(np.float32)
-    return result
+def load_pytorch_bin(path: Path) -> Dict[str, object]:
+    """Load pytorch_model.bin → {name: vectorphile Tensor} with vectorphile's own reader."""
+    import vectorphile as _vp
+    obj = _vp.load(str(path), map_location='cpu', weights_only=True)
+    return obj.get('state_dict', obj) if isinstance(obj, dict) else obj
 
 
 # ── Shard merger ───────────────────────────────────────────────────────────────
 
-def load_weight_shards(model_dir: Path) -> Dict[str, np.ndarray]:
-    """Merge all weight shards in model_dir into one dict."""
-    weights: Dict[str, np.ndarray] = {}
-    shards = sorted(model_dir.glob('*.safetensors'))
-    if not shards:
-        shards = sorted(model_dir.glob('*.bin'))
-    if not shards:
-        raise FileNotFoundError(f'No weight files in {model_dir}')
-    for shard in shards:
-        chunk = load_safetensors(shard) if shard.suffix == '.safetensors' \
-                else load_pytorch_bin(shard)
-        weights.update(chunk)
-    return weights
+def load_weight_shards(model_dir: Path) -> Dict[str, object]:
+    """Every tensor of the checkpoint in model_dir (safetensors or .bin, single or sharded)
+    as {name: vectorphile Tensor}."""
+    from vectorphile.transformers.modeling_utils import load_checkpoint
+    return load_checkpoint(str(model_dir))
 
 
 # ── Cache info ─────────────────────────────────────────────────────────────────

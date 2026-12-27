@@ -632,8 +632,49 @@ static void vpr_sort_##NAME(const T *x, int64_t *p, int64_t *q, Py_ssize_t n, in
         memcpy(s, q, (size_t)n * sizeof *s); } }
 #define VPR_LT(A, B) (desc ? ((A) > (B) || ((A) != (A) && (B) == (B))) : ((A) < (B) || ((B) != (B) && (A) == (A))))
 VPR_SORT(f, float) VPR_SORT(d, double) VPR_SORT(i, int32_t) VPR_SORT(q, int64_t) VPR_SORT(B, uint8_t) VPR_SORT(b, int8_t) VPR_SORT(h, int16_t) VPR_SORT(H, uint16_t) VPR_SORT(I, uint32_t) VPR_SORT(Q, uint64_t)
+/* Rows of 64+ values: a stable LSD radix sort on unsigned keys that keep the order (11-bit digits, passes where every key
+ * has the same digit skipped). Floats: -0.0 is keyed as 0.0 and every NaN as the largest key, so NaN goes last (first when
+ * descending, where the keys are complemented) and the order of equal values is kept, as in the merge sort above. */
+static inline uint64_t vpr_key_d(double v) { uint64_t u; if (v != v) return ~0ULL; if (v == 0) v = 0.0; memcpy(&u, &v, 8);
+    return (u >> 63) ? ~u : (u | 0x8000000000000000ULL); }
+static inline uint64_t vpr_key_f(float v) { uint32_t u; if (v != v) return 0xFFFFFFFFu; if (v == 0) v = 0.0f; memcpy(&u, &v, 4);
+    return (u >> 31) ? (uint32_t)~u : (u | 0x80000000u); }
+static int64_t* vpr_radix(uint64_t *k, uint64_t *k2, int64_t *p, int64_t *p2, Py_ssize_t n, int bits) {
+    enum { D = 11, B = 1 << D };
+    int passes = (bits + D - 1) / D, ps; Py_ssize_t i;
+    Py_ssize_t *hist = (Py_ssize_t*)calloc((size_t)passes * B, sizeof *hist);
+    if (!hist) return NULL;
+    for (i = 0; i < n; i++) { uint64_t v = k[i]; for (ps = 0; ps < passes; ps++) hist[ps * B + ((v >> (ps * D)) & (B - 1))]++; }
+    for (ps = 0; ps < passes; ps++) {
+        Py_ssize_t *h = hist + (size_t)ps * B, sum = 0, t; int sh = ps * D; uint64_t *kt; int64_t *pt;
+        if (h[(k[0] >> sh) & (B - 1)] == n) continue;
+        for (t = 0; t < B; t++) { Py_ssize_t c = h[t]; h[t] = sum; sum += c; }
+        for (i = 0; i < n; i++) { uint64_t v = k[i]; Py_ssize_t o = h[(v >> sh) & (B - 1)]++; k2[o] = v; p2[o] = p[i]; }
+        kt = k; k = k2; k2 = kt; pt = p; p = p2; p2 = pt;
+    }
+    free(hist);
+    return p;
+}
+static int vpr_radix_row(const void *x, int c, Py_ssize_t n, int desc, uint64_t *k, int64_t *p, int64_t **out) {
+    Py_ssize_t i; int bits = 64; uint64_t flip = desc ? ~0ULL : 0;
+    switch (c) {
+        case 'd': for (i = 0; i < n; i++) k[i] = vpr_key_d(((const double*)x)[i]) ^ flip; break;
+        case 'f': bits = 32; for (i = 0; i < n; i++) k[i] = (vpr_key_f(((const float*)x)[i]) ^ flip) & 0xFFFFFFFFu; break;
+        case 'q': for (i = 0; i < n; i++) k[i] = ((uint64_t)((const int64_t*)x)[i] ^ 0x8000000000000000ULL) ^ flip; break;
+        case 'Q': for (i = 0; i < n; i++) k[i] = ((const uint64_t*)x)[i] ^ flip; break;
+        case 'i': bits = 32; for (i = 0; i < n; i++) k[i] = (((uint32_t)((const int32_t*)x)[i] ^ 0x80000000u) ^ (uint32_t)flip); break;
+        case 'I': bits = 32; for (i = 0; i < n; i++) k[i] = (((const uint32_t*)x)[i] ^ (uint32_t)flip); break;
+        case 'h': bits = 16; for (i = 0; i < n; i++) k[i] = (((uint16_t)((const int16_t*)x)[i] ^ 0x8000u) ^ (uint16_t)flip); break;
+        case 'H': bits = 16; for (i = 0; i < n; i++) k[i] = (((const uint16_t*)x)[i] ^ (uint16_t)flip); break;
+        case 'b': bits = 8; for (i = 0; i < n; i++) k[i] = (((uint8_t)((const int8_t*)x)[i] ^ 0x80u) ^ (uint8_t)flip); break;
+        default:  bits = 8; for (i = 0; i < n; i++) k[i] = (((const uint8_t*)x)[i] ^ (uint8_t)flip);
+    }
+    for (i = 0; i < n; i++) p[i] = i;
+    *out = vpr_radix(k, k + n, p, p + n, n, bits);
+    return *out != NULL;
+}
 static PyObject* py_argsort_rows(PyObject *self, PyObject *args) {
-    PyObject *so, *dobj; int c, desc, sz, isz; Py_ssize_t rows, n, r, i; Py_buffer a, b; int64_t *t; (void)self;
+    PyObject *so, *dobj; int c, desc, sz, isz; Py_ssize_t rows, n, r, i; Py_buffer a, b; int64_t *t, *res; uint64_t *keys = NULL; (void)self;
     if (!PyArg_ParseTuple(args, "OOCnni", &so, &dobj, &c, &rows, &n, &desc)) return NULL;
     c = vpr_code(c); sz = vpr_size(c);
     if (!sz || rows < 0 || n < 0) { PyErr_SetString(PyExc_TypeError, "argsort_rows: unsupported type or size"); return NULL; }
@@ -642,9 +683,14 @@ static PyObject* py_argsort_rows(PyObject *self, PyObject *args) {
     if (!vpr_get(dobj, &b, 1, rows * n * 4)) { PyBuffer_Release(&a); return NULL; }
     isz = b.len >= rows * n * 8 ? 8 : 4;
     t = (int64_t*)malloc((size_t)n * 2 * sizeof *t);
-    if (!t) { PyBuffer_Release(&a); PyBuffer_Release(&b); return PyErr_NoMemory(); }
+    if (n >= 64) keys = (uint64_t*)malloc((size_t)n * 2 * sizeof *keys);
+    if (!t || (n >= 64 && !keys)) { free(t); free(keys); PyBuffer_Release(&a); PyBuffer_Release(&b); return PyErr_NoMemory(); }
     for (r = 0; r < rows; r++) {
-        switch (c) {
+        res = t;
+        if (keys) {
+            if (!vpr_radix_row((const char*)a.buf + (size_t)r * n * sz, c, n, desc, keys, t, &res)) {
+                free(t); free(keys); PyBuffer_Release(&a); PyBuffer_Release(&b); return PyErr_NoMemory(); }
+        } else switch (c) {
             case 'f': vpr_sort_f((const float*)a.buf + r*n, t, t + n, n, desc); break;
             case 'd': vpr_sort_d((const double*)a.buf + r*n, t, t + n, n, desc); break;
             case 'i': vpr_sort_i((const int32_t*)a.buf + r*n, t, t + n, n, desc); break;
@@ -656,10 +702,228 @@ static PyObject* py_argsort_rows(PyObject *self, PyObject *args) {
             case 'Q': vpr_sort_Q((const uint64_t*)a.buf + r*n, t, t + n, n, desc); break;
             default:  vpr_sort_h((const int16_t*)a.buf + r*n, t, t + n, n, desc);
         }
-        if (isz == 8) memcpy((int64_t*)b.buf + r*n, t, (size_t)n * 8);
-        else for (i = 0; i < n; i++) ((int32_t*)b.buf)[r*n + i] = (int32_t)t[i];
+        if (isz == 8) memcpy((int64_t*)b.buf + r*n, res, (size_t)n * 8);
+        else for (i = 0; i < n; i++) ((int32_t*)b.buf)[r*n + i] = (int32_t)res[i];
     }
-    free(t); PyBuffer_Release(&a); PyBuffer_Release(&b); Py_RETURN_NONE;
+    free(t); free(keys); PyBuffer_Release(&a); PyBuffer_Release(&b); Py_RETURN_NONE;
+}
+/* rle_hybrid(buf, pos, end, width, count, out) -> (written, pos): Parquet's RLE / bit-packed hybrid (definition levels,
+ * dictionary indices, booleans) into the int32 buffer out, at most count values. Stops at end; a short page writes fewer. */
+static PyObject* py_rle_hybrid(PyObject *self, PyObject *args) {
+    PyObject *bo, *oo; Py_ssize_t pos, end, count, k = 0, i; int width; Py_buffer b, o; const uint8_t *p; int32_t *out;
+    uint32_t mask; int nbytes; (void)self;
+    if (!PyArg_ParseTuple(args, "OnninO", &bo, &pos, &end, &width, &count, &oo)) return NULL;
+    if (width < 0 || width > 32 || count < 0 || pos < 0) { PyErr_SetString(PyExc_ValueError, "rle_hybrid: bad width or count"); return NULL; }
+    if (PyObject_GetBuffer(bo, &b, PyBUF_SIMPLE) < 0) return NULL;
+    if (PyObject_GetBuffer(oo, &o, PyBUF_WRITABLE) < 0) { PyBuffer_Release(&b); return NULL; }
+    if (o.len < count * 4) { PyErr_SetString(PyExc_ValueError, "rle_hybrid: output buffer too small"); goto fail; }
+    p = (const uint8_t*)b.buf; out = (int32_t*)o.buf;
+    if (end > b.len) end = b.len;
+    mask = width == 32 ? 0xFFFFFFFFu : ((1u << width) - 1);
+    nbytes = (width + 7) / 8;
+    while (k < count && pos < end) {
+        uint64_t h = 0; int s = 0;
+        for (;;) { uint8_t c; if (pos >= end) goto done; c = p[pos++]; h |= (uint64_t)(c & 0x7F) << s; if (c < 0x80) break;
+            s += 7; if (s > 56) { PyErr_SetString(PyExc_ValueError, "rle_hybrid: bad run header"); goto fail; } }
+        if (h & 1) {                                                         /* bit-packed: groups of 8 values, LSB first */
+            Py_ssize_t nvals = (Py_ssize_t)(h >> 1) * 8, q = pos; uint64_t acc = 0; int bits = 0;
+            for (i = 0; i < nvals && k < count; i++) {
+                while (bits < width) { acc |= (uint64_t)(q < end ? p[q] : 0) << bits; q++; bits += 8; }
+                out[k++] = (int32_t)(acc & mask); acc >>= width; bits -= width;
+            }
+            pos += (Py_ssize_t)(h >> 1) * width;
+        } else {                                                             /* run of one value */
+            Py_ssize_t run = (Py_ssize_t)(h >> 1); uint32_t v = 0;
+            for (i = 0; i < nbytes; i++) v |= (uint32_t)(pos + i < end ? p[pos + i] : 0) << (8 * i);
+            pos += nbytes;
+            for (i = 0; i < run && k < count; i++) out[k++] = (int32_t)v;
+        }
+    }
+done:
+    PyBuffer_Release(&b); PyBuffer_Release(&o);
+    return Py_BuildValue("nn", k, pos);
+fail:
+    PyBuffer_Release(&b); PyBuffer_Release(&o); return NULL;
+}
+/* snappy_decompress(src) -> bytes: the raw Snappy block format (Parquet's SNAPPY codec). */
+static PyObject* py_snappy_decompress(PyObject *self, PyObject *arg) {
+    Py_buffer b; const uint8_t *src; Py_ssize_t p = 0, end, o = 0; uint64_t n = 0; int s = 0; PyObject *res; uint8_t *out; (void)self;
+    if (PyObject_GetBuffer(arg, &b, PyBUF_SIMPLE) < 0) return NULL;
+    src = (const uint8_t*)b.buf; end = b.len;
+    for (;;) { uint8_t c; if (p >= end || s > 35) goto bad; c = src[p++]; n |= (uint64_t)(c & 0x7F) << s; if (c < 0x80) break; s += 7; }
+    if (n > (uint64_t)end * 32 + 64) goto bad;                     /* more than Snappy can expand to: a corrupt header */
+    res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)n);
+    if (!res) { PyBuffer_Release(&b); return NULL; }
+    out = (uint8_t*)PyBytes_AS_STRING(res);
+    while (p < end) {
+        uint8_t tag = src[p++]; Py_ssize_t ln, off;
+        if ((tag & 3) == 0) {                                                /* literal */
+            ln = tag >> 2;
+            if (ln >= 60) { int nb = (int)ln - 59, i; if (p + nb > end) goto bad_res; ln = 0;
+                for (i = 0; i < nb; i++) ln |= (Py_ssize_t)src[p + i] << (8 * i); p += nb; }
+            ln += 1;
+            if (p + ln > end || o + ln > (Py_ssize_t)n) goto bad_res;
+            memcpy(out + o, src + p, (size_t)ln); o += ln; p += ln;
+            continue;
+        }
+        if ((tag & 3) == 1) { if (p >= end) goto bad_res; ln = ((tag >> 2) & 7) + 4; off = ((Py_ssize_t)(tag >> 5) << 8) | src[p]; p += 1; }
+        else if ((tag & 3) == 2) { if (p + 2 > end) goto bad_res; ln = (tag >> 2) + 1; off = src[p] | ((Py_ssize_t)src[p + 1] << 8); p += 2; }
+        else { if (p + 4 > end) goto bad_res; ln = (tag >> 2) + 1;
+            off = (Py_ssize_t)((uint32_t)src[p] | ((uint32_t)src[p+1] << 8) | ((uint32_t)src[p+2] << 16) | ((uint32_t)src[p+3] << 24)); p += 4; }
+        if (off == 0 || off > o || o + ln > (Py_ssize_t)n) goto bad_res;
+        if (off >= ln) memcpy(out + o, out + o - off, (size_t)ln);
+        else { Py_ssize_t i; for (i = 0; i < ln; i++) out[o + i] = out[o - off + i]; }   /* overlapping: repeats the pattern */
+        o += ln;
+    }
+    if (o != (Py_ssize_t)n) goto bad_res;
+    PyBuffer_Release(&b);
+    return res;
+bad_res:
+    Py_DECREF(res);
+bad:
+    PyBuffer_Release(&b);
+    PyErr_SetString(PyExc_ValueError, "corrupt Snappy data");
+    return NULL;
+}
+/* hash_rows(cols, codes, n, mode, out) -> int: rows made of one value from each column buffer (types in codes, array.array
+ * codes), hashed. Equal values compare equal across -0.0/0.0, and every NaN matches every NaN, as in pandas.
+ * mode 0/1/2: out (bool) marks duplicate rows, keeping the first / the last / none; returns the number of distinct rows.
+ * mode 3: out (int64) gets each row's group number, numbered in order of first appearance; returns the number of groups;
+ * an optional int64 buffer `first` gets each group's first row. */
+static inline uint64_t vph_key(const void *b, int c, Py_ssize_t i) {
+    double d; uint64_t u;
+    switch (c) {
+        case 'd': d = ((const double*)b)[i]; break;
+        case 'f': d = (double)((const float*)b)[i]; break;
+        case 'q': return (uint64_t)((const int64_t*)b)[i];
+        case 'Q': return ((const uint64_t*)b)[i];
+        case 'i': return (uint64_t)(int64_t)((const int32_t*)b)[i];
+        case 'I': return (uint64_t)((const uint32_t*)b)[i];
+        case 'h': return (uint64_t)(int64_t)((const int16_t*)b)[i];
+        case 'H': return (uint64_t)((const uint16_t*)b)[i];
+        case 'b': return (uint64_t)(int64_t)((const int8_t*)b)[i];
+        default:  return (uint64_t)((const uint8_t*)b)[i];
+    }
+    if (d != d) return 0x7FF8000000000000ULL;
+    if (d == 0) d = 0.0;
+    memcpy(&u, &d, 8);
+    return u;
+}
+static inline uint64_t vph_mix(uint64_t h, uint64_t k) {
+    k *= 0x9E3779B97F4A7C15ULL; k ^= k >> 29; h ^= k; h *= 0xBF58476D1CE4E5B9ULL; return h ^ (h >> 31);
+}
+static PyObject* py_hash_rows(PyObject *self, PyObject *args) {
+    PyObject *cols, *oo, *fo = NULL; Py_buffer fb; int64_t *first = NULL; const char *codes; Py_ssize_t ncodes, n, k, i, j, cap = 16; int mode; (void)self;
+    Py_buffer *bufs = NULL, o; int *cs = NULL; int64_t *table = NULL, *gid = NULL; uint64_t *hs = NULL; Py_ssize_t got = 0, groups = 0;
+    if (!PyArg_ParseTuple(args, "Os#niO|O", &cols, &codes, &ncodes, &n, &mode, &oo, &fo)) return NULL;
+    if (fo == Py_None) fo = NULL;
+    if (!PyTuple_Check(cols) || PyTuple_GET_SIZE(cols) != ncodes || n < 0 || mode < 0 || mode > 3) {
+        PyErr_SetString(PyExc_ValueError, "hash_rows: bad arguments"); return NULL; }
+    k = ncodes;
+    if (PyObject_GetBuffer(oo, &o, PyBUF_WRITABLE) < 0) return NULL;
+    if (o.len < n * (mode == 3 ? 8 : 1)) { PyErr_SetString(PyExc_ValueError, "hash_rows: output too small"); PyBuffer_Release(&o); return NULL; }
+    if (fo) {
+        if (mode != 3 || PyObject_GetBuffer(fo, &fb, PyBUF_WRITABLE) < 0) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "hash_rows: first is for mode 3");
+            PyBuffer_Release(&o); return NULL; }
+        if (fb.len < n * 8) { PyErr_SetString(PyExc_ValueError, "hash_rows: first too small"); PyBuffer_Release(&fb); PyBuffer_Release(&o); return NULL; }
+        first = (int64_t*)fb.buf;
+    }
+    bufs = (Py_buffer*)calloc((size_t)(k ? k : 1), sizeof *bufs); cs = (int*)calloc((size_t)(k ? k : 1), sizeof *cs);
+    if (!bufs || !cs) { PyErr_NoMemory(); goto fail; }
+    for (j = 0; j < k; j++) {
+        int c = vpr_code(codes[j]), sz = vpr_size(c);
+        if (!sz) { PyErr_SetString(PyExc_TypeError, "hash_rows: unsupported column type"); goto fail; }
+        if (PyObject_GetBuffer(PyTuple_GET_ITEM(cols, j), &bufs[j], PyBUF_SIMPLE) < 0) goto fail;
+        got = j + 1; cs[j] = c;
+        if (bufs[j].len < n * sz) { PyErr_SetString(PyExc_ValueError, "hash_rows: column shorter than n"); goto fail; }
+    }
+    while (cap < 2 * n) cap *= 2;
+    table = (int64_t*)malloc((size_t)cap * sizeof *table); hs = (uint64_t*)malloc((size_t)(n ? n : 1) * sizeof *hs);
+    if (mode == 3) gid = (int64_t*)o.buf; else gid = (int64_t*)malloc((size_t)(n ? n : 1) * sizeof *gid);
+    if (!table || !hs || !gid) { PyErr_NoMemory(); goto fail; }
+    memset(table, 0xFF, (size_t)cap * sizeof *table);
+    Py_BEGIN_ALLOW_THREADS
+    for (i = 0; i < n; i++) { uint64_t h = 0x243F6A8885A308D3ULL; for (j = 0; j < k; j++) h = vph_mix(h, vph_key(bufs[j].buf, cs[j], i)); hs[i] = h; }
+    {
+        Py_ssize_t step, start = mode == 1 ? n - 1 : 0, stop = mode == 1 ? -1 : n; uint8_t *flag = mode == 3 ? NULL : (uint8_t*)o.buf;
+        step = mode == 1 ? -1 : 1;
+        if (flag) memset(flag, 0, (size_t)n);
+        for (i = start; i != stop; i += step) {
+            Py_ssize_t slot = (Py_ssize_t)(hs[i] & (uint64_t)(cap - 1));
+            for (;;) {
+                int64_t r = table[slot];
+                if (r < 0) { table[slot] = i; if (first) first[groups] = i; gid[i] = groups++; break; }
+                if (hs[r] == hs[i]) {
+                    for (j = 0; j < k; j++) if (vph_key(bufs[j].buf, cs[j], r) != vph_key(bufs[j].buf, cs[j], i)) break;
+                    if (j == k) {
+                        gid[i] = gid[r];
+                        if (flag) { flag[i] = 1; if (mode == 2) flag[r] = 1; }
+                        break;
+                    }
+                }
+                slot = (slot + 1) & (cap - 1);
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    for (j = 0; j < got; j++) PyBuffer_Release(&bufs[j]);
+    free(bufs); free(cs); free(table); free(hs); if (mode != 3) free(gid); PyBuffer_Release(&o);
+    if (fo) PyBuffer_Release(&fb);
+    return PyLong_FromSsize_t(groups);
+fail:
+    for (j = 0; j < got; j++) PyBuffer_Release(&bufs[j]);
+    free(bufs); free(cs); free(table); free(hs); if (mode != 3 && gid) free(gid); PyBuffer_Release(&o);
+    if (fo) PyBuffer_Release(&fb);
+    return NULL;
+}
+/* kth_f64(src, n, ks) -> list: the ks-th smallest (0-based, ks ascending) of n float64 values with no NaN; src is not
+ * changed. Quickselect on a copy (median of three; a range that stops shrinking is sorted instead), each k searched only
+ * right of the one before. */
+static int vpk_cmp(const void *a, const void *b) { double x = *(const double*)a, y = *(const double*)b; return (x > y) - (x < y); }
+static void vpk_select(double *v, Py_ssize_t lo, Py_ssize_t hi, Py_ssize_t k) {   /* v[lo..hi] inclusive; v[k] ends in place */
+    int budget = 64;
+    while (hi > lo) {
+        Py_ssize_t i, j, mid; double pv, t;
+        if (hi - lo < 16 || --budget == 0) { qsort(v + lo, (size_t)(hi - lo + 1), sizeof *v, vpk_cmp); return; }
+        mid = lo + (hi - lo) / 2;
+        if (v[mid] < v[lo]) { t = v[mid]; v[mid] = v[lo]; v[lo] = t; }
+        if (v[hi] < v[lo]) { t = v[hi]; v[hi] = v[lo]; v[lo] = t; }
+        if (v[hi] < v[mid]) { t = v[hi]; v[hi] = v[mid]; v[mid] = t; }
+        pv = v[mid]; i = lo; j = hi;
+        while (i <= j) {
+            while (v[i] < pv) i++;
+            while (v[j] > pv) j--;
+            if (i <= j) { t = v[i]; v[i] = v[j]; v[j] = t; i++; j--; }
+        }
+        if (k <= j) hi = j; else if (k >= i) lo = i; else return;
+    }
+}
+static PyObject* py_kth_f64(PyObject *self, PyObject *args) {
+    PyObject *so, *ks, *res; Py_ssize_t n, m, i, prev = 0; Py_buffer b; double *v; (void)self;
+    if (!PyArg_ParseTuple(args, "OnO", &so, &n, &ks)) return NULL;
+    if (!PyTuple_Check(ks)) { PyErr_SetString(PyExc_TypeError, "kth_f64: ks must be a tuple"); return NULL; }
+    m = PyTuple_GET_SIZE(ks);
+    if (PyObject_GetBuffer(so, &b, PyBUF_SIMPLE) < 0) return NULL;
+    if (n <= 0 || b.len < n * 8) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "kth_f64: bad n"); return NULL; }
+    v = (double*)malloc((size_t)n * sizeof *v);
+    if (!v) { PyBuffer_Release(&b); return PyErr_NoMemory(); }
+    memcpy(v, b.buf, (size_t)n * 8); PyBuffer_Release(&b);
+    res = PyList_New(m);
+    if (!res) { free(v); return NULL; }
+    for (i = 0; i < m; i++) {
+        Py_ssize_t k = PyLong_AsSsize_t(PyTuple_GET_ITEM(ks, i)); PyObject *f;
+        if ((k == -1 && PyErr_Occurred()) || k < prev || k >= n) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "kth_f64: ks must ascend within [0, n)");
+            Py_DECREF(res); free(v); return NULL; }
+        vpk_select(v, prev, n - 1, k);
+        f = PyFloat_FromDouble(v[k]);
+        if (!f) { Py_DECREF(res); free(v); return NULL; }
+        PyList_SET_ITEM(res, i, f);
+        prev = k;
+    }
+    free(v);
+    return res;
 }
 /* index_rows(x, idx, y, type, rows, n, m, mode): mode 0: y[r,j] = x[r,idx[r,j]]; 1: x[r,idx[r,j]] = y[r,j]; 2: +=
  * x has n columns, idx and y have m. Negative indices count from the end; any other index is an error. */
@@ -757,6 +1021,10 @@ static PyObject* py_lu_f64(PyObject *self, PyObject *args) {
     {"cum_rows",        py_cum_rows,         METH_VARARGS, "cum_rows(src, dst, type, rows, n, op)"}, \
     {"argsort_rows",    py_argsort_rows,     METH_VARARGS, "argsort_rows(src, idx, type, rows, n, descending)"}, \
     {"index_rows",      py_index_rows,       METH_VARARGS, "index_rows(x, idx, y, type, rows, n, m, mode)"}, \
+    {"rle_hybrid",      py_rle_hybrid,       METH_VARARGS, "rle_hybrid(buf, pos, end, width, count, out) -> (written, pos)"}, \
+    {"snappy_decompress", py_snappy_decompress, METH_O,    "snappy_decompress(src) -> bytes"}, \
+    {"hash_rows",       py_hash_rows,        METH_VARARGS, "hash_rows(cols, codes, n, mode, out) -> distinct rows / groups"}, \
+    {"kth_f64",         py_kth_f64,          METH_VARARGS, "kth_f64(src, n, ks) -> k-th smallest values"}, \
     {"strided_copy",    py_strided_copy,     METH_VARARGS, "strided_copy(src, dst, itemsize, shape, sstrides, soffset, dstrides, doffset)"}, \
     {"op_id",           py_op_id,            METH_O,       "op_id(name) -> index for unary_f32 / unary_grad_f32"}, \
     {"unary_f32",       py_unary_f32,        METH_VARARGS, "unary_f32(op, src, dst, p0=0, p1=0)"}, \

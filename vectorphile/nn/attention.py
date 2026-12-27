@@ -98,6 +98,17 @@ class MultiheadAttention(Module):
     @property
     def dropout_p(self): return self.dropout
 
+    def _upgrade_state_dict(self, prefix, sd):
+        """Checkpoints from older vectorphile releases: q/k/v_proj_weight for every layer and out_proj_weight/out_proj_bias."""
+        from ..core.tensor import Tensor
+        import vectorphile as _vp
+        names = [prefix + n for n in ('q_proj_weight', 'k_proj_weight', 'v_proj_weight')]
+        if self._qkv_same_embed_dim and all(n in sd for n in names) and prefix + 'in_proj_weight' not in sd:
+            sd[prefix + 'in_proj_weight'] = _vp.cat([v if isinstance(v, Tensor) else Tensor(v) for v in (sd.pop(n) for n in names)], 0)
+        for old, new in (('out_proj_weight', 'out_proj.weight'), ('out_proj_bias', 'out_proj.bias')):
+            if prefix + old in sd and prefix + new not in sd:
+                sd[prefix + new] = sd.pop(prefix + old)
+
     def _weights(self):
         E = self.embed_dim
         if self._qkv_same_embed_dim: w = self.in_proj_weight; return w[:E], w[E:2 * E], w[2 * E:]
@@ -126,10 +137,11 @@ class MultiheadAttention(Module):
         mask = None
         for m, sh in ((attn_mask, None), (key_padding_mask, (N, 1, 1, -1))):
             if m is None: continue
-            m = _ops._nd(m) if isinstance(m, Tensor) else _array(m)
-            m = Tensor(_zeros(m.shape)).masked_fill(Tensor(m), -math.inf)._data if m.dtype == 'bool' else m.astype('float32')
-            if sh is None: sh = (1, 1) + m.shape if m.ndim == 2 else (N, h) + m.shape[1:] if m.ndim == 3 and m.shape[0] == N * h else (N, 1) + m.shape[1:] if m.ndim == 3 else m.shape
-            m = Tensor(m.reshape(sh)); m = F.pad(m, (P, extra)) if P or extra else m; mask = m if mask is None else mask + m
+            m = m if isinstance(m, Tensor) else Tensor(_array(m))   # tensor operations throughout, so an ONNX trace sees the mask
+            m = (m.float() * 0.0).masked_fill(m, -math.inf) if str(m.dtype) == 'bool' else m.float()
+            sh_m = tuple(m.shape)
+            if sh is None: sh = (1, 1) + sh_m if m.ndim == 2 else (N, h) + sh_m[1:] if m.ndim == 3 and sh_m[0] == N * h else (N, 1) + sh_m[1:] if m.ndim == 3 else sh_m
+            m = m.reshape(sh); m = F.pad(m, (P, extra)) if P or extra else m; mask = m if mask is None else mask + m
         p = self.dropout if self.training else 0.0; is_causal = is_causal and attn_mask is None
         out, w = F._attention(q, k, v, mask, p, is_causal, None) if need_weights else (F.scaled_dot_product_attention(q, k, v, mask, p, is_causal), None)
         out = self.out_proj(out.transpose(1, 2).reshape((N, T, E)))

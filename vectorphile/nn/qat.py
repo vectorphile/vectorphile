@@ -14,21 +14,20 @@ Usage::
     model = convert_qat(model)   # now uses INT8 weights
 """
 from __future__ import annotations
-from typing import Tuple, Optional
+import math as _math
+from typing import Tuple
+
+import vectorphile as vp
+from vectorphile.nn import functional as F
 from vectorphile.nn.module import Module
+from vectorphile.nn.parameter import Parameter
 from vectorphile.core.tensor import Tensor
 
-import math as _math_qat
-import random as _random_qat
 
 # ── Observer ──────────────────────────────────────────────────────────────────
 
 class MovingAverageMinMaxObserver(Module):
-    """Track min/max of activations via EMA for QAT calibration.
-
-    Args:
-        momentum: EMA momentum (higher = faster adaptation)
-    """
+    """Track min/max of activations with an EMA (updated in training mode only)."""
 
     def __init__(self, momentum: float = 0.01):
         super().__init__()
@@ -38,47 +37,47 @@ class MovingAverageMinMaxObserver(Module):
         self._initialized = False
 
     def forward(self, x: Tensor) -> Tensor:
-        """Update running statistics and return x unchanged."""
-        x_min = float(x._data.min())
-        x_max = float(x._data.max())
-        if not self._initialized:
-            self._min = x_min
-            self._max = x_max
-            self._initialized = True
-        else:
-            self._min = (1 - self.momentum) * self._min + self.momentum * x_min
-            self._max = (1 - self.momentum) * self._max + self.momentum * x_max
+        if self.training or not self._initialized:
+            with vp.no_grad():
+                x_min, x_max = float(x.min().item()), float(x.max().item())
+            if not self._initialized:
+                self._min, self._max, self._initialized = x_min, x_max, True
+            else:
+                self._min = (1 - self.momentum) * self._min + self.momentum * x_min
+                self._max = (1 - self.momentum) * self._max + self.momentum * x_max
         return x
 
     def get_scale_zp(self, bits: int = 8) -> Tuple[float, int]:
-        """Compute scale and zero-point from observed min/max.
-
-        Returns:
-            (scale, zero_point) for affine quantization
-        """
-        q_min = -(2 ** (bits - 1))
-        q_max = 2 ** (bits - 1) - 1
-        r_min = self._min if self._initialized else -1.0
-        r_max = self._max if self._initialized else 1.0
-        scale = (r_max - r_min) / (q_max - q_min + 1e-9)
-        zero_point = int(round(q_min - r_min / (scale + 1e-9)))
-        zero_point = int(max(q_min, min(q_max, zero_point)))
+        """(scale, zero_point) for signed affine quantisation of the observed range."""
+        q_min, q_max = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
+        r_min = min(self._min if self._initialized else -1.0, 0.0)
+        r_max = max(self._max if self._initialized else 1.0, 0.0)
+        scale = max((r_max - r_min) / (q_max - q_min), 1e-9)
+        zero_point = int(max(q_min, min(q_max, round(q_min - r_min / scale))))
         return scale, zero_point
 
 
 # ── FakeQuantize ──────────────────────────────────────────────────────────────
 
-class FakeQuantize(Module):
-    """Simulate quantization in forward pass, straight-through for backward.
+def fake_quantize(x: Tensor, scale, zero_point, q_min: int, q_max: int) -> Tensor:
+    """Quantise → dequantise with a straight-through gradient inside [q_min, q_max]
+    (the gradient is zero where x was clipped, as in torch.fake_quantize)."""
+    q = vp.round((x / scale + zero_point).detach())
+    qc = vp.clamp(q, q_min, q_max)
+    deq = (qc - zero_point) * scale
+    inside = ((q >= q_min) & (q <= q_max)).float()
+    return x * inside + (deq - x * inside).detach()
 
-    STE: gradient passes through the quantization as if it were the identity.
-    This allows gradient-based training while simulating quantization noise.
+
+class FakeQuantize(Module):
+    """Simulated quantisation in the forward pass, straight-through backward.
 
     Args:
-        bits: quantization bit-width (8, 4, etc.)
-        symmetric: symmetric (zero_point=0) or asymmetric quantization
-        per_channel: per-output-channel scale/zp (for weights) vs per-tensor
-        channel_axis: which axis is the output-channel axis (for per_channel)
+        bits: bit-width (8, 4, ...)
+        symmetric: zero_point = 0 with a range symmetric about 0 (weights), or
+            affine with a tracked min/max (activations)
+        per_channel: a separate scale per slice of ``channel_axis`` (weights)
+        channel_axis: the output-channel axis for per_channel
     """
 
     def __init__(self, bits: int = 8, symmetric: bool = True,
@@ -89,215 +88,119 @@ class FakeQuantize(Module):
         self.per_channel = per_channel
         self.channel_axis = channel_axis
         self.observer = MovingAverageMinMaxObserver()
-        self._modules['observer'] = self.observer
         self.enabled = True
 
+    def qparams(self, x: Tensor):
+        q_min, q_max = -(2 ** (self.bits - 1)), 2 ** (self.bits - 1) - 1
+        with vp.no_grad():
+            if self.symmetric:
+                if self.per_channel:
+                    ax = self.channel_axis % x.ndim
+                    dims = tuple(i for i in range(x.ndim) if i != ax)
+                    amax = vp.amax(x.abs(), dim=dims, keepdim=True) if dims else x.abs()
+                else:
+                    amax = x.abs().max()
+                scale = vp.clamp(amax / q_max, min=1e-9)
+                return scale, 0.0, -q_max, q_max
+            self.observer(x)
+            scale, zp = self.observer.get_scale_zp(self.bits)
+            return scale, float(zp), q_min, q_max
+
     def forward(self, x: Tensor) -> Tensor:
-        """Fake-quantize x: round to nearest integer level, then back to float."""
         if not self.enabled:
             return x
-
-        self.observer(x)
-        d = x._data
-
-        q_min = -(2 ** (self.bits - 1)) if self.symmetric else 0
-        q_max = 2 ** (self.bits - 1) - 1
-
-        if self.per_channel:
-            shape = [-1 if i == self.channel_axis else 1 for i in range(d.ndim)]
-            axis = tuple(i for i in range(d.ndim) if i != self.channel_axis)
-            r_min = d.min(axis=axis, keepdims=True).reshape(shape)
-            r_max = d.max(axis=axis, keepdims=True).reshape(shape)
-        else:
-            r_min = d.min()
-            r_max = d.max()
-
-        from vectorphile._core.ndarray import array as _nd_fq
-        def _fl_fq(dd):
-            if hasattr(dd, 'to_flat_list'): return dd.to_flat_list()
-            return list(dd)
-        df = _fl_fq(d); dsh = d.shape if hasattr(d, 'shape') else (len(df),)
-        r_min_v = r_min if isinstance(r_min, (int, float)) else min(_fl_fq(r_min))
-        r_max_v = r_max if isinstance(r_max, (int, float)) else max(_fl_fq(r_max))
-        if self.symmetric:
-            abs_max = max(abs(r_min_v), abs(r_max_v))
-            scale = abs_max / (q_max + 1e-9)
-            zp = 0
-        else:
-            scale = (r_max_v - r_min_v) / (q_max - q_min + 1e-9)
-            zp = q_min - r_min_v / (scale + 1e-9)
-        # Quantize + dequantize
-        x_fq_fl = [max(float(q_min), min(float(q_max), round(v / (scale + 1e-9) + zp))) for v in df]
-        x_fq_fl = [(v - zp) * scale for v in x_fq_fl]
-        out = Tensor(_nd_fq(x_fq_fl).reshape(dsh))
-        # STE: copy grad_fn so backward gets identity gradient
-        if x.requires_grad:
-            out.requires_grad = True
-            inp_ref = x
-            def bwd(g):
-                # Straight-through: pass grad through quantization unchanged
-                return [g]
-            out.grad_fn = ([x], bwd)
-            out._is_leaf = False
-        return out
+        scale, zp, q_min, q_max = self.qparams(x)
+        return fake_quantize(x, scale, zp, q_min, q_max)
 
 
 # ── QAT-aware layers ──────────────────────────────────────────────────────────
 
 class QATLinear(Module):
-    """Linear layer with fake-quantized weights and activations.
-
-    Args:
-        in_features: input size
-        out_features: output size
-        weight_bits: weight quantization bits
-        act_bits: activation quantization bits
-        bias: use bias term
-    """
+    """Linear layer (weight (out, in)) with fake-quantised weights and outputs."""
 
     def __init__(self, in_features: int, out_features: int,
                  weight_bits: int = 8, act_bits: int = 8, bias: bool = True):
         super().__init__()
-        from vectorphile._core.ndarray import array as _nd_qatl, zeros as _nd_qatl_z
-        s = _math_qat.sqrt(2.0 / in_features)
-        self.weight = Tensor(_nd_qatl([_math_qat.sqrt(-2*_math_qat.log(max(_random_qat.random(),1e-10)))*_math_qat.cos(2*_math_qat.pi*_random_qat.random())*s
-                                       for _ in range(in_features*out_features)]).reshape((in_features, out_features)))
-        self.weight.requires_grad = True
-        self._parameters['weight'] = self.weight
-        self._bias = None
-        if bias:
-            self._bias = Tensor(_nd_qatl_z(out_features, dtype='float32'))
-            self._bias.requires_grad = True
-            self._parameters['bias'] = self._bias
-
+        self.in_features, self.out_features = in_features, out_features
+        k = 1.0 / _math.sqrt(in_features)
+        self.weight = Parameter((vp.rand(out_features, in_features) * 2 - 1) * k)
+        self.bias = Parameter(vp.zeros(out_features)) if bias else None
         self.weight_fq = FakeQuantize(bits=weight_bits, symmetric=True, per_channel=True)
-        self.act_fq    = FakeQuantize(bits=act_bits, symmetric=False)
-        self._modules['weight_fq'] = self.weight_fq
-        self._modules['act_fq']    = self.act_fq
+        self.act_fq = FakeQuantize(bits=act_bits, symmetric=False)
+
+    @property
+    def _bias(self):
+        return self.bias
 
     def forward(self, x: Tensor) -> Tensor:
-        # Fake-quantize weights
-        w_fq = self.weight_fq(self.weight)
-        # Linear
-        out = Tensor(x._data @ w_fq._data)
-        if self._bias is not None:
-            out = Tensor(out._data + self._bias._data)
-        # Fake-quantize activations
-        return self.act_fq(out)
+        return self.act_fq(F.linear(x, self.weight_fq(self.weight), self.bias))
 
 
 class QATConv2d(Module):
-    """Conv2d with fake-quantized weights and activations.
+    """Conv2d with fake-quantised weights and outputs."""
 
-    Args:
-        in_channels, out_channels: channel counts
-        kernel_size: convolution kernel size
-        stride, padding: convolution params
-        weight_bits: weight quantization bits
-        act_bits: activation quantization bits
-    """
-
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3,
-                 stride: int = 1, padding: int = 1,
-                 weight_bits: int = 8, act_bits: int = 8, bias: bool = True):
+    def __init__(self, in_channels: int, out_channels: int, kernel_size=3,
+                 stride=1, padding=1, weight_bits: int = 8, act_bits: int = 8,
+                 bias: bool = True, dilation=1, groups: int = 1):
         super().__init__()
-        self.stride = stride
-        self.padding = padding
-        from vectorphile._core.ndarray import array as _nd_qatc, zeros as _nd_qatc_z
-        s = _math_qat.sqrt(2.0 / (in_channels * kernel_size ** 2))
-        n_wq = out_channels * in_channels * kernel_size * kernel_size
-        self.weight = Tensor(_nd_qatc([_math_qat.sqrt(-2*_math_qat.log(max(_random_qat.random(),1e-10)))*_math_qat.cos(2*_math_qat.pi*_random_qat.random())*s
-                                       for _ in range(n_wq)]).reshape((out_channels, in_channels, kernel_size, kernel_size)))
-        self.weight.requires_grad = True
-        self._parameters['weight'] = self.weight
-        self._bias = None
-        if bias:
-            self._bias = Tensor(_nd_qatc_z(out_channels, dtype='float32'))
-            self._bias.requires_grad = True
-            self._parameters['bias'] = self._bias
-
+        kh, kw = (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
+        self.stride, self.padding, self.dilation, self.groups = stride, padding, dilation, groups
+        k = 1.0 / _math.sqrt(in_channels // groups * kh * kw)
+        self.weight = Parameter((vp.rand(out_channels, in_channels // groups, kh, kw) * 2 - 1) * k)
+        self.bias = Parameter(vp.zeros(out_channels)) if bias else None
         self.weight_fq = FakeQuantize(bits=weight_bits, symmetric=True, per_channel=True)
-        self.act_fq    = FakeQuantize(bits=act_bits, symmetric=False)
-        self._modules['weight_fq'] = self.weight_fq
-        self._modules['act_fq']    = self.act_fq
+        self.act_fq = FakeQuantize(bits=act_bits, symmetric=False)
 
-    def _conv2d(self, x, w):
-        from vectorphile.backend import _numpy_conv2d
-        b = self._bias._data if self._bias is not None else None
-        return _numpy_conv2d(x, w, b, self.stride, self.padding)
+    @property
+    def _bias(self):
+        return self.bias
 
     def forward(self, x: Tensor) -> Tensor:
-        w_fq = self.weight_fq(self.weight)
-        out = Tensor(self._conv2d(x._data, w_fq._data))
+        out = F.conv2d(x, self.weight_fq(self.weight), self.bias, self.stride, self.padding,
+                       self.dilation, self.groups)
         return self.act_fq(out)
 
 
 # ── Model preparation and conversion ─────────────────────────────────────────
 
 def prepare_qat(model: Module, weight_bits: int = 8, act_bits: int = 8) -> Module:
-    """Replace Linear and Conv2d layers in model with QAT-aware versions.
+    """Replace every Linear and Conv2d in ``model`` with its QAT version, keeping weights.
 
-    Preserves existing weights. Returns the same model object (mutated).
-
-    Args:
-        model: Module to prepare
-        weight_bits: quantization bits for weights
-        act_bits: quantization bits for activations
-    Returns:
-        model with QAT layers inserted
+    Returns the same model object (mutated).
     """
-    try:
-        from vectorphile.nn.layers import Linear, Conv2d
-    except ImportError:
-        return model
-
+    from vectorphile.nn.layers import Linear, Conv2d
     for name, module in list(model._modules.items()):
         if isinstance(module, Linear):
-            in_f  = module.weight._data.shape[0]
-            out_f = module.weight._data.shape[1]
-            qat_layer = QATLinear(in_f, out_f, weight_bits, act_bits,
-                                   bias=hasattr(module, 'bias') and module.bias is not None)
-            qat_layer.weight._data = module.weight._data.copy()
-            if qat_layer._bias is not None and hasattr(module, 'bias') and module.bias is not None:
-                qat_layer._bias._data = module.bias._data.copy()
-            setattr(model, name, qat_layer)
-            model._modules[name] = qat_layer
-        elif isinstance(module, Conv2d):
-            # Replace Conv2d with QATConv2d
-            w = module.weight._data
-            oc, ic, kh, kw = w.shape
-            qat_layer = QATConv2d(ic, oc, kh,
-                                   stride=getattr(module, 'stride', 1),
-                                   padding=getattr(module, 'padding', 0),
-                                   weight_bits=weight_bits, act_bits=act_bits)
-            qat_layer.weight._data = w.copy()
-            setattr(model, name, qat_layer)
-            model._modules[name] = qat_layer
+            out_f, in_f = module.weight.shape
+            q = QATLinear(in_f, out_f, weight_bits, act_bits, bias=module.bias is not None)
+        elif isinstance(module, Conv2d) and not isinstance(getattr(module, 'padding', 0), str):
+            oc, icg, kh, kw = module.weight.shape
+            g = getattr(module, 'groups', 1)
+            q = QATConv2d(icg * g, oc, (kh, kw), stride=module.stride, padding=module.padding,
+                          weight_bits=weight_bits, act_bits=act_bits, bias=module.bias is not None,
+                          dilation=getattr(module, 'dilation', 1), groups=g)
         else:
-            # Recurse into submodules
-            prepare_qat(module, weight_bits, act_bits)
+            if module is not None:
+                prepare_qat(module, weight_bits, act_bits)
+            continue
+        with vp.no_grad():
+            q.weight.copy_(module.weight)
+            if module.bias is not None:
+                q.bias.copy_(module.bias)
+        setattr(model, name, q)
     return model
 
 
 def convert_qat(model: Module) -> Module:
-    """Convert QAT fake-quantize layers to real INT8 weights.
-
-    After QAT training is complete, this freezes quantized weights into
-    integer representation (stored as float32 for compatibility).
-
-    Args:
-        model: QAT-prepared Module after training
-    Returns:
-        model with quantized weights (fake-quant disabled)
-    """
-    for name, module in model._modules.items():
+    """Freeze QAT layers: store the quantised weight values and disable fake-quant."""
+    for module in model.modules():
         if isinstance(module, (QATLinear, QATConv2d)):
-            # Apply fake quantization to get the final quantized values
-            with_fq = module.weight_fq(module.weight)
-            module.weight._data = with_fq._data.copy()
-            # Disable fake quantization (use quantized weights as-is)
+            with vp.no_grad():
+                module.weight.copy_(module.weight_fq(module.weight))
             module.weight_fq.enabled = False
-            module.act_fq.enabled    = False
-        else:
-            convert_qat(module)
+            module.act_fq.enabled = False
     return model
+
+
+__all__ = ['MovingAverageMinMaxObserver', 'FakeQuantize', 'fake_quantize',
+           'QATLinear', 'QATConv2d', 'prepare_qat', 'convert_qat']
