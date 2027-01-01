@@ -15,6 +15,7 @@ import io as _io
 import math as _math
 import struct as _struct
 import zipfile as _zipfile
+from array import array as _pyarray
 
 from vectorphile._core import ndarray as _N
 from vectorphile._core import ops as _O
@@ -461,12 +462,25 @@ def _infer(flat):
     return 'int64'
 
 
+_BUFFER = {'b': 'int8', 'B': 'uint8', 'h': 'int16', 'H': 'uint16', 'i': 'int32', 'I': 'uint32', 'l': 'int32', 'L': 'uint32', 'q': 'int64', 'Q': 'uint64', 'f': 'float32', 'd': 'float64', '?': 'bool', 'n': 'int64', 'N': 'uint64'}
+
+
+def _from_buffer(obj):
+    """An array of a Python array, bytearray or memoryview: one copy of its memory, in its own type. None when it has another layout."""
+    m = memoryview(obj); f = m.format.lstrip('@=<'); name = _BUFFER.get(f)
+    if name is None or not m.c_contiguous or not m.nbytes: return None
+    if f in 'lL' and m.itemsize == 8: name = 'int64' if f == 'l' else 'uint64'
+    return frombuffer(m, name).reshape(m.shape)
+
+
 def array(obj, dtype=None, copy=True, ndmin=0, order=None):
     r = _ext_array(obj, dtype, copy)
     if r is not None:
         if r.__class__ is not tuple:
             return r
         obj = r[0]
+    if isinstance(obj, (_pyarray, memoryview, bytearray)):
+        got = _from_buffer(obj); obj = obj if got is None else got
     name = _dtype_name(dtype) if dtype is not None else None
     if isinstance(obj, _CArray):
         if name and not name.startswith('complex'):
@@ -699,11 +713,22 @@ def mean(a, axis=None, dtype=None, out=None, keepdims=False):
     return _py(r) if axis is None and not keepdims else r
 
 
-def average(a, axis=None, weights=None):
+def average(a, axis=None, weights=None, returned=False, *, keepdims=False):
+    a = _num_a(a); ax = axis if axis is None or isinstance(axis, int) else tuple(axis)
     if weights is None:
-        return mean(a, axis)
-    a, w = _float_for_mean(_num_a(a)), _float_for_mean(_num_a(weights))
-    return _py((a * w).sum(axis=axis) / w.sum(axis=axis))
+        m = mean(a, ax, keepdims=keepdims); n = a.size / (m.size if hasattr(m, 'size') else 1)
+        return (m, full(m.shape, n) if hasattr(m, 'shape') and m.shape else float(n)) if returned else m
+    a, w = _float_for_mean(a), _float_for_mean(_num_a(weights))
+    if w.shape != a.shape:                                    # one weight per row (or column) along the averaged axes
+        if ax is None: raise TypeError('Axis must be specified when shapes of a and weights differ.')
+        over = [i % a.ndim for i in (ax if isinstance(ax, tuple) else (ax,))]
+        if tuple(w.shape) != tuple(a.shape[i] for i in over): raise ValueError('Shape of weights must be consistent with shape of a along specified axis.')
+        w = w.transpose(*sorted(range(len(over)), key=over.__getitem__)) if len(over) > 1 else w
+        w = broadcast_to(w.reshape(*[a.shape[i] if i in over else 1 for i in range(a.ndim)]), a.shape)
+    t = w.sum(axis=ax, keepdims=keepdims)
+    if bool(any(asarray(t) == 0)): raise ZeroDivisionError("Weights sum to zero, can't be normalized")
+    m = _py((a * w).sum(axis=ax, keepdims=keepdims) / t)
+    return (m, _py(t)) if returned else m
 
 
 def _ddof_reduce(a, axis, ddof, keepdims, sq, dtype=None, out=None):
@@ -2038,6 +2063,9 @@ class _Linalg:
                 uv, h = kw.pop('compute_uv', args[2] if len(args) > 2 else True), kw.pop('hermitian', args[3] if len(args) > 3 else False); args = args[:2]
                 if h and not uv: return sort(absolute(linalg.eigvalsh(args[0])))[..., ::-1]
                 if not uv: return linalg.svdvals(args[0])
+            if name == 'pinv':                               # a symmetric matrix has the same answer by the general way
+                kw.pop('hermitian', None); rtol = kw.pop('rtol', None); args = args[:2]
+                if rtol is not None: kw['rcond'] = rtol
             if name in ('eig', 'eigvals'): return _Z.real_eig(asarray(args[0]), name == 'eig')
             conv = [_vp.tensor(x) if isinstance(x, (_NDArray, list)) and not isinstance(x, _T) else x for x in args]
             return back(fn(*conv, **kw))

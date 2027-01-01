@@ -724,6 +724,22 @@ class FactorAnalysis(_Projector):
             cov[i][i] += self.noise_variance_[i]
         return cov
 
+    def get_precision(self):
+        """The inverse of get_covariance, through a matrix as small as the number of factors"""
+        import vectorphile.numpy as np
+        W = np.array(self.components_); noise = np.array(self.noise_variance_); S = W / noise
+        return np.diag(1.0 / noise) - S.T @ np.linalg.inv(np.eye(W.shape[0]) + S @ W.T) @ S
+
+    def score_samples(self, X):
+        """The log-likelihood of every row"""
+        import vectorphile.numpy as np
+        from vectorphile.ml._arr import table
+        D = table(X) - np.array(self.mean_); P = self.get_precision()
+        return -0.5 * (D * (D @ P)).sum(axis=1) - 0.5 * (D.shape[1] * math.log(2 * math.pi) - float(np.linalg.slogdet(P)[1]))
+
+    def score(self, X, y=None):
+        return float(self.score_samples(X).mean())
+
 
 def _rotate(W, method, tol=1e-6, max_iter=100):
     k = len(W); p = len(W[0]) if k else 0

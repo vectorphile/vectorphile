@@ -6,6 +6,9 @@ from vectorphile.ml.linear_model import (
 )
 from vectorphile.ml.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis
 from vectorphile.ml.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from vectorphile.ml.forest import RandomTreesEmbedding
+from vectorphile.ml.image import PatchExtractor, extract_patches_2d, grid_to_graph, img_to_graph, reconstruct_from_patches_2d
+from vectorphile.ml.tree_export import export_graphviz, export_text
 from vectorphile.ml.ensemble import (
     RandomForestClassifier, RandomForestRegressor,
     GradientBoostingClassifier, GradientBoostingRegressor,
@@ -23,7 +26,7 @@ from vectorphile.ml.neighbors import (
     RadiusNeighborsClassifier, RadiusNeighborsRegressor, NearestCentroid,
 )
 from vectorphile.ml.naive_bayes import GaussianNB, MultinomialNB, ComplementNB, BernoulliNB, CategoricalNB
-from vectorphile.ml.svm import SVC, SVR, NuSVC, NuSVR, LinearSVC, LinearSVR
+from vectorphile.ml.svm import SVC, SVR, NuSVC, NuSVR, LinearSVC, LinearSVR, l1_min_c
 from vectorphile.ml.preprocessing import (
     StandardScaler, MinMaxScaler, MaxAbsScaler, RobustScaler, Normalizer, Binarizer, LabelEncoder, LabelBinarizer,
     MultiLabelBinarizer, OneHotEncoder, OrdinalEncoder, TargetEncoder, FunctionTransformer, PolynomialFeatures,
@@ -31,7 +34,7 @@ from vectorphile.ml.preprocessing import (
 )
 from vectorphile.ml.impute import SimpleImputer, MissingIndicator, KNNImputer, IterativeImputer
 from vectorphile.ml.compose import ColumnTransformer, make_column_transformer, make_column_selector, TransformedTargetRegressor
-from vectorphile.ml.text import CountVectorizer, TfidfVectorizer, TfidfTransformer, HashingVectorizer, DictVectorizer
+from vectorphile.ml.text import CountVectorizer, TfidfVectorizer, TfidfTransformer, HashingVectorizer, DictVectorizer, FeatureHasher
 from vectorphile.ml.inspection import permutation_importance, partial_dependence
 from vectorphile.ml._sparse import CSR
 from vectorphile.ml.tree import Matrix
@@ -70,6 +73,18 @@ from vectorphile.ml.gaussian_process import (
 from vectorphile.ml.semi_supervised import (
     LabelPropagation, LabelSpreading, SelfTrainingClassifier, CoTraining,
 )
+
+# the rest of scikit-learn's families, tested against it in tests/test_sklearn_api.py
+from vectorphile.ml import (calibration, covariance, cross_decomposition, dummy, exceptions, extras, frozen, isotonic, kernel_approximation, linear_path, multiclass, multioutput, neighbors_extra, pairwise,
+                            random_projection, utils)
+from vectorphile.ml._arr import (BaseEstimator, ClassifierMixin, ClassNamePrefixFeaturesOutMixin, ClusterMixin, DensityMixin, MetaEstimatorMixin, OneToOneFeatureMixin, OutlierMixin, RegressorMixin, TransformerMixin,
+                                 is_clusterer, is_outlier_detector)
+_more = {}
+for _m in (calibration, covariance, cross_decomposition, dummy, exceptions, extras, frozen, isotonic, kernel_approximation, feature_selection, linear_path, multiclass, multioutput, neighbors_extra, pairwise, random_projection, utils,
+           model_selection, metrics):
+    for _n in getattr(_m, '__all__', None) or [k for k, v in vars(_m).items() if not k.startswith('_') and getattr(v, '__module__', None) == _m.__name__]:
+        if _n not in globals(): _more[_n] = globals()[_n] = getattr(_m, _n)
+del _m, _n
 
 __all__ = [
     # Linear
@@ -136,3 +151,6 @@ __all__ = [
     # Semi-supervised
     'LabelPropagation', 'LabelSpreading', 'SelfTrainingClassifier', 'CoTraining',
 ]
+__all__ += sorted(_more) + ['l1_min_c', 'RandomTreesEmbedding', 'PatchExtractor', 'extract_patches_2d', 'grid_to_graph', 'img_to_graph', 'reconstruct_from_patches_2d', 'export_graphviz', 'export_text', 'FeatureHasher',
+                          'ClassifierMixin', 'ClassNamePrefixFeaturesOutMixin', 'ClusterMixin', 'DensityMixin', 'MetaEstimatorMixin', 'OneToOneFeatureMixin', 'OutlierMixin', 'RegressorMixin', 'TransformerMixin',
+                          'is_clusterer', 'is_outlier_detector']

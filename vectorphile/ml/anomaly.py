@@ -1,199 +1,111 @@
-"""Anomaly detection algorithms — pure Python."""
-from vectorphile.ml._base import BaseEstimator
+"""Anomaly detection: isolation forest, local outlier factor, a robust Gaussian envelope and the one-class SVM.
+
+Every detector answers 1 for ordinary rows and -1 for anomalies; score_samples is lower the stranger a row is."""
 import math
-import random as _random
-from typing import Optional
+
+import vectorphile.numpy as np
+from vectorphile.ml._arr import OutlierMixin, fitted, rng, same_width, table, warnings
+from vectorphile.ml._base import BaseEstimator, _available_if
+from vectorphile.ml.covariance import MinCovDet
+from vectorphile.ml.neighbors import _K, _doubles, _ints, _Search
+from vectorphile.ml.tree import ExtraTreeRegressor, Matrix
 
 
-def _dist(a, b):
-    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+def _verdict(d): return np.where(d >= 0, 1, -1).astype('int64')
 
 
-def _mean(vals):
-    return sum(vals) / len(vals) if vals else 0.0
+def _mean_path(n):
+    """The mean depth at which a random tree isolates one of n rows"""
+    n = np.asarray(n, dtype='float64'); m = np.maximum(n, 3.0)
+    return np.where(n <= 1, 0.0, np.where(n <= 2, 1.0, 2.0 * (np.log(m - 1.0) + 0.5772156649015329) - 2.0 * (m - 1.0) / m))
 
 
-def _percentile(vals, q):
-    s = sorted(vals)
-    n = len(s)
-    idx = (q / 100.0) * (n - 1)
-    lo = int(idx)
-    hi = min(lo + 1, n - 1)
-    frac = idx - lo
-    return s[lo] * (1 - frac) + s[hi] * frac
+class IsolationForest(OutlierMixin, BaseEstimator):
+    """Random splits isolate an anomaly after fewer steps than an ordinary row (Liu, Ting and Zhou 2008)"""
+    def __init__(self, *, n_estimators=100, max_samples='auto', contamination='auto', max_features=1.0, bootstrap=False, n_jobs=None, random_state=None, verbose=0, warm_start=False):
+        self.n_estimators = n_estimators; self.max_samples = max_samples; self.contamination = contamination; self.max_features = max_features; self.bootstrap = bootstrap; self.n_jobs = n_jobs
+        self.random_state = random_state; self.verbose = verbose; self.warm_start = warm_start
 
-
-class IsolationTree(BaseEstimator):
-    def __init__(self, max_depth):
-        self.max_depth = max_depth
-
-    def fit(self, X, rng, depth=0):
-        n, p = len(X), len(X[0])
-        self.n_samples = n
-        if depth >= self.max_depth or n <= 1:
-            self.is_leaf = True
-            return self
-        self.is_leaf = False
-        self.feat = rng.randint(0, p - 1)
-        col = [X[i][self.feat] for i in range(n)]
-        mn, mx = min(col), max(col)
-        if mn >= mx:
-            self.is_leaf = True
-            return self
-        self.thresh = rng.uniform(mn, mx)
-        left = [X[i] for i in range(n) if X[i][self.feat] < self.thresh]
-        right = [X[i] for i in range(n) if X[i][self.feat] >= self.thresh]
-        self.left = IsolationTree(self.max_depth).fit(left or X, rng, depth + 1)
-        self.right = IsolationTree(self.max_depth).fit(right or X, rng, depth + 1)
+    def fit(self, X, y=None, sample_weight=None):
+        X = table(X); n, p = X.shape; self.n_features_in_ = p; g = rng(self.random_state); m = self.max_samples; c = self.contamination
+        if c != 'auto' and not 0 < c <= 0.5: raise ValueError(f"contamination must be 'auto' or between 0 and 0.5, not {c!r}")
+        if m == 'auto': m = min(256, n)
+        elif isinstance(m, float): m = max(1, int(m * n))
+        elif m > n: warnings.warn(f'max_samples ({m}) is greater than the total number of samples ({n}). max_samples will be set to n_samples for estimation.', stacklevel=2); m = n
+        self.max_samples_ = m; k = self.max_features if isinstance(self.max_features, int) else max(1, int(self.max_features * p)); deep = int(math.ceil(math.log2(max(m, 2)))); w = None
+        if sample_weight is not None: w = np.asarray(sample_weight, dtype='float64'); w = w / w.sum()
+        keep = self.warm_start and hasattr(self, 'estimators_'); self.estimators_ = self.estimators_ if keep else []; self.estimators_features_ = self.estimators_features_ if keep else []
+        for _ in range(self.n_estimators - len(self.estimators_)):
+            rows = g.randint(0, n, m) if self.bootstrap and w is None else g.choice(n, m, replace=self.bootstrap, p=w) if w is not None else g.permutation(n)[:m]
+            cols = np.sort(g.permutation(p)[:k]); part = X[rows][:, cols]
+            self.estimators_.append(ExtraTreeRegressor(max_features=1, max_depth=deep, random_state=int(g.randint(0, 2 ** 31 - 1))).fit(part, g.uniform(size=m))); self.estimators_features_.append(cols)
+        self._paths = [np.asarray(t.tree_.depths(), dtype='float64') + _mean_path(t.tree_.n_node_samples) for t in self.estimators_]
+        self.offset_ = -0.5 if c == 'auto' else float(np.percentile(self.score_samples(X), 100.0 * c))
         return self
-
-    def path_length(self, x, depth=0):
-        if self.is_leaf:
-            # Correction for subtree size
-            n = self.n_samples
-            if n <= 1:
-                return float(depth)
-            H = math.log(n - 1) + 0.5772156649
-            return depth + 2 * H - 2 * (n - 1) / n
-        if x[self.feat] < self.thresh:
-            return self.left.path_length(x, depth + 1)
-        return self.right.path_length(x, depth + 1)
-
-
-class IsolationForest(BaseEstimator):
-    def __init__(self, n_estimators=100, max_samples='auto', contamination=0.1,
-                 random_state=None, max_features=1.0):
-        self.n_estimators = n_estimators
-        self.max_samples = max_samples
-        self.contamination = contamination
-        self.random_state = random_state
-
-    def fit(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        n = len(X2)
-        rng = _random.Random(self.random_state)
-        if self.max_samples == 'auto':
-            n_samples = min(256, n)
-        else:
-            n_samples = int(self.max_samples * n) if isinstance(self.max_samples, float) else self.max_samples
-        max_depth = int(math.ceil(math.log2(n_samples))) if n_samples > 1 else 1
-        self.estimators_ = []
-        for _ in range(self.n_estimators):
-            idxs = rng.sample(range(n), min(n_samples, n))
-            Xs = [X2[i] for i in idxs]
-            tree = IsolationTree(max_depth).fit(Xs, rng)
-            self.estimators_.append(tree)
-        scores = self._score_samples(X2)
-        self.threshold_ = _percentile(scores, int(self.contamination * 100))
-        return self
-
-    def _c(self, n):
-        if n <= 1:
-            return 1.0
-        H = math.log(n - 1) + 0.5772156649
-        return 2 * H - 2 * (n - 1) / n
-
-    def _score_samples(self, X2):
-        n_est = len(self.estimators_)
-        c_n = self._c(len(X2))
-        scores = []
-        for x in X2:
-            avg_path = _mean([tree.path_length(x) for tree in self.estimators_])
-            scores.append(2 ** (-avg_path / (c_n + 1e-10)))
-        return scores
 
     def score_samples(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        return [-s for s in self._score_samples(X2)]
+        """Minus the anomaly score of the paper: near -1 for anomalies, above -0.5 for ordinary rows"""
+        fitted(self, 'estimators_'); X = same_width(self, table(X)); total = np.zeros(X.shape[0]); whole = Matrix(X)
+        for t, cols, path in zip(self.estimators_, self.estimators_features_, self._paths): total = total + path[t.apply(whole if len(cols) == X.shape[1] else X[:, cols])]
+        unit = float(_mean_path(self.max_samples_)) * len(self.estimators_)
+        return -(2.0 ** (-total / unit)) if unit else -np.ones(X.shape[0])
 
-    def decision_function(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        scores = self._score_samples(X2)
-        return [-(s - self.threshold_) for s in scores]
-
-    def predict(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        scores = self._score_samples(X2)
-        return [1 if s <= self.threshold_ else -1 for s in scores]
-
-    def fit_predict(self, X):
-        return self.fit(X).predict(X)
+    def decision_function(self, X): return self.score_samples(X) - self.offset_
+    def predict(self, X): return _verdict(self.decision_function(X))
 
 
-class LocalOutlierFactor(BaseEstimator):
-    def __init__(self, n_neighbors=20, contamination=0.1, metric='minkowski', p=2):
-        self.n_neighbors = n_neighbors
-        self.contamination = contamination
+_novel = _available_if(lambda self: self.novelty)
 
-    def fit(self, X):
-        self.X_train_ = [[float(v) for v in row] for row in X]
+
+class LocalOutlierFactor(_Search):
+    """How much sparser a row's surroundings are than its neighbours' (Breunig et al. 2000). novelty=True judges new rows, False the rows it was fitted on"""
+    _estimator_type = 'outlier_detector'
+    def __init__(self, n_neighbors=20, *, algorithm='auto', leaf_size=30, metric='minkowski', p=2, metric_params=None, contamination='auto', novelty=False, n_jobs=None):
+        self.n_neighbors = n_neighbors; self.algorithm = algorithm; self.leaf_size = leaf_size; self.metric = metric; self.p = p; self.metric_params = metric_params; self.contamination = contamination; self.novelty = novelty; self.n_jobs = n_jobs
+
+    def _near(self, X):
+        k = self.n_neighbors_; Q, own = self._query(X); T = self._fit_X; d, i = _K.knn(T.flat(), T.n, Q.flat(), Q.n, T.p, k, self._code[0], self._code[1], int(own))
+        return np.array(_doubles(d)).reshape(Q.n, k), np.array(_ints(i)).reshape(Q.n, k)
+
+    def _density(self, d, i): return 1.0 / (np.maximum(d, self._reach[i]).mean(axis=1) + 1e-10)
+
+    def fit(self, X, y=None):
+        self._fit_rows(X); n = self.n_samples_fit_; c = self.contamination
+        if c != 'auto' and not 0 < c <= 0.5: raise ValueError(f"contamination must be 'auto' or between 0 and 0.5, not {c!r}")
+        if n < 2: raise ValueError('LocalOutlierFactor needs at least two rows.')
+        if self.n_neighbors > n: warnings.warn(f'n_neighbors ({self.n_neighbors}) is greater than the total number of samples ({n}). n_neighbors will be set to (n_samples - 1) for estimation.', stacklevel=2)
+        self.n_neighbors_ = max(1, min(self.n_neighbors, n - 1)); d, i = self._near(None); self._reach = d[:, -1]; self._lrd = self._density(d, i)
+        self.negative_outlier_factor_ = -(self._lrd[i] / self._lrd[:, None]).mean(axis=1); self.offset_ = -1.5 if c == 'auto' else float(np.percentile(self.negative_outlier_factor_, 100.0 * c))
+        if not self.novelty and float(self.negative_outlier_factor_.min()) < -1e7: warnings.warn('Duplicate values are leading to incorrect results. Increase the number of neighbors for more accurate results.', stacklevel=2)
         return self
 
-    def _knn(self, x, k):
-        dists = [(i, _dist(x, xtr)) for i, xtr in enumerate(self.X_train_)]
-        dists.sort(key=lambda t: t[1])
-        return dists[:k]
+    @_available_if(lambda self: not self.novelty)
+    def fit_predict(self, X, y=None):
+        self.fit(X); return _verdict(self.negative_outlier_factor_ - self.offset_)
 
-    def _lrd(self, x):
-        nbrs = self._knn(x, self.n_neighbors)
-        reach_dists = []
-        for i, d in nbrs:
-            k_dist_i = self._knn(self.X_train_[i], self.n_neighbors)[-1][1]
-            reach_dists.append(max(d, k_dist_i))
-        avg_reach = _mean(reach_dists)
-        return 1.0 / (avg_reach + 1e-10)
-
-    def fit_predict(self, X):
-        self.fit(X)
-        X2 = [[float(v) for v in row] for row in X]
-        lrd_vals = [self._lrd(x) for x in X2]
-        lof_scores = []
-        for i, x in enumerate(X2):
-            nbrs = self._knn(x, self.n_neighbors)
-            lof = _mean([lrd_vals[j] for j, _ in nbrs]) / (lrd_vals[i] + 1e-10)
-            lof_scores.append(lof)
-        threshold = _percentile(lof_scores, (1 - self.contamination) * 100)
-        return [1 if s <= threshold else -1 for s in lof_scores]
-
-    def predict(self, X):
-        return self.fit_predict(X)
+    @_novel
+    def score_samples(self, X): d, i = self._near(X); return -(self._lrd[i] / self._density(d, i)[:, None]).mean(axis=1)
+    @_novel
+    def decision_function(self, X): return self.score_samples(X) - self.offset_
+    @_novel
+    def predict(self, X): return _verdict(self.decision_function(X))
 
 
-class EllipticEnvelope(BaseEstimator):
-    def __init__(self, contamination=0.1, support_fraction=None, random_state=None):
-        self.contamination = contamination
-        self.random_state = random_state
+class EllipticEnvelope(OutlierMixin, MinCovDet):
+    """Rows far from a robustly fitted Gaussian"""
+    def __init__(self, *, store_precision=True, assume_centered=False, support_fraction=None, contamination=0.1, random_state=None):
+        super().__init__(store_precision=store_precision, assume_centered=assume_centered, support_fraction=support_fraction, random_state=random_state); self.contamination = contamination
 
-    def fit(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        n, p = len(X2), len(X2[0])
-        # Estimate mean and covariance
-        self.location_ = [sum(X2[i][j] for i in range(n)) / n for j in range(p)]
-        Xc = [[X2[i][j] - self.location_[j] for j in range(p)] for i in range(n)]
-        # Diagonal covariance approximation
-        self._cov_diag = [sum(Xc[i][j] ** 2 for i in range(n)) / max(n - 1, 1) + 1e-6
-                          for j in range(p)]
-        # Compute Mahalanobis distances on training set
-        dists = [sum((X2[i][j] - self.location_[j]) ** 2 / self._cov_diag[j]
-                      for j in range(p)) for i in range(n)]
-        self.threshold_ = _percentile(dists, (1 - self.contamination) * 100)
-        return self
+    def fit(self, X, y=None): super().fit(X); self.offset_ = float(np.percentile(-self.dist_, 100.0 * self.contamination)); return self
+    def score_samples(self, X): return -self.mahalanobis(X)
+    def decision_function(self, X): return self.score_samples(X) - self.offset_
+    def predict(self, X): return _verdict(self.decision_function(X))
 
-    def decision_function(self, X):
-        X2 = [[float(v) for v in row] for row in X]
-        p = len(X2[0])
-        dists = [sum((X2[i][j] - self.location_[j]) ** 2 / self._cov_diag[j]
-                      for j in range(p)) for i in range(len(X2))]
-        return [self.threshold_ - d for d in dists]
-
-    def predict(self, X):
-        df = self.decision_function(X)
-        return [1 if v >= 0 else -1 for v in df]
-
-    def fit_predict(self, X):
-        return self.fit(X).predict(X)
+    def score(self, X, y, sample_weight=None):
+        from vectorphile.ml.metrics import accuracy_score
+        return float(accuracy_score(y.tolist() if hasattr(y, 'tolist') else y, self.predict(X).tolist(), sample_weight=sample_weight))
 
 
-from vectorphile.ml.svm import OneClassSVM  # noqa: E402,F401  (the real libsvm one-class solver)
+from vectorphile.ml.svm import OneClassSVM  # noqa: E402,F401  (libsvm's one-class solver)
 
-
+__all__ = ['IsolationForest', 'LocalOutlierFactor', 'EllipticEnvelope', 'OneClassSVM']

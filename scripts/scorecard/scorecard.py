@@ -46,7 +46,7 @@ HOMES = dict(jax=['vectorphile.jax', 'vectorphile.numpy', 'vectorphile.scipy.spe
              optax=['vectorphile.optax'], sklearn=['vectorphile.ml'], statsmodels=['vectorphile.statsmodels.api', 'vectorphile.statsmodels.tsa.api', 'vectorphile.statsmodels.stats.api'], cuml=['vectorphile.ml'], skimage=['vectorphile.image', 'vectorphile.cv', 'vectorphile.scipy.ndimage'],
              onnxruntime=['vectorphile.onnxruntime'])
 # library -> the test that compares vectorphile with results the original returned (stored under tests/)
-RECORDED = dict(optax='tests/test_optax.py::test_same_as_optax', statsmodels='tests/test_statsmodels.py::test_same_as_statsmodels', onnxruntime='tests/test_onnxruntime_api.py::test_same_as_onnxruntime')
+RECORDED = dict(optax='tests/test_optax.py::test_same_as_optax', scikit_learn='tests/test_sklearn_api.py::test_same_as_scikit_learn', statsmodels='tests/test_statsmodels.py::test_same_as_statsmodels', onnxruntime='tests/test_onnxruntime_api.py::test_same_as_onnxruntime')
 
 
 def module(name):

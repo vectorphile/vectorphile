@@ -491,6 +491,11 @@ class AdaBoostRegressor(BaseEstimator):
         for k in range(1, len(self.estimators_) + 1):
             yield self._median(M, k)
 
+    def staged_score(self, X, y, sample_weight=None):
+        """R2 after every round"""
+        for p in self.staged_predict(X):
+            yield _r2(p, [float(v) for v in _list(y)], _list(sample_weight) if sample_weight is not None else None)
+
     @property
     def feature_importances_(self):
         tw = sum(self.estimator_weights_)
@@ -506,6 +511,10 @@ class AdaBoostRegressor(BaseEstimator):
 
 # ---------------------------------------------------------------- voting and stacking
 class _Named(BaseEstimator):
+    def fit_transform(self, X, y=None, **fit_params):
+        """What every model says about the rows it was fitted on"""
+        return self.fit(X, y, **fit_params).transform(X)
+
     def get_params(self, deep=True):
         out = super().get_params(deep=False)
         if deep:

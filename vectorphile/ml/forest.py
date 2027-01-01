@@ -148,6 +148,20 @@ class _Forest:
         mu = sum(ys) / len(ys)
         return 1 - sum((a - b) ** 2 for a, b in zip(ys, pred)) / (sum((a - mu) ** 2 for a in ys) + 1e-12)
 
+    def apply(self, X):
+        """The leaf every row ends in, one column per tree"""
+        import vectorphile.numpy as np
+        M = Matrix(X)
+        return np.stack([t.apply(M) for t in self.estimators_], axis=1)
+
+    def decision_path(self, X):
+        """(rows by the nodes of all trees, where every tree's nodes begin)"""
+        import vectorphile.numpy as np
+        from vectorphile.scipy.sparse import hstack
+        M = Matrix(X)
+        parts = [t.decision_path(M) for t in self.estimators_]
+        return hstack(parts).tocsr(), np.cumsum(np.array([0] + [p.shape[1] for p in parts]))
+
     def _mean_raw(self, X):
         M = Matrix(X)
         total = None
@@ -169,6 +183,11 @@ class _ForestClassifier(_Forest):
         raw, n = self._mean_raw(X)
         K = self.n_classes_
         return [raw[i * K:(i + 1) * K] for i in range(n)]
+
+    def predict_log_proba(self, X):
+        import vectorphile.numpy as np
+        with np.errstate(divide='ignore'):
+            return np.log(np.array(self.predict_proba(X)))
 
     def predict(self, X):
         return [self.classes_[max(range(len(p)), key=p.__getitem__)] for p in self.predict_proba(X)]
@@ -224,3 +243,41 @@ class ExtraTreesRegressor(_ForestRegressor):
                  min_impurity_decrease=0.0, oob_score=False):
         super().__init__(n_estimators, criterion, max_depth, min_samples_split, min_samples_leaf, max_features, bootstrap,
                          max_samples, random_state, n_jobs, None, min_impurity_decrease, oob_score)
+
+
+class RandomTreesEmbedding(_Forest):
+    """Rows as the leaves they reach in trees of random splits: a sparse table of ones, one per tree"""
+    _tree = ExtraTreeRegressor
+
+    def __init__(self, n_estimators=100, *, max_depth=5, min_samples_split=2, min_samples_leaf=1, min_impurity_decrease=0.0, sparse_output=True, n_jobs=None, random_state=None):
+        super().__init__(n_estimators, None, max_depth, min_samples_split, min_samples_leaf, 1, False, None, random_state, n_jobs, None, min_impurity_decrease)
+        self.sparse_output = sparse_output
+
+    _PARAMS = ('n_estimators', 'max_depth', 'min_samples_split', 'min_samples_leaf', 'min_impurity_decrease', 'sparse_output', 'n_jobs', 'random_state')
+
+    def fit(self, X, y=None, sample_weight=None):
+        M = Matrix(X)
+        draw = _random.Random(self.random_state)
+        super().fit(M, [draw.random() for _ in range(M.n)], sample_weight)
+        self._leaves = [[k for k, v in enumerate(t.tree_.children_left.tolist()) if v < 0] for t in self.estimators_]
+        self._n_features_out = sum(map(len, self._leaves))
+        return self
+
+    def transform(self, X):
+        import vectorphile.numpy as np
+        from vectorphile.scipy.sparse import csr_matrix
+        leaf = self.apply(X)
+        n, k = leaf.shape
+        cols, start = [], 0
+        for j, own in enumerate(self._leaves):
+            cols.append(np.searchsorted(np.array(own), leaf[:, j]) + start)
+            start += len(own)
+        out = csr_matrix((np.ones(n * k), np.stack(cols, axis=1).reshape(-1), np.arange(0, n * k + 1, k)), shape=(n, start))
+        return out if self.sparse_output else out.toarray()
+
+    def fit_transform(self, X, y=None, sample_weight=None):
+        return self.fit(X, y, sample_weight).transform(X)
+
+    def get_feature_names_out(self, input_features=None):
+        import vectorphile.numpy as np
+        return np.asarray([f'randomtreesembedding_{t}_{k}' for t, own in enumerate(self._leaves) for k in own], dtype=object)

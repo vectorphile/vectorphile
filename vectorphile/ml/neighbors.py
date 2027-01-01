@@ -8,7 +8,7 @@ itself. The search is brute force in C, parallel over queries.
 import array as _array
 import math
 
-from vectorphile.ml._base import BaseEstimator, accuracy, r2
+from vectorphile.ml._base import BaseEstimator, _available_if, accuracy, r2
 from vectorphile.ml.tree import Matrix, _vector
 
 try:
@@ -94,6 +94,19 @@ class _Search(BaseEstimator):
         """Rows of {column: value} (sparse adjacency): 1.0 or the distance for each neighbour."""
         dist, idx = self.kneighbors(X, n_neighbors)
         return [{j: (1.0 if mode == 'connectivity' else dv) for j, dv in zip(ix, ds)} for ds, ix in zip(dist, idx)]
+
+
+def _radius_graph(self, X=None, radius=None, mode='connectivity', sort_results=False):
+    """A sparse table of rows by training rows: 1, or the distance, where one lies within the radius"""
+    import vectorphile.numpy as np
+    from vectorphile.scipy.sparse import csr_matrix
+    if mode not in ('connectivity', 'distance'):
+        raise ValueError(f'Unsupported mode {mode!r}; use "connectivity" or "distance".')
+    dist, idx = self.radius_neighbors(X, radius)
+    ptr = [0]
+    for r in idx: ptr.append(ptr[-1] + len(r))
+    flat = [1.0] * ptr[-1] if mode == 'connectivity' else [v for r in dist for v in r]
+    return csr_matrix((np.array(flat, dtype='float64'), np.array([j for r in idx for j in r], dtype='int64'), np.array(ptr, dtype='int64')), shape=(len(idx), self.n_samples_fit_))
 
 
 class NearestNeighbors(_Search):
@@ -260,12 +273,16 @@ class RadiusNeighborsRegressor(_Regressor, _Search):
         return self._average(dist, idx)
 
 
+_euclid = _available_if(lambda self: self.metric == 'euclidean')
+
+
 class NearestCentroid(BaseEstimator):
     """Nearest centroid (Rocchio) classifier, with optional shrunken centroids (Tibshirani et al. 2002)."""
 
-    def __init__(self, metric='euclidean', shrink_threshold=None):
+    def __init__(self, metric='euclidean', shrink_threshold=None, priors='uniform'):
         self.metric = metric
         self.shrink_threshold = shrink_threshold
+        self.priors = priors
 
     def fit(self, X, y):
         M = Matrix(X)
@@ -298,14 +315,19 @@ class NearestCentroid(BaseEstimator):
                     c[j] += flat[i * p + j]
             for k in range(K):
                 cent[k] = [v / cnt[k] for v in cent[k]]
+        prior = [c / n for c in cnt] if self.priors == 'empirical' else [1.0 / K] * K if self.priors == 'uniform' else [float(v) for v in self.priors]
+        if len(prior) != K or min(prior) < 0:
+            raise ValueError('priors must be non-negative, one for each class.')
+        self.class_prior_ = [v / sum(prior) for v in prior]
+        var = [0.0] * p
+        for i in range(n):
+            c = cent[yi[i]]
+            for j in range(p):
+                var[j] += (flat[i * p + j] - c[j]) ** 2
+        self.within_class_std_dev_ = [math.sqrt(v / (n - K)) if n > K else 0.0 for v in var]
         if self.shrink_threshold:
             mean = [sum(flat[i * p + j] for i in range(n)) / n for j in range(p)]
-            var = [0.0] * p
-            for i in range(n):
-                c = cent[yi[i]]
-                for j in range(p):
-                    var[j] += (flat[i * p + j] - c[j]) ** 2
-            s = [math.sqrt(v / (n - K)) for v in var]
+            s = self.within_class_std_dev_
             ss = sorted(s)
             med = ss[p // 2] if p % 2 else 0.5 * (ss[p // 2 - 1] + ss[p // 2])
             s = [v + med for v in s]
@@ -323,13 +345,40 @@ class NearestCentroid(BaseEstimator):
     def predict(self, X):
         if not hasattr(self, '_C'):
             raise RuntimeError('NearestCentroid is not fitted yet; call fit() first.')
+        if max(self.class_prior_) - min(self.class_prior_) > 1e-8:
+            return [self.classes_[int(k)] for k in self._scores(X).argmax(axis=1).tolist()]
         Q = Matrix(X)
         _, i = _K.knn(self._C, len(self.classes_), Q.flat(), Q.n, Q.p, 1, 0 if self.metric == 'euclidean' else 1, 2.0, 0)
         return [self.classes_[j] for j in _ints(i)]
 
+    def _scores(self, X):
+        """Minus the squared distance to each centroid, in units of the spread inside the classes, plus twice the log of its prior"""
+        import vectorphile.numpy as np
+        from vectorphile.ml.pairwise import pairwise_distances
+        X = np.array(Matrix(X).flat()).reshape(-1, self.n_features_in_); s = np.array(self.within_class_std_dev_); s = np.where(s == 0, 1.0, s)
+        return -pairwise_distances(X / s, np.array(self.centroids_) / s, metric=self.metric) ** 2 + 2 * np.log(np.array(self.class_prior_))
+
+    @_euclid
+    def decision_function(self, X):
+        s = self._scores(X)
+        return s[:, 1] - s[:, 0] if len(self.classes_) == 2 else s
+
+    @_euclid
+    def predict_log_proba(self, X):
+        import vectorphile.numpy as np
+        s = self._scores(X); s = s - s.max(axis=1, keepdims=True)
+        return s - np.log(np.exp(s).sum(axis=1, keepdims=True))
+
+    @_euclid
+    def predict_proba(self, X):
+        import vectorphile.numpy as np
+        return np.exp(self.predict_log_proba(X))
+
     def score(self, X, y, sample_weight=None):
         return accuracy(self.predict(X), y, sample_weight)
 
+
+NearestNeighbors.radius_neighbors_graph = RadiusNeighborsClassifier.radius_neighbors_graph = RadiusNeighborsRegressor.radius_neighbors_graph = _radius_graph
 
 __all__ = ['NearestNeighbors', 'KNeighborsClassifier', 'KNeighborsRegressor', 'RadiusNeighborsClassifier',
            'RadiusNeighborsRegressor', 'NearestCentroid']

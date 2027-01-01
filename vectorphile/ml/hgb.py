@@ -281,6 +281,17 @@ class _ClassifierMixin:
     def predict(self, X):
         return [self.classes_[max(range(len(r)), key=r.__getitem__)] for r in self.predict_proba(X)]
 
+    def predict_log_proba(self, X):
+        import vectorphile.numpy as np
+        with np.errstate(divide='ignore'):
+            return np.log(np.array(self.predict_proba(X)))
+
+    def staged_decision_function(self, X):
+        """decision_function after every round"""
+        for t in range(1, self.n_iter_ + 1):
+            raw = self._raw(X, t * self._KT)
+            yield [r[0] for r in raw] if self._KT == 1 else raw
+
     def staged_predict_proba(self, X):
         for t in range(1, self.n_iter_ + 1):
             yield self._proba_rows(self._raw(X, t * self._KT))

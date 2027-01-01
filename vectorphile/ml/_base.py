@@ -73,10 +73,9 @@ class _available_if:
         self.check = check
 
     def __call__(self, fn):
-        self.fn = fn
-        self.__doc__ = fn.__doc__
-        self.name = fn.__name__
-        return self
+        m = _available_if(self.check)                 # a new one each time, so one check can guard several methods
+        m.fn, m.__doc__, m.name = fn, fn.__doc__, fn.__name__
+        return m
 
     def __set_name__(self, owner, name):
         self.name = name
@@ -112,13 +111,13 @@ def clone(est, *, safe=True):
     """A new, unfitted estimator with the same parameters (estimators inside lists, tuples and dicts are cloned too)."""
     if isinstance(est, (list, tuple, set, frozenset)):
         return type(est)(clone(e, safe=safe) for e in est)
+    if hasattr(type(est), '__sklearn_clone__'):
+        return est.__sklearn_clone__()
     if not hasattr(est, 'get_params') or isinstance(est, type):
         if not safe:
             import copy
             return copy.deepcopy(est)
         raise TypeError(f'Cannot clone object {est!r}: it does not implement get_params.')
-    if hasattr(est, '__sklearn_clone__') and not isinstance(est, BaseEstimator):
-        return est.__sklearn_clone__()
     params = {k: _clone_param(v) for k, v in est.get_params(deep=False).items()}
     return type(est)(**params)
 

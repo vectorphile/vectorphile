@@ -59,14 +59,41 @@ def _to_list(y):
 
 
 def _rng(random_state):
+    """A NumPy RandomState, so that a seed gives the very splits scikit-learn gives for it"""
+    from vectorphile.numpy.random import RandomState
+    if random_state is None or isinstance(random_state, int):
+        return RandomState(random_state)
     if isinstance(random_state, _random.Random):
+        return RandomState(random_state.getrandbits(31))
+    if hasattr(random_state, 'permutation') and hasattr(random_state, 'randint'):
         return random_state
-    if random_state is not None and not isinstance(random_state, int):
-        if hasattr(random_state, 'integers'):
-            return _random.Random(int(random_state.integers(0, 2 ** 31 - 1)))
-        if hasattr(random_state, 'randint'):
-            return _random.Random(int(random_state.randint(0, 2 ** 31 - 1)))
-    return _random.Random(random_state)
+    if hasattr(random_state, 'integers'):
+        return RandomState(int(random_state.integers(0, 2 ** 31 - 1)))
+    raise ValueError(f'{random_state!r} cannot be used to seed a numpy.random.RandomState instance')
+
+
+def sample_without_replacement(n_population, n_samples, random_state=None):
+    """n_samples different whole numbers below n_population"""
+    rng = _rng(random_state)
+    if n_samples > n_population:
+        raise ValueError('n_population should be greater or equal than n_samples')
+    if n_population and 0.01 < n_samples / n_population < 0.99:
+        return rng.permutation(n_population).tolist()[:n_samples]
+    out, seen = [], set()
+    for _ in range(n_samples):
+        j = int(rng.randint(n_population))
+        while j in seen:
+            j = int(rng.randint(n_population))
+        seen.add(j); out.append(j)
+    return out
+
+
+def _draw(dist, rng):
+    """one value of a distribution; real SciPy takes only its own kind of generator, so it gets a seed"""
+    try:
+        return dist.rvs(random_state=rng)
+    except (ValueError, TypeError):
+        return dist.rvs(random_state=int(rng.randint(0, 2 ** 31 - 1)))
 
 
 def _label_key(v):
@@ -113,7 +140,7 @@ def _approximate_mode(counts, n_draws, rng):
         for value in sorted(set(rem), reverse=True):
             inds = [i for i, r in enumerate(rem) if r == value]
             add = min(len(inds), need)
-            for i in rng.sample(inds, add):
+            for i in (rng.choice(inds, size=add, replace=False).tolist()):
                 floored[i] += 1
             need -= add
             if need == 0:
@@ -270,11 +297,14 @@ class GroupKFold(_Splitter):
         size = [0] * len(uniq)
         for c in codes:
             size[c] += 1
-        order = list(range(len(uniq)))
-        if self.shuffle:
-            _rng(self.random_state).shuffle(order)
-        else:
-            order.sort(key=lambda c: -size[c])
+        if self.shuffle:                                                  # the shuffled groups are cut into n_splits equal runs
+            order = _rng(self.random_state).permutation(len(uniq)).tolist()
+            q, more = divmod(len(uniq), self.n_splits); at = 0
+            for f in range(self.n_splits):
+                take = set(order[at:at + q + (f < more)]); at += q + (f < more)
+                yield [i for i, c in enumerate(codes) if c not in take], [i for i, c in enumerate(codes) if c in take]
+            return
+        order = sorted(range(len(uniq)), key=size.__getitem__)[::-1]      # largest first; of equal groups the last first
         fold_of = [0] * len(uniq); load = [0] * self.n_splits
         for c in order:
             f = min(range(self.n_splits), key=load.__getitem__)
@@ -319,7 +349,7 @@ class _Repeated(_Splitter):
     def split(self, X, y=None, groups=None):
         rng = _rng(self.random_state)
         for _ in range(self.n_repeats):
-            cv = self._cv(self.n_splits, shuffle=True, random_state=rng.getrandbits(31))
+            cv = self._cv(self.n_splits, shuffle=True, random_state=rng)
             yield from cv.split(X, y, groups)
 
 
@@ -456,15 +486,15 @@ class ParameterSampler:
             if n < self.n_iter:
                 warnings.warn(f'The total space of parameters {n} is smaller than n_iter={self.n_iter}. Running {n} iterations. '
                               'For exhaustive searches, use GridSearchCV.', UserWarning, stacklevel=2)
-            for i in rng.sample(range(n), min(n, self.n_iter)):
+            for i in sample_without_replacement(n, min(n, self.n_iter), rng):
                 yield grid[i]
             return
         for _ in range(self.n_iter):
-            d = rng.choice(self.param_distributions)
+            d = self.param_distributions[int(rng.randint(0, len(self.param_distributions)))]
             out = {}
             for k in sorted(d):
                 v = d[k]
-                out[k] = v.rvs(random_state=rng) if hasattr(v, 'rvs') else rng.choice(list(v))
+                out[k] = _draw(v, rng) if hasattr(v, 'rvs') else list(v)[int(rng.randint(len(v)))]
             yield out
 
     def __len__(self):
@@ -752,6 +782,9 @@ class BaseSearchCV(BaseEstimator):
     def decision_function(self, X):
         return self._best('decision_function').decision_function(X)
 
+    def score_samples(self, X):
+        return self._best('score_samples').score_samples(X)
+
     def transform(self, X):
         return self._best('transform').transform(X)
 
@@ -805,3 +838,14 @@ __all__ = ['train_test_split', 'KFold', 'StratifiedKFold', 'GroupKFold', 'Shuffl
            'RepeatedStratifiedKFold', 'LeaveOneOut', 'TimeSeriesSplit', 'PredefinedSplit', 'check_cv', 'ParameterGrid',
            'ParameterSampler', 'cross_val_score', 'cross_validate', 'cross_val_predict', 'learning_curve', 'validation_curve',
            'GridSearchCV', 'RandomizedSearchCV']
+
+
+from vectorphile.ml.model_selection_extra import (  # noqa: E402,F401  (it builds on the classes above)
+    FixedThresholdClassifier, GroupShuffleSplit, LeaveOneGroupOut, LeavePGroupsOut, LeavePOut, StratifiedGroupKFold,
+    TunedThresholdClassifierCV, permutation_test_score,
+)
+__all__ += ['FixedThresholdClassifier', 'GroupShuffleSplit', 'LeaveOneGroupOut', 'LeavePGroupsOut', 'LeavePOut', 'StratifiedGroupKFold', 'TunedThresholdClassifierCV', 'permutation_test_score']
+
+
+from vectorphile.ml.halving import HalvingGridSearchCV, HalvingRandomSearchCV  # noqa: E402,F401
+__all__ += ['HalvingGridSearchCV', 'HalvingRandomSearchCV']

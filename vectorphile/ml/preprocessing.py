@@ -279,6 +279,11 @@ class StandardScaler(_TransformerMixin, BaseEstimator):
         return _affine(M, shift, scale, inv=True)
 
 
+def _either(pick, a, b):
+    """min or max of each pair; a gap (NaN) gives way to the other value"""
+    return [y if x != x else x if y != y else pick(x, y) for x, y in zip(a, b)]
+
+
 class MinMaxScaler(_TransformerMixin, BaseEstimator):
     def __init__(self, feature_range=(0, 1), *, copy=True, clip=False):
         self.feature_range = feature_range
@@ -291,13 +296,28 @@ class MinMaxScaler(_TransformerMixin, BaseEstimator):
             raise ValueError(f'Minimum of desired feature range must be smaller than maximum. Got {tuple(self.feature_range)}.')
         M = _numeric(X)
         _, _, _, mn, mx = _colstats(M)
-        self.data_min_, self.data_max_ = list(mn), list(mx)
-        self.data_range_ = [b - a for a, b in zip(mn, mx)]
-        self.scale_ = [(hi - lo) / r for r in _handle_zeros(self.data_range_)]
-        self.min_ = [lo - a * s for a, s in zip(mn, self.scale_)]
+        self._span(list(mn), list(mx))
         self.n_samples_seen_ = M.n
         self._set_n_features(X, M.p)
         return self
+
+    def partial_fit(self, X, y=None):
+        """Takes one more batch into account"""
+        if not hasattr(self, 'data_min_'):
+            return self.fit(X)
+        M = _numeric(X)
+        self._check_n_features(M.p)
+        _, _, _, mn, mx = _colstats(M)
+        self._span(_either(min, self.data_min_, mn), _either(max, self.data_max_, mx))
+        self.n_samples_seen_ += M.n
+        return self
+
+    def _span(self, mn, mx):
+        lo, hi = self.feature_range
+        self.data_min_, self.data_max_ = mn, mx
+        self.data_range_ = [b - a for a, b in zip(mn, mx)]
+        self.scale_ = [(hi - lo) / r for r in _handle_zeros(self.data_range_)]
+        self.min_ = [lo - a * s for a, s in zip(mn, self.scale_)]
 
     def transform(self, X):
         M = _numeric(X)
@@ -338,6 +358,17 @@ class MaxAbsScaler(_TransformerMixin, BaseEstimator):
             self._set_n_features(X, M.p)
         self.scale_ = _handle_zeros(self.max_abs_)
         self.n_samples_seen_ = _n_rows(X)
+        return self
+
+    def partial_fit(self, X, y=None):
+        """Takes one more batch into account"""
+        if not hasattr(self, 'max_abs_'):
+            return self.fit(X)
+        new = MaxAbsScaler().fit(X)
+        self._check_n_features(len(new.max_abs_))
+        self.max_abs_ = _either(max, self.max_abs_, new.max_abs_)
+        self.scale_ = _handle_zeros(self.max_abs_)
+        self.n_samples_seen_ += new.n_samples_seen_
         return self
 
     def transform(self, X):

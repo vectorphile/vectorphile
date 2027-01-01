@@ -243,6 +243,11 @@ class SVC(_SVMBase):
             out.append([r[0][1], r[1][0]] if k == 2 else _couple(r, k))
         return out
 
+    def predict_log_proba(self, X):
+        import vectorphile.numpy as np
+        with np.errstate(divide='ignore'):
+            return np.log(np.array(self.predict_proba(X)))
+
     def score(self, X, y):
         preds = self.predict(X)
         y = _vector(y, len(preds))
@@ -594,6 +599,23 @@ class LinearSVR:
     def score(self, X, y):
         from vectorphile.ml._base import r2
         return r2(self.predict(X), y)
+
+
+def l1_min_c(X, y, *, loss='squared_hinge', fit_intercept=True, intercept_scaling=1.0):
+    """The smallest C at which an L1-penalized linear classifier still uses a feature"""
+    import vectorphile.numpy as np
+    from vectorphile.ml._arr import classes_of, table
+    if loss not in ('squared_hinge', 'log'):
+        raise ValueError("loss must be 'squared_hinge' or 'log'.")
+    X = table(X); c, at = classes_of(y)
+    Y = np.where(at[:, None] == np.arange(len(c))[None], 1.0, -1.0)
+    Y = Y[:, 1:] if len(c) == 2 else Y
+    most = float(np.abs(Y.T @ X).max())
+    if fit_intercept:
+        most = max(most, abs(intercept_scaling) * float(np.abs(Y.sum(axis=0)).max()))
+    if most == 0:
+        raise ValueError('Ill-posed l1_min_c calculation: l1 will always select zero coefficients for this data')
+    return (0.5 if loss == 'squared_hinge' else 2.0) / most
 
 
 class OneClassSVM(_SVMBase):

@@ -651,3 +651,7 @@ __all__ = ['get_data_home', 'load_iris', 'load_wine', 'load_breast_cancer', 'loa
            'fetch_california_housing', 'fetch_openml', 'make_classification', 'make_regression', 'make_low_rank_matrix',
            'make_blobs', 'make_moons', 'make_circles', 'make_friedman1', 'make_friedman2', 'make_friedman3',
            'make_gaussian_quantiles', 'make_swiss_roll', 'make_s_curve']
+
+
+from vectorphile.ml.datasets_extra import (make_hastie_10_2, make_multilabel_classification, make_sparse_coded_signal, make_sparse_uncorrelated, make_spd_matrix, make_sparse_spd_matrix,  # noqa: E402,F401
+                                          make_biclusters, make_checkerboard, dump_svmlight_file, load_svmlight_file, load_svmlight_files, load_files, clear_data_home, load_linnerud)

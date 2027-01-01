@@ -415,7 +415,6 @@ class CategoricalNB(_BaseNB):
         rows = Matrix(X).tolist()
         y = self._labels(y, None, partial=False)
         K = len(self.classes_); p = len(rows[0]) if rows else 0
-        idx = {c: i for i, c in enumerate(self.classes_)}
         sw = _list(sample_weight) if sample_weight is not None else [1.0] * len(y)
         ncat = [int(max(r[j] for r in rows)) + 1 for j in range(p)]
         if self.min_categories is not None:
@@ -424,13 +423,36 @@ class CategoricalNB(_BaseNB):
         self.n_categories_ = ncat
         cnt = [[[0.0] * ncat[j] for _ in range(K)] for j in range(p)]
         self.class_count_ = [0.0] * K
+        self._add(rows, y, sw, cnt)
+        self.n_features_in_ = p
+        return self._finish()
+
+    def partial_fit(self, X, y, classes=None, sample_weight=None):
+        """Takes one more batch into account; the first call needs all the classes"""
+        first = not hasattr(self, 'classes_')
+        y = self._labels(y, classes, partial=True)
+        rows = Matrix(X).tolist()
+        p = len(rows[0]); K = len(self.classes_)
+        if first:
+            self.n_features_in_ = p; self.n_categories_ = [0] * p; self.class_count_ = [0.0] * K; self.category_count_ = [[[] for _ in range(K)] for _ in range(p)]
+        least = self.min_categories if isinstance(self.min_categories, (list, tuple)) else [self.min_categories or 0] * p
+        for j in range(p):                                   # a batch can bring categories not seen before
+            n = self.n_categories_[j] = max(self.n_categories_[j], int(max(r[j] for r in rows)) + 1, int(least[j]))
+            for c in self.category_count_[j]: c += [0.0] * (n - len(c))
+        self._add(rows, y, _list(sample_weight) if sample_weight is not None else [1.0] * len(y), self.category_count_)
+        return self._finish()
+
+    def _add(self, rows, y, sw, cnt):
+        idx = {c: i for i, c in enumerate(self.classes_)}; p = len(cnt)
         for r, v, w in zip(rows, y, sw):
             k = idx[v]
             self.class_count_[k] += w
             for j in range(p):
                 cnt[j][k][int(r[j])] += w
         self.category_count_ = cnt
-        a = self.alpha
+
+    def _finish(self):
+        cnt, ncat, p, K, a = self.category_count_, self.n_categories_, self.n_features_in_, len(self.classes_), self.alpha
         self.feature_log_prob_ = [[[math.log(c + a) - math.log(sum(row) + a * ncat[j]) for c in row] for row in cnt[j]] for j in range(p)]
         if self.class_prior is not None:
             self.class_log_prior_ = [math.log(v) for v in self.class_prior]
@@ -439,7 +461,6 @@ class CategoricalNB(_BaseNB):
             self.class_log_prior_ = [math.log(c / tot) if c > 0 else -math.inf for c in self.class_count_]
         else:
             self.class_log_prior_ = [-math.log(K)] * K
-        self.n_features_in_ = p
         return self
 
     def _jll(self, X):

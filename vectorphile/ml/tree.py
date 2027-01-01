@@ -184,11 +184,124 @@ def _vector(v, n, what='y'):
     return v
 
 
+class Tree(tuple):
+    """A grown tree: the five native buffers (feature, threshold, left, right, value), readable as arrays. Node 0 is the root,
+    a leaf has -1 as its children, and what every node saw of the training data is kept."""
+    def __new__(cls, parts, n_features=0, n_out=1, task=0, stats=None):
+        t = super().__new__(cls, parts); t.n_features, t.n_out, t.task, t.stats = n_features, n_out, task, stats
+        return t
+
+    def __reduce__(self): return (Tree, (tuple(self), self.n_features, self.n_out, self.task, self.stats))
+
+    def _of(self, i, kind):
+        import vectorphile.numpy as np
+        return np.array(_array.array(kind, self[i]))
+
+    @property
+    def node_count(self): return len(self[0]) // 4
+    @property
+    def n_outputs(self): return 1
+    @property
+    def feature(self): f = self._of(0, 'i'); f[f < 0] = -2; return f
+    @property
+    def threshold(self): t = self._of(1, 'd'); t[self._of(0, 'i') < 0] = -2.0; return t
+    @property
+    def children_left(self): return self._of(2, 'i')
+    @property
+    def children_right(self): return self._of(3, 'i')
+    @property
+    def value(self): return self._of(4, 'd').reshape(self.node_count, 1, self.n_out)
+    @property
+    def n_leaves(self): return int((self.children_left < 0).sum())
+    @property
+    def max_depth(self): return max(self.depths())
+
+    def _stat(self, k):
+        import vectorphile.numpy as np
+        if self.stats is None: raise AttributeError('This tree was saved without the training counts of its nodes. Fit it again.')
+        return np.array(self.stats[k])
+
+    @property
+    def n_node_samples(self): return self._stat(0).astype('int64')
+    @property
+    def weighted_n_node_samples(self): return self._stat(1)
+    @property
+    def impurity(self): return self._stat(2)
+
+    def depths(self):
+        L, R = _array.array('i', self[2]), _array.array('i', self[3]); d = [0] * len(L)
+        for k in range(len(L)):                                            # a parent always comes before its children
+            if L[k] >= 0: d[L[k]] = d[R[k]] = d[k] + 1
+        return d
+
+
+def _node_stats(tree, leaf, y, w, crit):
+    """(rows, weight, impurity) of every node, from the leaf every training row ended in"""
+    import vectorphile.numpy as np
+    L, R = tree.children_left.tolist(), tree.children_right.tolist(); m = len(L); yv = np.array(y); wv = np.ones(len(leaf)) if w is None else np.array(w)
+    def up(per_row):
+        c = np.bincount(leaf, weights=per_row, minlength=m).tolist()
+        for k in range(m - 1, -1, -1):
+            if L[k] >= 0: c[k] = c[L[k]] + c[R[k]]
+        return np.array(c)
+    rows, W = up((wv != 0).astype('float64')), up(wv); v = tree.value[:, 0, :]; safe = np.where(W > 0, W, 1.0)
+    if tree.task == 0: imp = 1 - (v ** 2).sum(axis=1) if crit == 0 else np.abs((v * np.log2(np.where(v > 0, v, 1.0))).sum(axis=1))
+    elif crit == 0:
+        mid = float(yv.mean()); z = yv - mid; imp = np.maximum(up(wv * z * z) / safe - (up(wv * z) / safe) ** 2, 0.0)       # centred, so large targets lose no digits
+    elif crit == 2: mean = np.maximum(v[:, 0], 1e-300); imp = up(wv * yv * np.log(np.where(yv > 0, yv, 1.0))) / safe - v[:, 0] * np.log(mean)
+    else:                                                                 # the distance to the median does not add up over the children
+        at = [[] for _ in range(m)]
+        for i, k in enumerate(leaf.tolist()): at[k].append(i)
+        imp = [0.0] * m
+        for k in range(m - 1, -1, -1):
+            if L[k] >= 0: at[k] = at[L[k]] + at[R[k]]
+            i = np.array(at[k], dtype='int64'); imp[k] = float((wv[i] * np.abs(yv[i] - float(v[k, 0]))).sum() / max(float(W[k]), 1e-300))
+        imp = np.array(imp)
+    return rows.tolist(), W.tolist(), imp.tolist()
+
+
+def _weakest_links(t):
+    """Minimal cost-complexity pruning (Breiman et al. 1984): yields (alpha, total leaf impurity, node cut) from the full tree to its root"""
+    import vectorphile.numpy as np
+    L, R = t.children_left.tolist(), t.children_right.tolist(); m = len(L); up = [-1] * m; own = (t.impurity * t.weighted_n_node_samples / float(t.weighted_n_node_samples[0])).tolist()
+    branch, leaves = own[:], [1] * m
+    for k in range(m - 1, -1, -1):
+        if L[k] >= 0: up[L[k]] = up[R[k]] = k; branch[k] = branch[L[k]] + branch[R[k]]; leaves[k] = leaves[L[k]] + leaves[R[k]]
+    alpha = np.array([(own[k] - branch[k]) / (leaves[k] - 1) if leaves[k] > 1 else math.inf for k in range(m)])
+    yield 0.0, branch[0], -1
+    while leaves[0] > 1:
+        k = int(np.argmin(alpha)); a = float(alpha[k]); gone, less = own[k] - branch[k], leaves[k] - 1; stack = [L[k], R[k]]
+        while stack:
+            q = stack.pop()
+            if q >= 0 and alpha[q] != math.inf: alpha[q] = math.inf; stack += [L[q], R[q]]
+        q = k
+        while q >= 0: branch[q] += gone; leaves[q] -= less; alpha[q] = (own[q] - branch[q]) / (leaves[q] - 1) if leaves[q] > 1 else math.inf; q = up[q]
+        yield a, branch[0], k
+
+
+def _pruned(t, alpha):
+    """The smallest tree whose every split is worth alpha"""
+    import vectorphile.numpy as np
+    cut = set()
+    for a, _, k in _weakest_links(t):
+        if a > alpha: break
+        cut.add(k)
+    if cut <= {-1}: return t
+    F, T, L, R = (_array.array(c, t[i]) for i, c in enumerate('idii')); V, K = _array.array('d', t[4]), t.n_out; keep, out = [], {c: _array.array(c2) for c, c2 in zip('ftlrv', 'idiid')}; stack = [(0, -1, 0)]
+    while stack:
+        k, parent, side = stack.pop(); me = len(keep); keep.append(k); leaf = L[k] < 0 or k in cut
+        out['f'].append(-1 if leaf else F[k]); out['t'].append(0.0 if leaf else T[k]); out['l'].append(-1); out['r'].append(-1); out['v'].extend(V[k * K:(k + 1) * K])
+        if parent >= 0: out['r' if side else 'l'][parent] = me
+        if not leaf: stack += [(R[k], me, 1), (L[k], me, 0)]
+    stats = tuple(np.array(s)[np.array(keep)].tolist() for s in t.stats)
+    return Tree(tuple(out[c].tobytes() for c in 'ftlrv'), t.n_features, K, t.task, stats)
+
+
 class _BaseTree:
     _task = 0
 
     def __init__(self, criterion=None, splitter='best', max_depth=None, min_samples_split=2, min_samples_leaf=1,
-                 max_features=None, random_state=None, min_impurity_decrease=0.0, class_weight=None):
+                 max_features=None, random_state=None, min_impurity_decrease=0.0, class_weight=None, ccp_alpha=0.0):
         self.criterion = criterion
         self.splitter = splitter
         self.max_depth = max_depth
@@ -198,6 +311,7 @@ class _BaseTree:
         self.random_state = random_state
         self.min_impurity_decrease = min_impurity_decrease
         self.class_weight = class_weight
+        self.ccp_alpha = ccp_alpha
 
     def get_params(self, deep=True):
         from vectorphile.ml._base import BaseEstimator
@@ -257,9 +371,22 @@ class _BaseTree:
         f, t, l, r, v, g, count = _T.build(M.buf, yb, wb, M.n, M.p, n_out, self._task, crit, depth, int(min_split),
                                            float(min_leaf), self._n_features(M.p), 1 if self.splitter == 'random' else 0,
                                            self._seed(), float(self.min_impurity_decrease))
-        self.tree_ = (f, t, l, r, v)
         self.n_features_in_ = M.p
-        self.node_count = count
+        self._n_out = n_out
+        grown = Tree((f, t, l, r, v), M.p, n_out, self._task)
+        grown.stats = _node_stats(grown, self._leaves(grown, M), yb, wb, crit)
+        alpha = getattr(self, 'ccp_alpha', 0.0)
+        if alpha < 0:
+            raise ValueError(f'ccp_alpha must be 0 or more, not {alpha}')
+        self.tree_ = _pruned(grown, alpha) if alpha > 0 else grown
+        self.node_count = self.tree_.node_count
+        if self.node_count < count:                                       # importances of what is left
+            left, right = self.tree_.children_left, self.tree_.children_right
+            part = self.tree_.impurity * self.tree_.weighted_n_node_samples
+            f = self.tree_[0]
+            g = _array.array('d', [float(part[k] - part[a] - part[b]) if a >= 0 else 0.0
+                                   for k, (a, b) in enumerate(zip(left.tolist(), right.tolist()))])
+            count = self.node_count
         feats = _array.array('i', f)
         gains = _array.array('d', g)
         imp = [0.0] * M.p
@@ -269,6 +396,43 @@ class _BaseTree:
         s = sum(imp)
         self.feature_importances_ = [x / s for x in imp] if s > 0 else [0.0] * M.p
         return self
+
+    @staticmethod
+    def _leaves(tree, M):
+        """The leaf every row ends in"""
+        import vectorphile.numpy as np
+        f, t, l, r, _ = tree
+        return np.array(_array.array('d', _T.predict(f, t, l, r, _array.array('d', range(len(f) // 4)).tobytes(), M.buf, M.n, M.p, 1))).astype('int64')
+
+    def _rows(self, X):
+        M = Matrix(X)
+        if M.p != self.n_features_in_:
+            raise ValueError(f'Expected {self.n_features_in_} features, got {M.p}.')
+        return M
+
+    def apply(self, X, check_input=True):
+        """The number of the leaf every row ends in"""
+        return self._leaves(self.tree_, self._rows(X))
+
+    def decision_path(self, X, check_input=True):
+        """A sparse table of rows by nodes: 1 where the row passes the node"""
+        import vectorphile.numpy as np
+        from vectorphile.scipy.sparse import csr_matrix
+        leaf = self.apply(X); L, R = _array.array('i', self.tree_[2]), _array.array('i', self.tree_[3]); way = {0: [0]}
+        for k in range(len(L)):
+            if L[k] >= 0:
+                for c in (L[k], R[k]): way[c] = way[k] + [c]
+        idx, ptr = [], [0]
+        for k in leaf.tolist(): idx += way[k]; ptr.append(len(idx))
+        return csr_matrix((np.ones(len(idx), dtype='int64'), np.array(idx, dtype='int64'), np.array(ptr, dtype='int64')), shape=(len(leaf), len(L)))
+
+    def cost_complexity_pruning_path(self, X, y, sample_weight=None):
+        """The alphas at which the tree loses a branch, and the total impurity of the leaves from there on"""
+        import vectorphile.numpy as np
+        from vectorphile.ml._base import clone
+        from vectorphile.ml.utils import Bunch
+        t = clone(self).set_params(ccp_alpha=0.0).fit(X, y, sample_weight=sample_weight).tree_; steps = list(_weakest_links(t))
+        return Bunch(ccp_alphas=np.array([a for a, _, _ in steps]), impurities=np.array([i for _, i, _ in steps]))
 
     def _raw(self, X):
         M = Matrix(X)
@@ -296,9 +460,9 @@ class DecisionTreeClassifier(_BaseTree):
     _task = 0
 
     def __init__(self, criterion='gini', splitter='best', max_depth=None, min_samples_split=2, min_samples_leaf=1,
-                 max_features=None, random_state=None, min_impurity_decrease=0.0, class_weight=None):
+                 max_features=None, random_state=None, min_impurity_decrease=0.0, class_weight=None, ccp_alpha=0.0):
         super().__init__(criterion, splitter, max_depth, min_samples_split, min_samples_leaf, max_features, random_state,
-                         min_impurity_decrease, class_weight)
+                         min_impurity_decrease, class_weight, ccp_alpha)
 
     def fit(self, X, y, sample_weight=None):
         M = Matrix(X)
@@ -328,6 +492,11 @@ class DecisionTreeClassifier(_BaseTree):
         K = self._n_out
         return [list(raw[i * K:(i + 1) * K]) for i in range(n)]
 
+    def predict_log_proba(self, X):
+        import vectorphile.numpy as np
+        with np.errstate(divide='ignore'):
+            return np.log(np.array(self.predict_proba(X)))
+
     def predict(self, X):
         raw, n = self._raw(X)
         K, cls = self._n_out, self.classes_
@@ -348,9 +517,9 @@ class DecisionTreeRegressor(_BaseTree):
     _n_out = 1
 
     def __init__(self, criterion='squared_error', splitter='best', max_depth=None, min_samples_split=2, min_samples_leaf=1,
-                 max_features=None, random_state=None, min_impurity_decrease=0.0):
+                 max_features=None, random_state=None, min_impurity_decrease=0.0, ccp_alpha=0.0):
         super().__init__(criterion, splitter, max_depth, min_samples_split, min_samples_leaf, max_features, random_state,
-                         min_impurity_decrease, None)
+                         min_impurity_decrease, None, ccp_alpha)
 
     _CRITERIA = {'squared_error': 0, 'mse': 0, 'friedman_mse': 0, 'poisson': 2, 'absolute_error': 3, 'mae': 3}
 
@@ -387,13 +556,20 @@ class DecisionTreeRegressor(_BaseTree):
 class ExtraTreeClassifier(DecisionTreeClassifier):
     """One extremely randomized tree (Geurts et al. 2006): a random threshold per candidate feature."""
     def __init__(self, criterion='gini', splitter='random', max_depth=None, min_samples_split=2, min_samples_leaf=1,
-                 max_features='sqrt', random_state=None, min_impurity_decrease=0.0, class_weight=None):
+                 max_features='sqrt', random_state=None, min_impurity_decrease=0.0, class_weight=None, ccp_alpha=0.0):
         super().__init__(criterion, splitter, max_depth, min_samples_split, min_samples_leaf, max_features, random_state,
-                         min_impurity_decrease, class_weight)
+                         min_impurity_decrease, class_weight, ccp_alpha)
 
 
 class ExtraTreeRegressor(DecisionTreeRegressor):
     def __init__(self, criterion='squared_error', splitter='random', max_depth=None, min_samples_split=2, min_samples_leaf=1,
-                 max_features=1.0, random_state=None, min_impurity_decrease=0.0):
+                 max_features=1.0, random_state=None, min_impurity_decrease=0.0, ccp_alpha=0.0):
         super().__init__(criterion, splitter, max_depth, min_samples_split, min_samples_leaf, max_features, random_state,
-                         min_impurity_decrease)
+                         min_impurity_decrease, ccp_alpha)
+
+
+def __getattr__(name):                                                    # the exports live in their own module, which needs this one
+    if name in ('export_text', 'export_graphviz'):
+        from vectorphile.ml import tree_export
+        return getattr(tree_export, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

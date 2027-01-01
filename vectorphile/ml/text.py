@@ -75,6 +75,10 @@ class _VectorizerMixin:
             raise ValueError('np.nan is an invalid document, expected byte or unicode string.')
         return doc
 
+    def decode(self, doc):
+        """The text of a document: read from its file, decoded from its bytes"""
+        return self._decode(doc)
+
     def build_preprocessor(self):
         if self.preprocessor is not None:
             return self.preprocessor
@@ -485,6 +489,43 @@ class HashingVectorizer(_VectorizerMixin, BaseEstimator):
         return self.fit(X).transform(X)
 
 
+class FeatureHasher(BaseEstimator):
+    """Names to columns by their hash, without a vocabulary: dicts, (name, value) pairs or plain strings"""
+    def __init__(self, n_features=2 ** 20, *, input_type='dict', dtype='float64', alternate_sign=True):
+        self.n_features = n_features
+        self.input_type = input_type
+        self.dtype = dtype
+        self.alternate_sign = alternate_sign
+
+    def fit(self, X=None, y=None):
+        if self.input_type not in ('dict', 'pair', 'string'):
+            raise ValueError(f"input_type must be 'dict', 'pair' or 'string', not {self.input_type!r}")
+        return self
+
+    def transform(self, raw_X):
+        self.fit()
+        rows = []
+        for doc in raw_X:
+            if self.input_type == 'string' and isinstance(doc, str):
+                raise ValueError('Samples can not be a single string. The input must be an iterable over iterables of strings.')
+            row = {}
+            for f, v in (doc.items() if self.input_type == 'dict' else doc if self.input_type == 'pair' else ((t, 1) for t in doc)):
+                if isinstance(v, str):
+                    f, v = f'{f}={v}', 1
+                if v == 0:
+                    continue
+                h = murmurhash3_32(f, 0)
+                j = abs(h) % self.n_features
+                row[j] = row.get(j, 0.0) + (-v if self.alternate_sign and h < 0 else v)
+            rows.append(row)
+        if not rows:
+            raise ValueError('Cannot vectorize empty sequence.')
+        return CSR.from_rows(rows, self.n_features)
+
+    def fit_transform(self, X, y=None):
+        return self.transform(X)
+
+
 class DictVectorizer(BaseEstimator):
     def __init__(self, *, dtype='float64', separator='=', sparse=True, sort=True):
         self.dtype = dtype
@@ -530,6 +571,14 @@ class DictVectorizer(BaseEstimator):
         X = list(X)
         return self.fit(X).transform(X)
 
+    def restrict(self, support, indices=False):
+        """Keeps only the chosen features: a mask, or their numbers with indices=True"""
+        support = support.tolist() if hasattr(support, 'tolist') else list(support)
+        keep = support if indices else [i for i, on in enumerate(support) if on]
+        self.feature_names_ = [self.feature_names_[i] for i in keep]
+        self.vocabulary_ = {f: i for i, f in enumerate(self.feature_names_)}
+        return self
+
     def inverse_transform(self, X, dict_type=dict):
         if not isinstance(X, CSR):
             X = CSR.from_dense(X)
@@ -540,5 +589,5 @@ class DictVectorizer(BaseEstimator):
         return list(self.feature_names_)
 
 
-__all__ = ['CountVectorizer', 'TfidfTransformer', 'TfidfVectorizer', 'HashingVectorizer', 'DictVectorizer',
+__all__ = ['CountVectorizer', 'TfidfTransformer', 'TfidfVectorizer', 'HashingVectorizer', 'DictVectorizer', 'FeatureHasher',
            'ENGLISH_STOP_WORDS', 'strip_accents_unicode', 'strip_accents_ascii', 'strip_tags', 'murmurhash3_32']

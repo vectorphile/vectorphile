@@ -1236,3 +1236,9 @@ def mae(y_true, y_pred):
 
 
 __all__ = [n for n in dir() if not n.startswith('_') and n not in ('annotations', 'bisect', 'math', 'warnings')]
+
+
+from vectorphile.ml.metrics_extra import *  # noqa: E402,F401,F403  (it builds on the functions above)
+from vectorphile.ml.pairwise import *  # noqa: E402,F401,F403
+from vectorphile.ml import metrics_extra as _e, pairwise as _p  # noqa: E402
+__all__ += _e.__all__ + _p.__all__
