@@ -180,7 +180,7 @@ _LAZY_MODULES = {
     'vision': 'vectorphile.vision',
     'datasets': 'vectorphile.data.datasets',
     'jax': 'vectorphile.jax',
-    'optax': 'vectorphile.optax',
+    'optax': 'vectorphile.optax', 'onnxruntime': 'vectorphile.onnxruntime',
     # v0.5.0
     'diffusion': 'vectorphile.diffusion',
     'generation': 'vectorphile.generation',

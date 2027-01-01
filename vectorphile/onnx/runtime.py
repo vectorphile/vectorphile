@@ -10,6 +10,7 @@ import math
 import os
 import struct
 from collections import namedtuple
+from time import perf_counter_ns as _clock
 
 import vectorphile as vp
 import vectorphile.numpy as vnp
@@ -129,8 +130,17 @@ class _Graph:
             elif k == 5: n, t = _tensor(v, folder); self.constants[n] = t
             elif k == 11: self.inputs.append(_argument(v))
             elif k == 12: self.outputs.append(_argument(v))
+        self.overridable = [a for a in self.inputs if a.name in self.constants]      # stored values that a caller may replace
         self.inputs = [a for a in self.inputs if a.name not in self.constants]
+        self.name = ''; self.doc = ''
+        for k, v in _fields(b):
+            if k == 2 and not isinstance(v, int): self.name = _text(v)
+            elif k == 10 and not isinstance(v, int): self.doc = _text(v)
         self.needs = set()                                     # values that inner graphs take from outside
+        self._plan()
+
+    def _plan(self):
+        self.needs = set()
         for n in self.nodes:
             for a in n.attrs.values():
                 if isinstance(a, _Graph): self.needs |= a.outside()
@@ -162,17 +172,35 @@ class _Graph:
             for a in n.attrs.values():
                 if isinstance(a, _Graph): yield from a.operators()
 
+    def fold(self, opset):
+        """Computes once, now, every node whose inputs are all stored in the model; returns how many nodes that removed"""
+        kept, before = [], len(self.nodes); fixed = set(self.constants) - {a.name for a in self.overridable}      # a value the caller may replace is not fixed
+        for n in self.nodes:
+            name = n.op if n.domain in ('', 'ai.onnx') else f'{n.domain}.{n.op}'
+            if name in _DEEP or name in _RANDOM or any(isinstance(a, _Graph) for a in n.attrs.values()) or not all(i == '' or i in fixed for i in n.inputs) or name not in _OPS:
+                kept.append(n); continue
+            try:
+                with vp.no_grad(): r = _OPS[name]({**n.attrs, '_outs': len(n.outputs), '_opset': opset}, *[self.constants[i] if i else None for i in n.inputs])
+            except Exception:       # noqa: BLE001  (left for the run, where the error names the node)
+                kept.append(n); continue
+            for o, v in zip(n.outputs, r if type(r) in (tuple, list) else (r,)):
+                if o: self.constants[o] = v; fixed.add(o)
+        self.nodes = kept; self._plan()
+        return before - len(kept)
+
     def run(self, feeds, outer, opset, wanted=None):
         env = {**outer, **self.constants, **feeds}
         for n, drop in zip(self.nodes, self.drop):
+            t0 = _clock() if _PROFILE is not None else 0
             try:
                 x = [env[i] if i else None for i in n.inputs]
-                if n.op in _ALIKE and len({t.dtype for t in x if t is not None}) > 1: raise TypeError(f'inputs of different types: {[str(t.dtype) for t in x if t is not None]}')
-                f = _OPS[n.op]; r = f(n.attrs, env, opset, *x) if n.op in _DEEP else f({**n.attrs, '_outs': len(n.outputs), '_opset': opset}, *x)
+                if n.domain in ('', 'ai.onnx') and n.op in _ALIKE and len({t.dtype for t in x if t is not None}) > 1: raise TypeError(f'inputs of different types: {[str(t.dtype) for t in x if t is not None]}')
+                f = _OPS[n.op if n.domain in ('', 'ai.onnx') else f'{n.domain}.{n.op}']; r = f(n.attrs, env, opset, *x) if n.op in _DEEP else f({**n.attrs, '_outs': len(n.outputs), '_opset': opset}, *x)
             except Exception as e:
                 e.add_note(f'in the ONNX node {n.op} {n.name!r}, for {n.outputs[0]!r}'); raise
-            for o, v in zip(n.outputs, r if isinstance(r, (tuple, list)) else (r,)):
+            for o, v in zip(n.outputs, r if type(r) in (tuple, list) else (r,)):
                 if o: env[o] = v
+            if _PROFILE is not None: _PROFILE.append((n.op, n.name or n.outputs[0], t0, _clock() - t0))
             if wanted is None:
                 for d in drop: env.pop(d, None)
         return [env[o] for o in (wanted or [o.name for o in self.outputs])]
@@ -181,6 +209,13 @@ class _Graph:
 # ── operators ───────────────────────────────────────────────────
 
 _OPS, _DEEP = {}, {'Scan', 'If', 'Loop'}
+_RANDOM = {'RandomNormal', 'RandomNormalLike', 'RandomUniform', 'RandomUniformLike', 'Bernoulli', 'Multinomial', 'Dropout'}
+_PROFILE = None                      # a list while a session is profiling: (operator, node, start in ns, duration in ns)
+
+
+class Sequence(list):
+    """An ONNX sequence: one value that holds several tensors (a plain list or tuple from an operator means several outputs)"""
+
 _ALIKE = set('Add Sub Mul Div MatMul Gemm Conv ConvTranspose Concat Max Min Sum Mean PRelu Mod Equal Less LessOrEqual Greater GreaterOrEqual LayerNormalization Einsum'.split())   # one type for all inputs
 
 
@@ -593,6 +628,15 @@ def _scan(a, env, opset, *x):
 
 # ── sessions ────────────────────────────────────────────────────
 
+def _out(v):
+    """A result as arrays: a sequence gives a list, an empty optional gives None"""
+    if isinstance(v, list): return [_out(x) for x in v]
+    return vnp.asarray(v._cpu_data()) if hasattr(v, '_cpu_data') else None
+
+
+from vectorphile.onnx import _ops_more        # noqa: E402,F401  (registers more operators)
+
+
 class InferenceSession:
     """A loaded model. path_or_bytes: the .onnx file or its contents. The other arguments of onnxruntime are accepted and not needed."""
 
@@ -633,4 +677,4 @@ class InferenceSession:
             for n in output_names:
                 if n not in {o.name for o in g.outputs}: raise ValueError(f'the model has no output {n!r}')
         with vp.no_grad(): r = dict(zip([o.name for o in g.outputs], g.run(feeds, {}, self.opset)))
-        return [vnp.asarray(r[n]._cpu_data()) for n in (output_names or [o.name for o in g.outputs])]
+        return [_out(r[n]) for n in (output_names or [o.name for o in g.outputs])]
