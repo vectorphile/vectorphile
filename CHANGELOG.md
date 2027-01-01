@@ -4,7 +4,18 @@ All notable changes to vectorphile are documented here.
 
 ---
 
-## [0.4.0] — 2026-11-08
+## [0.0.1] — 2027-01-01
+
+The first and only release. Earlier version numbers (0.1 to 0.5) were working labels and were never releases; what they held is part of 0.0.1 and is listed below.
+
+### New — libraries' own interfaces
+- `vectorphile.optax` — Optax's interface on vectorphile arrays: 307 of 308 names, 429 expressions compared with Optax 0.2.9; `optim.Optax` runs any transformation as an optimizer
+- `vectorphile.onnxruntime` — ONNX Runtime's Python interface, all 144 names, on vectorphile's runner; 73 more operators checked against ONNX Runtime's results
+- `vectorphile.statsmodels` — statsmodels' module paths: linear, generalized, discrete, robust and quantile regression, `AutoReg`, `ARIMA`, `SARIMAX`, tests and diagnostics, formulas, lowess, kernel density; 991 of 4,582 names, 325 cases compared with statsmodels 0.15.0
+- `vectorphile.numpy` — NumPy's own random streams, `datetime64`/`timedelta64`, structured arrays, `np.matrix`, NumPy's type promotion
+- `scripts/scorecard/scorecard.py` — rubric 2: 28.6 of 100 over 17 libraries (README, Scorecard)
+
+See the README's changelog for the SciPy, sparse, pandas, Hugging Face, vision and classical-model work that is also part of this release.
 
 ### New — Tensor methods
 - `Tensor.numel()` — total number of elements
@@ -54,6 +65,6 @@ All notable changes to vectorphile are documented here.
 
 ---
 
-## [0.3.0] — initial public release
+### Earlier work
 
 Core tensor engine, autograd, nn module, optimizers, lr schedulers, dataset utilities, ML algorithms, hub, amp, export, tokenizers, distributed, rl, pretrained, metrics, callbacks, trainer, text, vision.

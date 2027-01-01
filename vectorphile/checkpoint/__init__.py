@@ -43,7 +43,7 @@ def save(obj: Any, path: str, metadata: Optional[dict] = None) -> None:
         'obj': obj,
         'metadata': metadata or {},
         'timestamp': time.time(),
-        'version': '0.5.0',
+        'version': '0.0.1',
     }
     with open(path, 'wb') as f:
         pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)

@@ -4,21 +4,30 @@
     python scripts/scorecard/scorecard.py --missing pandas      what is still missing there, by name
     python scripts/scorecard/scorecard.py --json out.json       the numbers
 
-RUBRIC 1. Every library gets up to 100 points:
+RUBRIC 2. Every library gets up to 100 points:
   60  coverage: the share of its public functions, classes and methods that vectorphile has under the same name. The lists are the libraries' own
       documentation indexes, stored in names.json.gz. A name counts at the same place under vectorphile's version of the library, or, for functions and
       classes, directly in one of the HOMES below.
-  20  correctness: the share of the expressions in cases.py that give the original's result (relative tolerance 1e-6)
+  20  correctness: the share of the expressions in cases.py that give the original's result (relative tolerance 1e-6). For Optax, statsmodels and
+      ONNX Runtime, which are not installed next to vectorphile, it is the share of the comparisons under tests/ that agree with what the original
+      itself returned (RECORDED below; the originals' results are stored there)
   20  speed: the mean over the benchmarks in cases.py of original time / vectorphile time, at most 1 each; within 10% counts as equal
 What cannot be measured (no index, or no cases yet, or the original is not installed) gets 0 points and is marked, so the score is never too high for that
 reason. The total is the plain mean over the 17 libraries. A name that exists can still behave differently: coverage alone does not prove a replacement.
-Coverage and correctness are the same on every computer with the same versions installed; speed varies by a point or so."""
+Coverage and correctness are the same on every computer with the same versions installed; speed varies by a point or so.
+
+RUBRIC 2 differs from RUBRIC 1 in two ways: the names of Optax, statsmodels and ONNX Runtime are looked up in vectorphile.optax, vectorphile.statsmodels
+and vectorphile.onnxruntime, which follow those libraries' own module paths, and their correctness is measured from the recorded comparisons. The
+comparison cases were written by vectorphile's authors for what vectorphile has, so a full correctness score says that what exists agrees with the
+original, not that everything exists: that is what the coverage column says."""
 import argparse
 import gzip
 import importlib
 import json
 import math
 import os
+import re
+import subprocess
 import sys
 import time
 import warnings
@@ -27,15 +36,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(os.path.dirname(HERE))]
 import cases  # noqa: E402
 
-RUBRIC = 1
+RUBRIC = 2
 LABELS = dict(numpy='NumPy', pytorch='PyTorch', jax='JAX', scipy='SciPy', tensorflow='TensorFlow/Keras', flax_equinox='Flax/Equinox', optax='Optax', scikit_learn='scikit-learn', statsmodels='Statsmodels', pandas='Pandas',
               polars='Polars', onnxruntime='ONNX Runtime', rapids='RAPIDS (cuDF/cuML)', opencv='OpenCV', scikit_image='scikit-image', faiss='FAISS', axolotl='axolotl')
 # library root -> vectorphile's version of it; then where else its functions and classes may live
-ROOTS = dict(numpy='vectorphile.numpy', torch='vectorphile', jax='vectorphile.jax', scipy='vectorphile.scipy', tensorflow='vectorphile', flax='vectorphile', equinox='vectorphile', optax='vectorphile.optim', sklearn='vectorphile',
-             statsmodels='vectorphile', pandas='vectorphile.pandas', polars='vectorphile.data', onnxruntime='vectorphile.onnx', cudf='vectorphile.pandas', cuml='vectorphile', skimage='vectorphile.image')
+ROOTS = dict(numpy='vectorphile.numpy', torch='vectorphile', jax='vectorphile.jax', scipy='vectorphile.scipy', tensorflow='vectorphile', flax='vectorphile', equinox='vectorphile', optax='vectorphile.optax', sklearn='vectorphile',
+             statsmodels='vectorphile.statsmodels', pandas='vectorphile.pandas', polars='vectorphile.data', onnxruntime='vectorphile.onnxruntime', cudf='vectorphile.pandas', cuml='vectorphile', skimage='vectorphile.image')
 HOMES = dict(jax=['vectorphile.jax', 'vectorphile.numpy', 'vectorphile.scipy.special', 'vectorphile.scipy.linalg', 'vectorphile.scipy.stats', 'vectorphile.nn.functional'], tensorflow=['vectorphile.keras', 'vectorphile'], flax=['vectorphile.nn'], equinox=['vectorphile.nn'],
-             optax=['vectorphile.optim', 'vectorphile.optim.lr_scheduler'], sklearn=['vectorphile.ml'], statsmodels=['vectorphile.stats', 'vectorphile.timeseries', 'vectorphile.scipy.stats'], cuml=['vectorphile.ml'], skimage=['vectorphile.image', 'vectorphile.cv', 'vectorphile.scipy.ndimage'],
-             onnxruntime=['vectorphile.onnx.runtime'])
+             optax=['vectorphile.optax'], sklearn=['vectorphile.ml'], statsmodels=['vectorphile.statsmodels.api', 'vectorphile.statsmodels.tsa.api', 'vectorphile.statsmodels.stats.api'], cuml=['vectorphile.ml'], skimage=['vectorphile.image', 'vectorphile.cv', 'vectorphile.scipy.ndimage'],
+             onnxruntime=['vectorphile.onnxruntime'])
+# library -> the test that compares vectorphile with results the original returned (stored under tests/)
+RECORDED = dict(optax='tests/test_optax.py::test_same_as_optax', statsmodels='tests/test_statsmodels.py::test_same_as_statsmodels', onnxruntime='tests/test_onnxruntime_api.py::test_same_as_onnxruntime')
 
 
 def module(name):
@@ -106,7 +117,17 @@ def sides(lib):
     return dict(np=numpy, sp=scipy), dict(np=vnp, sp=vsp)
 
 
+def recorded(lib):
+    """(agreeing, all, []) of the recorded comparisons of a library, by running its test"""
+    root = os.path.dirname(os.path.dirname(HERE))
+    out = subprocess.run([sys.executable, '-m', 'pytest', RECORDED[lib], '-q', '-p', 'no:cacheprovider', '--no-header', '--tb=no'], cwd=root, capture_output=True, text=True).stdout
+    count = lambda word: int((re.findall(r'(\d+) ' + word, out.strip().splitlines()[-1] if out.strip() else '') or [0])[0])      # noqa: E731
+    good, bad = count('passed'), count('failed') + count('error')
+    return (good, good + bad, []) if good + bad else None
+
+
 def correctness(lib):
+    if lib in RECORDED: return recorded(lib)
     pair = sides(lib); text = cases.CORRECT.get(lib)
     if not pair or not text: return None
     wrong = []; exprs = [' '.join(e.split()) for e in text.split('|')]

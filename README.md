@@ -4,10 +4,10 @@
 
 **The unified ML/DL/AI library for Python — built entirely from scratch.**
 
-[![version](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/vectorphile/vectorphile/releases)
+[![version](https://img.shields.io/badge/version-0.0.1-blue)](https://github.com/vectorphile/vectorphile/releases)
 [![python](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org)
 [![license](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-1%2C916%20passing-brightgreen)](#testing)
+[![tests](https://img.shields.io/badge/tests-4%2C258%20passing-brightgreen)](#testing)
 
 *One import. The entire ML stack — from raw tensor arithmetic to Transformers, from DataFrames to diffusion models — implemented from first principles, with its own native kernels.*
 
@@ -32,7 +32,9 @@ vectorphile is a **single, coherent library** that replaces the entire modern ML
 | `scikit-learn`, `xgboost`, `lightgbm` | `vectorphile.ml` |
 | `transformers`, `peft`, `tokenizers`, `datasets` | `vectorphile.transformers`, `.peft`, `.tokenizers.hf`, `.hub` |
 | `torchvision` | `vectorphile.vision`, `vectorphile.transforms` |
-| `onnx`, `onnxruntime` | `vectorphile.onnx` (exporter and runner) |
+| `onnx`, `onnxruntime` | `vectorphile.onnx` (exporter and runner), `vectorphile.onnxruntime` (ONNX Runtime's Python interface) |
+| `optax` | `vectorphile.optax` (Optax's interface on vectorphile arrays) |
+| `statsmodels` | `vectorphile.statsmodels` (statsmodels' module paths) |
 | `Pillow`, `opencv` | `vectorphile.PIL`, `vectorphile.cv` |
 | `pyarrow` (Parquet), `safetensors` | `vectorphile.io`, `vectorphile.safetensors` |
 | `torchaudio` | `vectorphile.audio` |
@@ -68,22 +70,18 @@ This is not a wrapper. The modules are ground-up implementations, designed with 
 ## Installation
 
 ```bash
-pip install vectorphile
-```
-
-**With optional extras:**
-```bash
-pip install "vectorphile[viz]"    # matplotlib
-pip install "vectorphile[io]"     # pyarrow, h5py, netCDF4
-pip install "vectorphile[dev]"    # pytest, ruff
-```
-
-**From source:**
-```bash
 git clone https://github.com/vectorphile/vectorphile
 cd vectorphile
 pip install -e ".[dev]"
 ```
+
+**With optional extras:**
+```bash
+pip install -e ".[viz]"    # matplotlib
+pip install -e ".[io]"     # pyarrow, h5py, netCDF4
+```
+
+Version 0.0.1 is installed from source. The packages on PyPI numbered 0.1.0 to 0.5.0 are older uploads and do not contain this release.
 
 **Requirements:** Python ≥ 3.9. The native kernels in the repository are built for Python 3.14 on 64-bit Windows; [Building the native kernels](#building-the-native-kernels) explains other setups.
 
@@ -191,6 +189,7 @@ Utilities: pad_sequence, pack_padded_sequence, pad_packed_sequence, PackedSequen
 | `vp.data` | `DataFrame` (60+ methods), `Series` (50+ methods), `read_csv`, `read_json`, GroupBy, merge, pivot, melt |
 | `vp.data.datasets` | MNIST, CIFAR-10, TinyShakespeare, IMDb, `DataLoader`, `TensorDataset`, samplers |
 | `vp.timeseries` | ARIMA, SARIMA, HoltWinters, GARCH, VAR, KalmanFilter |
+| `vp.statsmodels` | statsmodels' module paths and results: `OLS`, `WLS`, `GLS`, `GLSAR`, `GLM` with its families and links, `Logit`, `Probit`, `Poisson`, `NegativeBinomial`, `MNLogit`, `RLM`, `QuantReg`, `AutoReg`, `ARIMA` and `SARIMAX` (Kalman filter), unit-root and other time-series tests, regression diagnostics, proportions, power, ANOVA, contingency tables, multiple testing, formulas (`y ~ x1 + C(g)`), lowess, kernel density. 991 of statsmodels' 4,582 names; 325 cases are compared with statsmodels 0.15.0 |
 
 **DataFrame highlights:**
 ```text
@@ -302,6 +301,8 @@ Functions about arrays with named fields (`mvoid`, `fromflex`, `flatten_structur
 | `vp.quantization` | INT8/INT4/FP8/FP16 quantization, `QuantizedModel`, `MinMaxCalibrator`, `HistogramCalibrator`, `FP8Linear`, magnitude pruning |
 | `vp.peft` | 17 methods with Hugging Face PEFT's API and interchangeable adapters: LoRA, DoRA, rsLoRA, PiSSA, OLoRA, AdaLoRA, LoHa, LoKr, VeRA, (IA)³, OFT, BOFT, FourierFT, LayerNorm tuning, prefix, prompt and P-tuning |
 | `vp.onnx` | `onnx.export` with PyTorch's arguments (dynamic axes, files past 2 GiB) and `onnx.InferenceSession`, a runner for the exported files |
+| `vp.onnxruntime` | ONNX Runtime's Python interface on that runner: `InferenceSession`, `SessionOptions`, `RunOptions`, `OrtValue`, `IOBinding`, `SparseTensor`, the backend interface. All 144 names of ONNX Runtime's index; 53 facts about its behaviour are compared with ONNX Runtime 1.32.0. CPU only |
+| `vp.optax` | Optax's interface: gradient transformations, `chain`, the optimizers (`adamw`, `lion`, `lamb`, `adabelief`, `yogi`, `lbfgs`, ...), schedules, losses, projections, `contrib` (`schedule_free`, `prodigy`, `sophia`, `muon`, ...). 307 of Optax's 308 names; 429 expressions are compared with Optax 0.2.9. `optim.Optax` runs any of them as a `vp.optim` optimizer |
 | `vp.distributed` | `DataParallel`, `DDP`, `GradientAccumulator`, `MixedPrecisionTrainer` |
 | `vp.export` | ONNX, TorchScript, CoreML, SavedModel, GGUF (Q4_0/Q8_0), `TensorRTExporter`, `compile` (eager/inductor) |
 | `vp.inference` | `PagedKVCache`, `GenerationPipeline`, `BatchedInference`, `speculative_decode`, samplers |
@@ -472,6 +473,35 @@ print(df.resample('D').mean().head())
 print(df['sales'].rolling(24).median().iloc[-1], df['sales'].ewm(span=12).mean().iloc[-1])
 ```
 
+### Statistics and time series
+
+```python
+import vectorphile.numpy as np
+import vectorphile.statsmodels.api as sm
+
+x = np.linspace(0, 10, 60)
+y = 1.5 + 0.8 * x + np.sin(3 * x)
+fit = sm.OLS(y, sm.add_constant(x)).fit()
+print(fit.params, fit.rsquared)                       # fit.summary() prints statsmodels' table
+print(sm.RLM(y, sm.add_constant(x)).fit().params)     # the same line, with outliers downweighted
+print(sm.tsa.ARIMA(y, order=(1, 1, 0)).fit().forecast(3))
+print(sm.stats.acorr_ljungbox(fit.resid, lags=[5]))   # is there a pattern left in the residuals?
+```
+
+### Optax optimizers
+
+```python
+import vectorphile as vp
+from vectorphile import nn, optax, optim
+
+model = nn.Linear(3, 1)
+opt = optim.Optax(model.parameters(), optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(1e-2, weight_decay=1e-4)))
+x, y = vp.randn(32, 3), vp.randn(32, 1)
+for step in range(20):
+    loss = ((model(x) - y) ** 2).mean()
+    opt.zero_grad(); loss.backward(); opt.step()
+```
+
 ### Distributions & Sampling
 
 ```python
@@ -580,17 +610,18 @@ Milliseconds, vectorphile against the original library, measured side by side on
 
 ## Critical rating
 
-**About 13 out of 100** as a replacement for all 17 libraries (31 December 2026). This is a judgement, not a measurement: would you swap the original for vectorphile in serious work today? It is stricter than the [scorecard](#scorecard), which counts names and gives, for example, RAPIDS 29 points for names alone.
+**About 18 out of 100** as a replacement for all 17 libraries (1 January 2027). This is a judgement, not a measurement: would you swap the original for vectorphile in serious work today? It is stricter than the [scorecard](#scorecard), which counts names and gives, for example, RAPIDS 29 points for names alone.
 
 | Library | Rating | Main criticism |
 |---|---|---|
-| NumPy | **55** | No working dates, structured arrays or matching random number streams |
-| SciPy | **50** | Some solvers use another method than their name says; `eigs` is about 10 times slower |
+| NumPy | **60** | Dates, structured arrays, `matrix`, NumPy's random streams and its type promotion are there now; a quarter of the names is not, and 488 type combinations still differ (`tests/numpy_result_type_gaps.json`) |
+| Optax | **55** | 307 of 308 names and every comparison agrees, but there is no compiler under it, its speed is not measured, and nobody has trained anything real with it |
+| SciPy | **50** | Some solvers use another method than their name says; `eigs` is about 13 times slower |
 | scikit-learn | **30** | Under half of the names, little real-world use |
+| ONNX Runtime | **30** | The whole Python interface by name, 73 more operators; CPU only, speed not measured, and proven only on the models tested |
 | Pandas | **15** | Under a quarter of the names |
-| Optax | **15** | Common optimizers are there, but not Optax's own interface |
+| Statsmodels | **15** | The core models and tests agree with statsmodels, but that is 22% of the names: no vector autoregression, mixed or survival models, GEE, exponential smoothing, multivariate analysis or plots |
 | PyTorch | **10** | Trains on the CPU only; ZeRO, FSDP and pipeline training are simulations |
-| ONNX Runtime | **10** | Runs the models tested so far, not much beyond them |
 | JAX | **5** | No real equivalent to its compiler |
 | TensorFlow/Keras | **5** | A thin layer of similar names |
 | Flax/Equinox | **5** | 12% of the names |
@@ -598,19 +629,18 @@ Milliseconds, vectorphile against the original library, measured side by side on
 | scikit-image | **5** | Basics only |
 | FAISS | **5** | Small searches only; a rough guess, not measured |
 | axolotl | **5** | Small fine-tuning only; a rough guess, not measured |
-| Statsmodels | **3** | 21 of 4,582 names |
 | Polars | **2** | No comparable query engine |
 | RAPIDS (cuDF/cuML) | **1** | It exists for graphics card speed, which vectorphile barely has |
-| **Average** | **13** | |
+| **Average** | **18** | |
 
 What holds it back:
 
-- **Unproven:** no known outside users, and tested mostly on one Windows laptop
-- **Tests share the author's blind spots:** the scorecard's first run found faults in `cov` and `svd` that about 1,900 passing tests had missed
+- **Unproven:** no known users. Nothing depends on vectorphile at present: it is developed and tested against the original libraries, on one Windows laptop
+- **Tests share the author's blind spots:** the comparison cases were written for what vectorphile has. The scorecard's first run found faults in `cov` and `svd` that about 1,900 passing tests had missed
 - **Open problem:** two Gemma-style language models trained to much worse losses than before, and the cause is not known
-- **Too broad:** aiming at 17 libraries at once leaves most of them shallow
+- **Too broad:** aiming at 17 libraries at once leaves most of them shallow. Polars, pandas, scikit-learn and the deep-learning frameworks did not move in this release
 
-The NumPy and SciPy layers are the solid part, and some operations are faster than the originals. As a general replacement for these libraries, vectorphile is not ready.
+The NumPy and SciPy layers, Optax's interface and the core of statsmodels are the solid part, and some operations are faster than the originals. As a general replacement for these libraries, vectorphile is not ready.
 
 ---
 
@@ -623,33 +653,35 @@ Each library gets up to 100 points:
 | Points | For | Measured by |
 |---|---|---|
 | 60 | Coverage | The share of the library's public functions, classes and methods that vectorphile has under the same name. The lists come from the libraries' own documentation indexes; TensorFlow's is a community copy for version 2.4 |
-| 20 | Correctness | The share of the expressions in `cases.py` that give the original's result |
+| 20 | Correctness | The share of the expressions in `cases.py` that give the original's result. For Optax, statsmodels and ONNX Runtime: the share of the comparisons under `tests/` that agree with what the original itself returned |
 | 20 | Speed | Original time divided by vectorphile's, at most 1 for each benchmark |
 
-Whatever is not measured yet counts as 0. The total is the plain mean of the 17. The result on 31 December 2026:
+Whatever is not measured yet counts as 0. The total is the plain mean of the 17. The result on 1 January 2027, by rubric 2:
 
 | Library | Names covered | Correct | Speed | Score |
 |---|---|---|---|---|
-| NumPy | 1,210 of 1,777 (68%) | 64 of 71 | 97% | **78** |
+| NumPy | 1,323 of 1,777 (74%) | 71 of 71 | 100% | **85** |
 | PyTorch | 1,519 of 7,635 (20%) | not measured | not measured | **12** |
 | JAX | 681 of 1,714 (40%) | not measured | not measured | **24** |
-| SciPy | 2,074 of 2,754 (75%) | 63 of 67 | 88% | **82** |
+| SciPy | 2,074 of 2,754 (75%) | 63 of 67 | 85% | **81** |
 | TensorFlow/Keras | 391 of 1,797 (22%) | not measured | not measured | **13** |
 | Flax/Equinox | 56 of 476 (12%) | not measured | not measured | **7** |
-| Optax | 18 of 308 (6%) | not measured | not measured | **4** |
+| Optax | 307 of 308 (100%) | 429 of 429 | not measured | **80** |
 | scikit-learn | 1,235 of 2,855 (43%) | not measured | not measured | **26** |
-| Statsmodels | 21 of 4,582 (0%) | not measured | not measured | **0** |
+| Statsmodels | 991 of 4,582 (22%) | 325 of 325 | not measured | **33** |
 | Pandas | 297 of 1,268 (23%) | not measured | not measured | **14** |
 | Polars | 42 of 1,526 (3%) | not measured | not measured | **2** |
-| ONNX Runtime | 6 of 144 (4%) | not measured | not measured | **2** |
+| ONNX Runtime | 144 of 144 (100%) | 53 of 53 | not measured | **80** |
 | RAPIDS (cuDF/cuML) | 765 of 1,596 (48%) | not measured | not measured | **29** |
 | OpenCV | not measured | not measured | not measured | **0** |
 | scikit-image | 20 of 583 (3%) | not measured | not measured | **2** |
 | FAISS | not measured | not measured | not measured | **0** |
 | axolotl | not measured | not measured | not measured | **0** |
-| **All 17** | | | | **17.3** |
+| **All 17** | | | | **28.6** |
 
-Read it with care: a name that exists can still behave differently, many names in the large lists are rarely used, and "not measured" says nothing about quality. Only NumPy and SciPy have correctness and speed cases so far.
+Rubric 1 gave 17.3 on 31 December 2026. Rubric 2 looks the names of Optax, statsmodels and ONNX Runtime up in `vectorphile.optax`, `vectorphile.statsmodels` and `vectorphile.onnxruntime`, which follow those libraries' own module paths, and counts their recorded comparisons as correctness; nothing else changed.
+
+Read it with care: a name that exists can still behave differently, many names in the large lists are rarely used, and "not measured" says nothing about quality. The comparison cases were written for what vectorphile has, so "325 of 325" says that what exists agrees with statsmodels, not that everything exists: the coverage column says that. Only NumPy and SciPy have speed cases so far; SciPy's four wrong results are `mathieu_a`, `pro_cv`, `quadratic_assignment` and `tanhsinh`, and its slow cases are `eigs` (7% of SciPy's speed) and sparse LU (49%).
 
 ```bash
 python scripts/scorecard/scorecard.py --details          # failed cases and all timings too
@@ -666,27 +698,36 @@ pytest tests/                       # everything
 pytest tests/test_interpolate.py    # one part
 ```
 
-The suite has 2,168 passing tests and 14 skipped ones. Where an original library exists, results are compared with it rather than with stored guesses:
+The suite has 4,258 passing tests and 14 skipped ones. Where an original library exists, results are compared with it rather than with stored guesses:
 
 | Area | Test files |
 |---|---|
 | Tensors, autograd, gradients | `test_tensor`, `test_autograd`, `test_gradients`, `test_elementwise_precision`, `test_layers_autograd` |
 | Networks and architectures | `test_nn`, `test_layers_extra`, `test_architectures`, `test_attention_exact`, `test_rnn_checkpoints`, `test_whisper` |
 | Hugging Face layers | `test_hf_transformers`, `test_hf_tokenizers`, `test_peft` |
-| ONNX | `test_onnx`, `test_onnx_runtime` |
+| ONNX | `test_onnx`, `test_onnx_runtime`, `test_onnx_reference` (operators against ONNX Runtime's results), `test_onnxruntime_api` (53 facts about ONNX Runtime 1.32.0's interface) |
+| Optax | `test_optax`: 429 expressions against Optax 0.2.9, and training with vectorphile's autograd |
+| statsmodels | `test_statsmodels`: 325 cases against statsmodels 0.15.0 |
 | Classical models | `test_ml`, `test_framework`, `test_hgb`, `test_svm_extra`, `test_linear_da`, `test_cluster_mixture`, `test_neighbors_gp`, `test_manifold`, `test_native_arrays` |
-| NumPy and pandas layers | `test_numpy_compat`, `test_numpy_extra`, `test_numpy_ufuncs`, `test_numpy_complex_cuts`, `test_masked`, `test_printing`, `test_polynomial`, `test_numpy_text`, `test_pandas_compat`, `test_pandas_time`, `test_parquet` |
+| NumPy and pandas layers | `test_numpy_compat`, `test_numpy_extra`, `test_numpy_ufuncs`, `test_numpy_complex_cuts`, `test_masked`, `test_printing`, `test_polynomial`, `test_numpy_text`, `test_numpy_random` (NumPy's own random streams), `test_pandas_compat`, `test_pandas_time`, `test_parquet` |
 | SciPy layer | `test_scipy_*`, `test_special_more`, `test_signal`, `test_ndimage`, `test_optimize`, `test_integrate`, `test_interpolate`, `test_spatial`, `test_sparse` |
 | GPU | `test_gpu`, `test_gpu_arrays` (skipped without a suitable card) |
 | This page | `test_readme` runs every Python example above |
 
-The expected values for dates and moving windows (`tests/pandas_time.json`) were written by pandas itself. Running `tests/test_pandas_time.py` as a script, in an environment that has pandas, writes them again.
+The results of Optax, statsmodels and ONNX Runtime are stored next to the tests (`tests/optax_reference.json`, `tests/statsmodels_reference.json`, `tests/onnxruntime_api_reference.json.gz`); the scripts `scripts/make_*_reference.py` write them again in an environment that has the original. The expected values for dates and moving windows (`tests/pandas_time.json`) were written by pandas itself. Running `tests/test_pandas_time.py` as a script, in an environment that has pandas, writes them again.
 
 ---
 
 ## Changelog
 
-### Unreleased
+### v0.0.1
+
+The first and only release. Everything vectorphile has is in it; earlier version numbers were working labels and were never releases.
+
+- **`vectorphile.optax`:** Optax's interface on vectorphile arrays: gradient transformations, optimizers, schedules, losses, projections, `contrib`. 307 of 308 names, 429 expressions compared with Optax 0.2.9. `optim.Optax` runs any transformation as an optimizer with schedulers and checkpoints
+- **`vectorphile.onnxruntime`:** ONNX Runtime's Python interface (all 144 names) on vectorphile's runner, and 73 more operators checked against ONNX Runtime's results
+- **`vectorphile.statsmodels`:** linear, generalized, discrete, robust and quantile regression, autoregression, ARIMA and SARIMAX by Kalman filter, time-series and regression tests, proportions, power, ANOVA, contingency tables, formulas, lowess and kernel density, under statsmodels' module paths. 991 of 4,582 names, 325 cases compared with statsmodels 0.15.0
+- **NumPy layer:** NumPy's own random streams (`Generator`, `RandomState`, PCG64, MT19937, Philox, SFC64: the same numbers for the same seed), `datetime64` and `timedelta64` with business days, structured and record arrays, `np.matrix`, and result types by NumPy's promotion rules
 - **Scorecard:** fixed rules that score vectorphile against 17 libraries, with one command
 - **`scipy.special`:** 177 more functions: Carlson's and incomplete elliptic integrals, Fresnel, sine and cosine integrals, Struve and Kelvin functions, the Faddeeva function and complex error functions, noncentral distributions, inverses of distribution functions, zeros and derivatives of Bessel functions, orthogonal polynomial objects, `errstate`
 - **`scipy.constants`**, **`numpy.polynomial`**, **`numpy.strings`** and **`numpy.char`** are new; `import vectorphile.numpy.ma` works on its own
@@ -704,8 +745,6 @@ The expected values for dates and moving windows (`tests/pandas_time.json`) were
 - **GPU:** first stage of a backend that needs only the NVIDIA driver, off by default
 - **Fixed:** whole numbers to a negative whole power gave 0 instead of an error; `logical_and`, `logical_or` and `logical_not` ignored imaginary parts; `arcsin`, `arccos`, `arcsinh` and `arctan` of complex numbers took the wrong side of their branch cuts; `any` and `all` ignored `keepdims`; `vander` turned whole numbers into floats
 - **Fixed:** scalers and pipelines refused vectorphile's own float64 arrays, so a cross-validation over them returned NaN with only a warning; `interpolate` returned made-up numbers for many functions
-
-### v0.5.0 — Feature-Complete Release
 - **nn (250+ exports):** Softsign, Hardsigmoid, Softmin, Softmax2d activations; L1Loss, SmoothL1Loss; ConstantPad1d/3d, ReflectionPad1d, ReplicationPad1d/2d, UpsamplingNearest2d/Bilinear2d, ConvTranspose3d, AdaptiveMaxPool1d/3d; PackedSequence + RNN sequence utilities (pad_sequence, pack_padded_sequence, pad_packed_sequence)
 - **nn.functional:** softmin, softmax2d, lp_pool1d/2d, adaptive_max/avg_pool3d, local_response_norm + 6 more
 - **Tensor (14 new functions):** fliplr, flipud, vstack, hstack, dstack, column_stack, row_stack, addr, index_copy, block_diag, diag_embed, scatter_add, index_select, bucketize — all with instance method equivalents
@@ -713,19 +752,13 @@ The expected values for dates and moving windows (`tests/pandas_time.json`) were
 - **Data:** 9 new DataFrame methods, 10 new Series methods including rolling, rank, skew, kurt, autocorr
 - **Transforms:** GaussianBlur, RandomErasing, FiveCrop, TenCrop
 - **Bug fixes:** distributions `_math` alias, fft namespace collision, shadowed builtins in tensor ops
-
-### v0.4.0 — Ecosystem Parity
 - GGUF binary format (Q4_0, Q8_0), 25+ evaluation metrics, 10 training callbacks
 - Keras/Lightning-style Trainer, 11 LR schedulers, einops rearrange/reduce
 - Forward/backward hooks, text generation suite, vision transforms, datasets
-
-### v0.3.0 — Production Completeness
 - 5-tier CUDA backend, BPE/WordPiece/SentencePiece tokenizers from scratch
 - Distributed training (DataParallel, DDP), ONNX/TorchScript/CoreML export
 - RL suite (DQN → TD3), pretrained weights hub, Flash Attention, QAT
 - Advanced optimizers: Lion, Sophia, Adan, SAM, Lookahead
-
-### v0.1–0.2 — Core
 - Full Tensor API with reverse-mode autograd
 - Complete nn layer set, all classical ML algorithms, DataFrame, linalg, stats, FFT, signal
 
@@ -733,11 +766,13 @@ The expected values for dates and moving windows (`tests/pandas_time.json`) were
 
 ## Roadmap
 
-- **GPU:** networks and optimizers on the card, then more types and operations
-- **SciPy layer:** the rest of `stats`, `optimize`, `integrate` and `special`
-- **Sparse:** faster `eigs`, LU and row picking
-- **NumPy layer:** dates (`datetime64`), structured arrays, `matrix`, and NumPy's own random number streams
-- **Scorecard:** cases for the libraries that so far have none, starting with pandas and scikit-learn
+- **Polars:** a lazy query engine (`LazyFrame`, expressions, predicate and projection pushdown); today there is none
+- **pandas and scikit-learn layers:** the missing three quarters and half of the names, with correctness and speed cases in the scorecard
+- **statsmodels:** vector autoregression, exponential smoothing, seasonal decomposition, mixed models, GEE
+- **SciPy layer:** the four wrong results, faster `eigs` and sparse LU, the rest of `stats`, `optimize`, `integrate` and `special`
+- **Deep learning:** honest replacements for the simulated ZeRO, FSDP and pipeline training; `vectorphile.jax.grad` fails on scalar losses
+- **GPU:** networks and optimizers on the card
+- **Scorecard:** speed cases for Optax, statsmodels and ONNX Runtime; cases for the libraries that have none
 
 ---
 

@@ -87,7 +87,7 @@ if WITH_NUMBA:
 
 print("=" * 92)
 print(f"vectorphile vs NumPy{'  +SciPy' if WITH_SCIPY else ''}{'  +Numba' if WITH_NUMBA else ''} Comprehensive CPU Benchmark")
-print(f"Python {sys.version.split()[0]}  |  VP v0.5.0  |  NumPy {np.__version__}")
+print(f"Python {sys.version.split()[0]}  |  VP v0.0.1  |  NumPy {np.__version__}")
 if WITH_SCIPY:
     import scipy; print(f"SciPy {scipy.__version__}")
 if WITH_NUMBA:

@@ -206,7 +206,7 @@ if __name__ == '__main__':
     # Note: requires sufficient virtual memory. On Windows, increase paging file
     # (System > Advanced > Performance > Virtual Memory) if killed with exit code 29.
     print("\nvectorphile CPU Benchmark Suite")
-    print(f"Python {__import__('sys').version.split()[0]}  |  VP v0.5.0")
+    print(f"Python {__import__('sys').version.split()[0]}  |  VP v0.0.1")
     if HAS_TORCH:
         print(f"PyTorch {torch.__version__}  |  CPU-only")
     print()

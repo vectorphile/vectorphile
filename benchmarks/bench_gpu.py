@@ -53,7 +53,7 @@ if '--with-torch' in __import__('sys').argv:
 
 HAS_VP_CUDA = vpcuda.is_available()
 
-print("\nvectorphile GPU Benchmark Suite  (v0.5.0)")
+print("\nvectorphile GPU Benchmark Suite  (v0.0.1)")
 print(f"VP CUDA available : {HAS_VP_CUDA}")
 if HAS_VP_CUDA:
     print(f"VP GPU device     : {vpcuda.get_device_name(0)}")

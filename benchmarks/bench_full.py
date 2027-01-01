@@ -316,7 +316,7 @@ def bench_polynomial():
 
 if __name__ == '__main__':
     print("\nvectorphile Full CPU Benchmark Suite (100 ops)")
-    print(f"Python {sys.version.split()[0]}  |  VP v0.5.0")
+    print(f"Python {sys.version.split()[0]}  |  VP v0.0.1")
     if HAS_TORCH:
         print(f"PyTorch {torch.__version__}  |  CPU-only")
     print()
