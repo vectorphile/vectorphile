@@ -170,6 +170,7 @@ class NDArray(_C.ArrayBase):
         try: dtype = _resolve_dtype(dtype)
         except TypeError:                                      # text or objects (astype(str)): vectorphile.numpy's ObjectArray
             from vectorphile import numpy as _vnp
+            if _vnp._ext_dtype(dtype) is not None: return _vnp._xt.astype(self, dtype)
             try: kind = _vnp._dtype_name(dtype)
             except TypeError: kind = None
             if kind in ('str', 'object'): return _vnp.array(self, kind)

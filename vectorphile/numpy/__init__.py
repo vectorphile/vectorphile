@@ -92,7 +92,16 @@ class dtype:
     """A NumPy-style dtype: .kind ('f', 'i', 'u', 'b', 'U', 'O', 'c'), .name, .itemsize, .type; equal to its name and type."""
     __slots__ = ('name',)
 
-    def __init__(self, spec):
+    def __new__(cls, spec=None, *args, **kw):
+        if cls is dtype and spec.__class__ is not type:
+            alt = _ext_dtype(spec)
+            if alt is not None:
+                return object.__new__(alt)
+        elif cls is dtype and _xt is not None and (spec is _xt.DT.datetime64 or spec is _xt.DT.timedelta64):
+            return object.__new__(_xt.DT.TimeDtype)
+        return object.__new__(cls)
+
+    def __init__(self, spec, align=False, copy=False):
         self.name = _dtype_name(spec)
 
     @property
@@ -125,6 +134,17 @@ class dtype:
     def __hash__(self): return hash(self.name)
     def __str__(self): return self.name
     def __repr__(self): return f"dtype('{self.name}')"
+
+
+_xt = None                       # the extension arrays (dates, structured arrays, np.matrix): set once _xt.py is loaded
+
+
+def _ext_dtype(spec):
+    return _xt.ext_dtype(spec) if _xt is not None else None
+
+
+def _ext_array(obj, dtype, copy):
+    return _xt.array(obj, dtype, copy) if _xt is not None else None
 
 
 def _dtype_name(spec):
@@ -178,7 +198,7 @@ def issubdtype(arg, kind):
 
 class _NDArrayMeta(type):
     def __instancecheck__(cls, obj):
-        return isinstance(obj, (_NDArray, ObjectArray))
+        return isinstance(obj, (_NDArray, ObjectArray)) or (_xt is not None and isinstance(obj, _xt.ARRAYS))
 
 
 class ndarray(metaclass=_NDArrayMeta):
@@ -247,6 +267,8 @@ class ObjectArray:
         return self._v[0] if not i else self[i[0] if len(i) == 1 else i]
 
     def astype(self, spec, copy=True):
+        if _ext_dtype(spec) is not None:
+            return _xt.astype(self, spec)
         name = _dtype_name(spec)
         if name == 'str':
             return ObjectArray([_text(v) for v in self._v], self.shape, 'U')
@@ -440,6 +462,11 @@ def _infer(flat):
 
 
 def array(obj, dtype=None, copy=True, ndmin=0, order=None):
+    r = _ext_array(obj, dtype, copy)
+    if r is not None:
+        if r.__class__ is not tuple:
+            return r
+        obj = r[0]
     name = _dtype_name(dtype) if dtype is not None else None
     if isinstance(obj, _CArray):
         if name and not name.startswith('complex'):
@@ -548,15 +575,24 @@ def _shape(shape):
     return (int(shape),) if isinstance(shape, int) or (isinstance(shape, _NDArray) and shape.ndim == 0) else tuple(int(s) for s in shape)
 
 
-def zeros(shape, dtype=float): return _N.zeros(_shape(shape), _dtype_name(dtype))
-def ones(shape, dtype=float): return _N.ones(_shape(shape), _dtype_name(dtype))
+def zeros(shape, dtype=float):
+    if dtype is not float and _ext_dtype(dtype) is not None: return _xt.filled(shape, dtype)
+    return _N.zeros(_shape(shape), _dtype_name(dtype))
+
+
+def ones(shape, dtype=float):
+    if dtype is not float and _ext_dtype(dtype) is not None: return _xt.filled(shape, dtype, ones=True)
+    return _N.ones(_shape(shape), _dtype_name(dtype))
 
 
 def empty(shape, dtype=float):
+    if dtype is not float and _ext_dtype(dtype) is not None: return _xt.filled(shape, dtype)
     return _N.zeros(_shape(shape), _dtype_name(dtype))
 
 
 def full(shape, fill_value, dtype=None):
+    if dtype is not None and _ext_dtype(dtype) is not None: return _xt.filled(shape, dtype, fill_value)
+    if _xt is not None and fill_value.__class__ in _xt._TIME_SCALARS: return _xt.filled(shape, fill_value.dtype, fill_value)
     if isinstance(fill_value, str) or (dtype is not None and _dtype_name(dtype) in ('str', 'object')):
         n = _math.prod(_shape(shape))
         return ObjectArray([fill_value] * n, _shape(shape), 'U' if isinstance(fill_value, str) else 'O')
@@ -571,6 +607,8 @@ def full_like(a, fill_value, dtype=None): a = asarray(a); return full(a.shape, f
 
 
 def arange(start, stop=None, step=1, dtype=None):
+    if _xt is not None and ((dtype is not None and _ext_dtype(dtype) is not None) or start.__class__ in _xt._TIME_SCALARS or start.__class__ is str):
+        return _xt.DT.arange(start, stop, None if (step.__class__ is int and step == 1) else step, dtype)
     if stop is None:
         start, stop = 0, start
     name = _dtype_name(dtype) if dtype is not None else ('float64' if _b.any(isinstance(v, float) for v in (start, stop, step)) else 'int64')
@@ -1605,172 +1643,8 @@ def cov(m, y=None, rowvar=True, bias=False, ddof=None, fweights=None, aweights=N
 
 # ===================================================================== random
 
-class Generator:
-    """np.random.Generator on vectorphile's random numbers: the same methods and arguments (the streams differ from NumPy's PCG64)."""
-
-    def __init__(self, seed=None):
-        import random as _random
-        self._r = _random.Random(seed if not isinstance(seed, (list, tuple)) else hash(tuple(seed)))
-
-    def random(self, size=None, dtype=float):
-        if size is None:
-            return self._r.random()
-        n = _math.prod(_shape(size))
-        return _fromlist([self._r.random() for _ in range(n)], 'float64').reshape(_shape(size)).astype(_dtype_name(dtype)) if n else zeros(size, _dtype_name(dtype))
-
-    def integers(self, low, high=None, size=None, dtype='int64', endpoint=False):
-        if high is None:
-            low, high = 0, low
-        hi = int(high) - (0 if endpoint else 1)
-        if size is None:
-            return self._r.randint(int(low), hi)
-        n = _math.prod(_shape(size))
-        return _fromlist([self._r.randint(int(low), hi) for _ in range(n)], 'int64').reshape(_shape(size)).astype(_dtype_name(dtype)) if n else zeros(size, _dtype_name(dtype))
-
-    def uniform(self, low=0.0, high=1.0, size=None):
-        if size is None:
-            return self._r.uniform(low, high)
-        n = _math.prod(_shape(size))
-        return _fromlist([self._r.uniform(low, high) for _ in range(n)], 'float64').reshape(_shape(size))
-
-    def normal(self, loc=0.0, scale=1.0, size=None):
-        if size is None:
-            return self._r.gauss(loc, scale)
-        n = _math.prod(_shape(size))
-        return _fromlist([self._r.gauss(loc, scale) for _ in range(n)], 'float64').reshape(_shape(size))
-
-    def standard_normal(self, size=None): return self.normal(0.0, 1.0, size)
-
-    def beta(self, a, b, size=None):
-        if size is None:
-            return self._r.betavariate(a, b)
-        n = _math.prod(_shape(size))
-        return _fromlist([self._r.betavariate(a, b) for _ in range(n)], 'float64').reshape(_shape(size))
-
-    def gamma(self, shape, scale=1.0, size=None):
-        if size is None:
-            return self._r.gammavariate(shape, scale)
-        n = _math.prod(_shape(size))
-        return _fromlist([self._r.gammavariate(shape, scale) for _ in range(n)], 'float64').reshape(_shape(size))
-
-    def exponential(self, scale=1.0, size=None):
-        if size is None:
-            return self._r.expovariate(1.0 / scale)
-        n = _math.prod(_shape(size))
-        return _fromlist([self._r.expovariate(1.0 / scale) for _ in range(n)], 'float64').reshape(_shape(size))
-
-    def poisson(self, lam=1.0, size=None):
-        def one():
-            L, k, p = _math.exp(-lam), 0, 1.0
-            while True:
-                p *= self._r.random()
-                if p <= L:
-                    return k
-                k += 1
-        if size is None:
-            return one()
-        n = _math.prod(_shape(size))
-        return _fromlist([one() for _ in range(n)], 'int64').reshape(_shape(size))
-
-    def binomial(self, n, p, size=None):
-        def one():
-            return _b.sum(1 for _ in range(int(n)) if self._r.random() < p)
-        if size is None:
-            return one()
-        m = _math.prod(_shape(size))
-        return _fromlist([one() for _ in range(m)], 'int64').reshape(_shape(size))
-
-    def permutation(self, x):
-        if isinstance(x, int):
-            idx = list(range(x))
-            self._r.shuffle(idx)
-            return _int_arr(idx)
-        a = _a(x)
-        idx = list(range(len(a)))
-        self._r.shuffle(idx)
-        return a[_int_arr(idx)] if len(idx) else a.copy()
-
-    def shuffle(self, x, axis=0):
-        if isinstance(x, list):
-            self._r.shuffle(x)
-            return
-        if axis not in (0, -x.ndim): y = moveaxis(x, axis, 0).copy(); self.shuffle(y); x[...] = moveaxis(y, 0, axis); return
-        idx = list(range(len(x)))
-        self._r.shuffle(idx)
-        src = x.copy()
-        if isinstance(x, ObjectArray):
-            x._v = [src._v[i] for i in idx] if x.ndim == 1 else x._v
-            return
-        x[...] = src[_int_arr(idx)]
-
-    def choice(self, a, size=None, replace=True, p=None, shuffle=True):
-        pool = list(range(a)) if isinstance(a, int) else _a(a).tolist()
-        k = 1 if size is None else _math.prod(_shape(size))
-        if p is not None:
-            w = _a(p).tolist() if not isinstance(p, list) else p
-            if not replace:
-                picks, cand, ww = [], list(range(len(pool))), list(w)
-                for _ in range(k):
-                    j = self._r.choices(range(len(cand)), weights=ww)[0]
-                    picks.append(pool[cand.pop(j)])
-                    ww.pop(j)
-            else:
-                picks = self._r.choices(pool, weights=w, k=k)
-        elif replace:
-            picks = [pool[self._r.randrange(len(pool))] for _ in range(k)]
-        else:
-            if k > len(pool):
-                raise ValueError("Cannot take a larger sample than population when replace is False")
-            picks = self._r.sample(pool, k)
-        if size is None:
-            return picks[0]
-        return array(picks).reshape(_shape(size))
-
-    def dirichlet(self, alpha, size=None):
-        def one():
-            g = [self._r.gammavariate(a, 1.0) for a in alpha]
-            s = _b.sum(g)
-            return [v / s for v in g]
-        if size is None:
-            return array(one())
-        n = _math.prod(_shape(size))
-        return array([one() for _ in range(n)]).reshape(_shape(size) + (len(alpha),))
-
-
-def default_rng(seed=None):
-    return seed if isinstance(seed, Generator) else Generator(seed)
-
-
-class RandomState(Generator):
-    """The legacy interface (np.random.RandomState / np.random.rand & co)."""
-    def rand(self, *shape): return self.random(shape if shape else None)
-    def randn(self, *shape): return self.normal(0.0, 1.0, shape if shape else None)
-
-    def randint(self, low, high=None, size=None, dtype='int64'):
-        return self.integers(low, high, size, dtype)
-
-    def random_sample(self, size=None): return self.random(size)
-
-    def seed(self, seed=None):
-        self.__init__(seed)
-
-
-class _RandomModule:
-    """np.random: default_rng/Generator/RandomState and the module-level legacy functions on one global state."""
-    Generator, RandomState, default_rng = Generator, RandomState, staticmethod(default_rng)
-
-    def __init__(self):
-        self._state = RandomState()
-
-    def seed(self, seed=None): self._state = RandomState(seed)
-
-    def __getattr__(self, name):
-        if name.startswith('_'):
-            raise AttributeError(name)
-        return getattr(self._state, name)
-
-
-random = _RandomModule()
+from . import random  # noqa: E402  (NumPy's own streams, see random.py)
+Generator, RandomState, default_rng = random.Generator, random.RandomState, random.default_rng
 
 
 # ===================================================================== files: NumPy's .npy / .npz format
@@ -2246,6 +2120,10 @@ from vectorphile.numpy import _complex          # noqa: E402  (complex numbers i
 _complex.install(globals())
 _ufunc.install(globals())
 
+import importlib as _importlib                   # noqa: E402
+_xt = _importlib.import_module(__name__ + '._xt')   # dates, structured arrays and np.matrix
+_xt.install(globals())
+
 import sys as _sys                               # noqa: E402
-for _n in ('linalg', 'fft', 'random', 'testing', 'lib', 'exceptions'): _sys.modules[f'{__name__}.{_n}'] = globals()[_n]     # `import vectorphile.numpy.linalg as la`
+for _n in ('linalg', 'fft', 'testing', 'lib', 'exceptions'): _sys.modules[f'{__name__}.{_n}'] = globals()[_n]     # `import vectorphile.numpy.linalg as la`
 del _n

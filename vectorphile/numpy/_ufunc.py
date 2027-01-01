@@ -28,6 +28,9 @@ def _store(out, r, where):
     _np.copyto(out, r, where=where); return out
 
 
+_PLAIN = frozenset((_np._NDArray, float, int, bool))      # argument types no special array kind hides behind
+
+
 class ufunc:
     """An element-wise function with NumPy's options"""
 
@@ -39,10 +42,15 @@ class ufunc:
         if len(a) > self.nin:                                   # np.add(a, b, out)
             if out is not None or len(a) > self.nargs: raise TypeError(f'{self.__name__}() takes from {self.nin} to {self.nargs} positional arguments but {len(a)} were given')
             a, out = a[:self.nin], a[self.nin:]
-        if _b.any(type(v) in _np._complex._masked[0] for v in a):
-            r = _np._complex.masked_call(self.__name__, a, k)
-            if out is None and where is True and dtype is None: return r
-            raise NotImplementedError(f'{self.__name__} of masked arrays takes no out, where or dtype')
+        if a[0].__class__ not in _PLAIN or (len(a) > 1 and a[1].__class__ not in _PLAIN):     # not just native arrays and numbers
+            if _b.any(type(v) in _np._xt.UFUNC_TYPES for v in a):                            # dates, records, matrices
+                r = _np._xt.ufunc_call(self.__name__, a)
+                if out is None: return r
+                out[...] = r; return out
+            if _b.any(type(v) in _np._complex._masked[0] for v in a):
+                r = _np._complex.masked_call(self.__name__, a, k)
+                if out is None and where is True and dtype is None: return r
+                raise NotImplementedError(f'{self.__name__} of masked arrays takes no out, where or dtype')
         if dtype is not None: a = tuple(_np.asarray(v).astype(dtype) for v in a)
         r = self._f(*a, **k)
         if out is None and where is True: return r

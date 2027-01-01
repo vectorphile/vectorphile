@@ -74,3 +74,6 @@ echo vp_spm exit code: %ERRORLEVEL%
 echo Building native scientific core (_vp_sci)...
 cl.exe /nologo /O2 /arch:AVX2 /openmp /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /LD /MD "%SRCDIR%\vp_sci.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_sci.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_sci.lib"
 echo vp_sci exit code: %ERRORLEVEL%
+echo Building native random numbers (_vp_rng)...
+cl.exe /nologo /O2 /fp:precise /DNDEBUG /W3 /I"%PYDIR%\include" /I"%SRCDIR%\nprandom" /LD /MD "%SRCDIR%\vp_rng.c" /link /LIBPATH:"%PYDIR%\libs" python314.lib /OUT:"%OUTDIR%\_vp_rng.cp314-win_amd64.pyd" /IMPLIB:"%OUTDIR%\_vp_rng.lib"
+echo vp_rng exit code: %ERRORLEVEL%

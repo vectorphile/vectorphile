@@ -118,3 +118,5 @@ cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_nn.c" -o "${OUTD
 echo "vp_nn exit code: $?"
 cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_prep.c" -o "${OUTDIR}/_vp_prep${EXT_SUFFIX}" -lm
 echo "vp_prep exit code: $?"
+cc -O3 -fPIC -shared -ffp-contract=off -I"$PYINC" -I"${OUTDIR}/csrc/nprandom" "${OUTDIR}/csrc/vp_rng.c" -o "${OUTDIR}/_vp_rng${EXT_SUFFIX}" -lm
+echo "vp_rng exit code: $?"
