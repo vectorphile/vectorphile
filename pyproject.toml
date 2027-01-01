@@ -55,6 +55,7 @@ exclude = ["tests*", "examples*", "docs*", "csrc*"]
 [tool.setuptools.package-data]
 # compiled native modules and the bundled toy datasets travel with the package
 "vectorphile._core" = ["*.pyd", "*.so", "*.ptx"]
+"vectorphile.scipy" = ["_codata.txt"]
 "vectorphile.ml" = ["_datasets/*.csv", "_datasets/*.csv.gz", "_datasets/*.json"]
 
 [tool.pytest.ini_options]

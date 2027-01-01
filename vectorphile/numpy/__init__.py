@@ -18,6 +18,7 @@ import zipfile as _zipfile
 
 from vectorphile._core import ndarray as _N
 from vectorphile._core import ops as _O
+from vectorphile._core import _vp_spm as _S
 
 try:
     from vectorphile._core import _vp_core as _C
@@ -485,7 +486,7 @@ def array(obj, dtype=None, copy=True, ndmin=0, order=None):
             if kind in ('str', 'object'):
                 out = ObjectArray([_text(v) if kind == 'str' else v for v in flat], shape, 'U' if kind == 'str' else 'O')
             elif not flat:
-                out = _N.zeros(shape, kind)
+                out = zeros(shape, kind)
             else:
                 if kind == 'bool':
                     vals = [bool(v) for v in flat]
@@ -738,7 +739,7 @@ def all(a, axis=None, keepdims=False):
     if isinstance(a, ObjectArray):
         return a.all()
     r = a.all(axis=axis, keepdims=keepdims) if axis is not None else a.all()
-    return bool(_py(r)) if axis is None else r
+    return (full((1,) * a.ndim, bool_(_py(r)), dtype='bool') if keepdims else bool(_py(r))) if axis is None else r
 
 
 def any(a, axis=None, keepdims=False):
@@ -746,7 +747,7 @@ def any(a, axis=None, keepdims=False):
     if isinstance(a, ObjectArray):
         return a.any()
     r = a.any(axis=axis, keepdims=keepdims) if axis is not None else a.any()
-    return bool(_py(r)) if axis is None else r
+    return (full((1,) * a.ndim, bool_(_py(r)), dtype='bool') if keepdims else bool(_py(r))) if axis is None else r
 
 
 def count_nonzero(a, axis=None):
@@ -958,6 +959,7 @@ def fmin(x1, x2): a, b = _pair(x1, x2); return where((a <= b) | (b != b), a, b)
 
 
 def _pair(x1, x2):
+    if isinstance(x1, (int, float)) and isinstance(x2, (int, float)): return _num_a(x1), _num_a(x2)
     a = _num_a(x1) if not isinstance(x1, (int, float)) else x1
     b = _num_a(x2) if not isinstance(x2, (int, float)) else x2
     if isinstance(a, (int, float)):
@@ -967,7 +969,12 @@ def _pair(x1, x2):
     return a, b
 
 
-def power(a, b): return _num_a(a) ** b
+def power(a, b):
+    a = _num_a(a)
+    if a.dtype.kind in 'iub' and not isinstance(b, float):
+        e = b if isinstance(b, int) else _num_a(b)
+        if (e < 0 if isinstance(e, int) else e.dtype.kind == 'i' and e.size and e.min() < 0): raise ValueError('Integers to negative integer powers are not allowed.')
+    return a ** b
 def divide(a, b): return _num_a(a) / b
 true_divide = divide
 def multiply(a, b): return _num_a(a) * b
@@ -1013,6 +1020,7 @@ def isfinite(x):
 
 
 def isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)): return a == b or abs(a - b) <= atol + rtol * abs(b) if a == a and b == b and abs(b) != inf else a == b or equal_nan and a != a and b != b
     a, b = _pair(a, b)
     a, b = a.astype('float64'), b.astype('float64')
     r = abs(a - b) <= atol + rtol * abs(b)
@@ -1065,15 +1073,17 @@ def atleast_2d(a): a = atleast_1d(a); return a.reshape(1, -1) if a.ndim == 1 els
 
 
 def _join_obj(arrays, axis):
-    vals = []
-    for x in arrays:
-        x = _a(x)
-        vals.extend(x._v if isinstance(x, ObjectArray) else x.reshape(-1).tolist())
-    kinds = {x._kind if isinstance(x, ObjectArray) else 'N' for x in map(_a, arrays)}
-    if axis != 0 and _a(arrays[0]).ndim > 1:
-        raise ValueError('joining text arrays is supported along axis 0')
-    lead = _a(arrays[0]).shape[1:]
-    return ObjectArray(vals, (len(vals) // (_math.prod(lead) or 1),) + tuple(lead), 'U' if kinds == {'U'} else 'O')
+    arrays = [_a(x) for x in arrays]; nd = arrays[0].ndim; axis = axis + nd if axis < 0 else axis
+    if not 0 <= axis < nd: raise ValueError(f'axis {axis} is out of bounds for array of dimension {nd}')
+    rest = [tuple(x.shape[:axis]) + tuple(x.shape[axis + 1:]) for x in arrays]
+    if _b.any(r != rest[0] for r in rest): raise ValueError('all the input array dimensions except for the concatenation axis must match exactly')
+    kinds = {x._kind if isinstance(x, ObjectArray) else 'N' for x in arrays}
+    flat = [x._v if isinstance(x, ObjectArray) else x.reshape(-1).tolist() for x in arrays]
+    steps = [_math.prod(x.shape[axis:]) for x in arrays]; vals = []
+    for k in range(_math.prod(arrays[0].shape[:axis])):              # block by block of the axes in front
+        for v, n in zip(flat, steps): vals.extend(v[k * n:(k + 1) * n])
+    shape = list(arrays[0].shape); shape[axis] = _b.sum(x.shape[axis] for x in arrays)
+    return ObjectArray(vals, shape, 'U' if kinds == {'U'} else 'O')
 
 
 def concatenate(arrays, axis=0, dtype=None):
@@ -1107,10 +1117,8 @@ def stack(arrays, axis=0):
     if not arrays:
         raise ValueError('need at least one array to stack')
     if _b.any(isinstance(x, ObjectArray) for x in arrays):
-        if axis != 0:
-            raise ValueError('stacking text arrays is supported along axis 0')
-        joined = _join_obj(arrays, 0)
-        return joined.reshape((len(arrays),) + tuple(arrays[0].shape))
+        nd = arrays[0].ndim + 1; axis = axis + nd if axis < 0 else axis
+        return _join_obj([x.reshape(tuple(x.shape[:axis]) + (1,) + tuple(x.shape[axis:])) for x in arrays], axis)
     return _O.stack(_common(arrays), axis)
 
 
@@ -1188,14 +1196,23 @@ def tile(a, reps): return _O.tile(_num_a(a), reps)
 def repeat(a, repeats, axis=None):
     a = _a(a)
     if isinstance(a, ObjectArray):
+        if not isinstance(repeats, int):
+            v = [x for x, k in zip(a._v, asarray(repeats).reshape(-1).tolist(), strict=True) for _ in _b.range(k)]
+            return ObjectArray(v, (len(v),), a._kind)
         return ObjectArray([v for v in a._v for _ in range(repeats)], (a.size * repeats,), a._kind)
     if axis is None:
         a = a.reshape(-1)
         axis = 0
     if isinstance(repeats, int):
         return a.repeat(repeats, axis) if hasattr(a, 'repeat') else _O.concatenate([a] * repeats, axis)
-    idx = [i for i, r in enumerate(repeats.tolist() if hasattr(repeats, 'tolist') else repeats) for _ in range(int(r))]
-    return take(a, idx, axis)
+    k, n = _num_a(repeats).reshape(-1), a.shape[axis]
+    if k.size and k.dtype.kind not in 'iub':
+        raise TypeError(f"Cannot cast array data from {k.dtype!r} to dtype('int64') according to the rule 'safe'")
+    if k.size == 1:
+        return repeat(a, int(k[0]), axis)
+    if k.size != n:
+        raise ValueError(f'operands could not be broadcast together with shape ({n},) ({k.size},)')
+    return take(a, frombuffer(_S.spread(k.astype('int64').contiguous()._get_buf()), dtype='int64'), axis)
 
 
 def flip(a, axis=None):
@@ -1210,8 +1227,55 @@ def roll(a, shift, axis=None):
     return _O.roll(a, shift, axis)
 
 
-def pad(a, pad_width, mode='constant', constant_values=0):
-    return _O.pad(_num_a(a), pad_width, mode=mode, constant_values=constant_values) if mode == 'constant' else _O.pad(_num_a(a), pad_width, mode=mode)
+def pad(array, pad_width, mode='constant', **kw):
+    """Puts values around an array, in any of NumPy's ways"""
+    a = _num_a(array); nd = a.ndim; kinds = {'constant': 'constant_values', 'linear_ramp': 'end_values', 'maximum': 'stat_length', 'minimum': 'stat_length', 'mean': 'stat_length', 'median': 'stat_length', 'reflect': 'reflect_type', 'symmetric': 'reflect_type', 'edge': 0, 'wrap': 0, 'empty': 0}
+
+    def pairs(v):
+        if isinstance(v, dict): return [pairs(v[d])[0] if d in v else [0, 0] for d in range(nd)]
+        v = v.tolist() if hasattr(v, 'tolist') else v
+        if not isinstance(v, (list, tuple)): return [[v, v]] * _b.max(nd, 1)
+        v = [list(q) if isinstance(q, (list, tuple)) else q for q in v]
+        if not isinstance(v[0], list): v = [v]
+        v = [q * 2 if len(q) == 1 else q for q in v]
+        if len(v) not in (1, nd) or _b.any(len(q) != 2 for q in v): raise ValueError(f'operands could not be broadcast together with remapped shapes for an array of {nd} dimensions')
+        return v * nd if len(v) == 1 else v
+    w = [[int(q) for q in p] for p in pairs(pad_width)]
+    if _b.any(q < 0 for p in w for q in p): raise ValueError("index can't contain negative values")
+    if not callable(mode):
+        if mode not in kinds: raise ValueError(f"mode '{mode}' is not supported")
+        for k in kw:
+            if k != kinds[mode]: raise ValueError(f"unsupported keyword arguments for mode '{mode}': {{'{k}'}}")
+    if mode == 'constant' and not kw: return _O.pad(a, [tuple(p) for p in w], mode='constant', constant_values=0) if nd else a.copy()
+    opt = pairs(kw.get(kinds.get(mode) or '', None)) if not callable(mode) and mode not in ('reflect', 'symmetric') else None
+    if callable(mode):
+        a = pad(a, w)
+        for d, p in enumerate(w): a = apply_along_axis(lambda v, p=tuple(p), d=d: (lambda r: v if r is None else r)(mode(v, p, d, kw)), d, a)
+        return a
+    whole = a.dtype.kind in 'iu'
+    for d, (l, r) in enumerate(w):
+        n = a.shape[d]; at = lambda s, d=d: (slice(None),) * d + (s,)
+        if not l and not r: continue
+        if n == 0 and mode not in ('constant', 'empty', 'linear_ramp'): raise ValueError(f"can't extend empty axis {d} using modes other than 'constant' or 'empty'")
+        if mode in ('edge', 'wrap', 'reflect', 'symmetric'):
+            i = arange(-l, n + r); odd = kw.get('reflect_type', 'even') == 'odd'
+            if mode == 'edge': a = take(a, clip(i, 0, n - 1), axis=d); continue
+            if mode == 'wrap': a = take(a, mod(i, n), axis=d); continue
+            per = 2 * n if mode == 'symmetric' else _b.max(2 * n - 2, 1); m = mod(i, per); back = m >= n; j = where(back, per - m - (1 if mode == 'symmetric' else 0), m); y = take(a, j, axis=d)
+            if odd:                                                       # turned about the end values instead of mirrored
+                sh = [1] * nd; sh[d] = i.size; first, last = a[at(slice(0, 1))], a[at(slice(n - 1, n))]; k = floor_divide(i, per).reshape(sh); b = back.reshape(sh); y = where(b, 2 * last - y, y) + 2 * k * (last - first)
+            a = y; continue
+        size = lambda q, d=d: tuple(q if e == d else v for e, v in enumerate(a.shape)); L = R = None
+        if mode in ('constant', 'empty'): L, R = (full(size(q), v if mode == 'constant' and v is not None else 0, dtype=a.dtype) for q, v in zip((l, r), opt[d]))
+        elif mode == 'linear_ramp':
+            sh = [1] * nd; sh[d] = -1; e0, e1 = (0 if v is None else v for v in opt[d]); f, g = a[at(slice(0, 1))], a[at(slice(n - 1, n))]; L = e0 + (f - e0) * (arange(l) / _b.max(l, 1)).reshape(sh); R = e1 + (g - e1) * (arange(r)[::-1] / _b.max(r, 1)).reshape(sh)
+            if whole: L, R = floor(L), floor(R)
+        else:
+            f = {'maximum': max, 'minimum': min, 'mean': mean, 'median': median}[mode]; s0, s1 = (n if v is None else _b.min(int(v), n) for v in opt[d])
+            if _b.min(s0, s1) < 1: raise ValueError('stat_length must be positive')
+            L, R = f(a[at(slice(0, s0))], axis=d, keepdims=True), f(a[at(slice(n - s1, n))], axis=d, keepdims=True); L, R = (round(v) if whole and mode in ('mean', 'median') else v for v in (L, R)); L, R = broadcast_to(L, size(l)), broadcast_to(R, size(r))
+        a = concatenate([asarray(L).astype(a.dtype), a, asarray(R).astype(a.dtype)], axis=d)
+    return a
 
 
 def take(a, indices, axis=None):
@@ -1224,18 +1288,30 @@ def take(a, indices, axis=None):
     return a[lead + (idx,)] if lead else a[idx]
 
 
+def _along(arr, indices, axis):
+    """where the elements lie in the flattened array"""
+    n = arr.shape[axis]; ix = indices.astype('int64')
+    if ix.size and (int(ix.min()) < -n or int(ix.max()) >= n): raise IndexError(f'index out of bounds for axis {axis} with size {n}')
+    ix = where(ix < 0, ix + n, ix); sh = tuple(ix.shape[d] if d == axis else _b.max(arr.shape[d], ix.shape[d]) for d in range(arr.ndim)); flat = 0; step = 1
+    for d in range(arr.ndim - 1, -1, -1):
+        r = [1] * arr.ndim; r[d] = -1; flat = flat + (ix if d == axis else arange(arr.shape[d]).reshape(r)) * step; step *= arr.shape[d]
+    return broadcast_to(flat, sh)
+
+
+def _axis1(arr, indices, axis):
+    a, ix = _num_a(arr), _num_a(indices)
+    if axis is None: a, axis = a.reshape(-1), 0
+    if a.ndim != ix.ndim: raise ValueError('`indices` and `arr` must have the same number of dimensions')
+    if ix.dtype.kind not in 'iu': raise IndexError('`indices` must be an integer array')
+    return a, ix, axis % a.ndim
+
+
 def put_along_axis(arr, indices, values, axis):
-    raise NotImplementedError('put_along_axis is not in vectorphile.numpy yet')
+    a, ix, ax = _axis1(arr, indices, axis); f = _along(a, ix, ax); b = a.reshape(-1).copy(); b[f.reshape(-1)] = broadcast_to(_num_a(values), f.shape).reshape(-1).astype(a.dtype); arr[...] = b.reshape(arr.shape)
 
 
-def take_along_axis(arr, indices, axis):
-    from vectorphile._core.ops import moveaxis as _mv
-    a, i = _num_a(arr), _num_a(indices).astype('int64')
-    am, im = _mv(a, axis, -1), _mv(i, axis, -1)
-    rows = am.reshape(-1, am.shape[-1])
-    ir = im.reshape(-1, im.shape[-1])
-    out = _fromlist([[r[j] for j in ix] for r, ix in zip(rows.tolist(), ir.tolist())], a.dtype)
-    return _mv(out.reshape(im.shape), -1, axis)
+def take_along_axis(arr, indices, axis=-1):
+    a, ix, ax = _axis1(arr, indices, axis); f = _along(a, ix, ax); return a.reshape(-1)[f.reshape(-1)].reshape(f.shape)
 
 
 def diff(a, n=1, axis=-1): return _O.diff(_num_a(a), n, axis)
@@ -1263,7 +1339,11 @@ def sort(a, axis=-1, kind=None, order=None):
     if axis is None:
         a = a.reshape(-1)
         axis = -1
-    return _O.sort(a, axis)
+    code = {'float64': 'd', 'float32': 'f', 'int64': 'q', 'int32': 'i', 'uint64': 'Q'}.get(str(a.dtype)); nd = a.ndim
+    if code is None or not a.size or not -nd <= axis < nd: return _O.sort(a, axis)
+    last = axis % nd == nd - 1; w = (a if last else moveaxis(a, axis, -1)).contiguous(); out = empty(w.shape, dtype=a.dtype)
+    _S.sortrows(code, w._get_buf(), out._get_buf(), w.shape[-1])
+    return out if last else moveaxis(out, -1, axis)
 
 
 def argsort(a, axis=-1, kind=None, order=None):
@@ -1354,8 +1434,9 @@ def unique(ar, return_index=False, return_inverse=False, return_counts=False, ax
 
 
 def _unique_native(a, return_index, return_inverse, return_counts):
-    n, order = a.size, a.argsort()
-    v = a[order]
+    n = a.size
+    if return_index or return_inverse: order = a.argsort(); v = a[order]
+    else: v = sort(a)
     new = _N.zeros((n,), 'bool')
     new[0] = True
     if n > 1:
@@ -1489,12 +1570,37 @@ def corrcoef(x, y=None):
     return c / outer(d, d)
 
 
-def cov(m, rowvar=True, ddof=1):
-    m = atleast_2d(_num_a(m).astype('float64'))
-    if not rowvar:
-        m = m.T
-    m = m - m.mean(axis=1, keepdims=True)
-    return (m @ m.T) / (m.shape[1] - ddof)
+def cov(m, y=None, rowvar=True, bias=False, ddof=None, fweights=None, aweights=None, *, dtype=None):
+    """The covariance matrix of the rows of m (and y), or of the columns with rowvar=False"""
+    if ddof is not None and int(ddof) != ddof: raise ValueError('ddof must be integer')
+    m = _num_a(m)
+    if m.ndim > 2: raise ValueError('m has more than 2 dimensions')
+    x = atleast_2d(m.astype('float64'))
+    if not rowvar and m.ndim != 1: x = x.T
+    if x.shape[0] == 0: return zeros((0, 0))
+    if y is not None:
+        y = _num_a(y)
+        if y.ndim > 2: raise ValueError('y has more than 2 dimensions')
+        z = atleast_2d(y.astype('float64')); x = concatenate([x, z.T if not rowvar and z.shape[0] != 1 else z], 0)
+    ddof = (0 if bias else 1) if ddof is None else ddof; n = x.shape[1]; w = None
+    for v, name in ((fweights, 'fweights'), (aweights, 'aweights')):
+        if v is None: continue
+        v = asarray(v)
+        if name == 'fweights' and v.dtype.kind not in 'iu' and not bool((v == around(v)).all()): raise TypeError('fweights must be integer')
+        if v.ndim > 1: raise RuntimeError(f'cannot handle multidimensional {name}')
+        if v.shape[0] != n: raise RuntimeError(f'incompatible numbers of samples and {name}')
+        if bool((v < 0).any()): raise ValueError(f'{name} cannot be negative')
+        v = v.astype('float64'); w = v if w is None else w * v
+    if w is None: total, mean_, fact = n, x.mean(axis=1, keepdims=True), n - ddof
+    else:
+        total = float(w.sum()); mean_ = (x * w).sum(axis=1, keepdims=True) / total
+        fact = total - ddof if aweights is None or ddof == 0 else total - ddof * float((w * asarray(aweights).astype('float64')).sum()) / total
+    if fact <= 0:
+        import warnings
+        warnings.warn('Degrees of freedom <= 0 for slice', RuntimeWarning, stacklevel=2); fact = 0.0
+    x = x - mean_; c = (x if w is None else x * w) @ x.T; c = c / fact if fact else c * nan
+    c = c.astype(dtype) if dtype is not None else c
+    return c.reshape(()) if c.size == 1 else c
 
 
 # ===================================================================== random
@@ -2019,6 +2125,11 @@ class _Linalg:
         def call(*args, **kw):
             import vectorphile as _vp
             if _b.any(_Z.is_complex(x) for x in args): return _Z.linalg(name, *args, **kw)
+            if name == 'svd':
+                uv, h = kw.pop('compute_uv', args[2] if len(args) > 2 else True), kw.pop('hermitian', args[3] if len(args) > 3 else False); args = args[:2]
+                if h and not uv: return sort(absolute(linalg.eigvalsh(args[0])))[..., ::-1]
+                if not uv: return linalg.svdvals(args[0])
+            if name in ('eig', 'eigvals'): return _Z.real_eig(asarray(args[0]), name == 'eig')
             conv = [_vp.tensor(x) if isinstance(x, (_NDArray, list)) and not isinstance(x, _T) else x for x in args]
             return back(fn(*conv, **kw))
         call.__name__ = name
@@ -2072,25 +2183,7 @@ def mintypecode(typechars, typeset='GDFgdf', default='d'):
     return _b.min(cs, key=order.index) if cs else default
 
 
-def format_float_positional(x, precision=None, unique=True, fractional=True, trim='k', sign=False, pad_left=None, pad_right=None):
-    s = repr(float(x)) if precision is None else f'{float(x):.{precision}f}'
-    if 'e' in s:
-        s = f'{float(x):.17f}'.rstrip('0')
-    if trim == '-' and s.endswith('.0'):
-        s = s[:-2]
-    elif trim in ('.', '-') and s.endswith('.'):
-        s = s[:-1]
-    return ('+' if sign and float(x) >= 0 else '') + s
-
-
-def format_float_scientific(x, precision=None, unique=True, trim='k', sign=False, pad_left=None, exp_digits=None):
-    s = f'{float(x):.{precision}e}' if precision is not None else f'{float(x):e}'
-    m, e = s.split('e')
-    if precision is None:
-        m = m.rstrip('0')
-        m = m + '0' if m.endswith('.') else m
-    ex = int(e)
-    return ('+' if sign and float(x) >= 0 else '') + f"{m}e{'+' if ex >= 0 else '-'}{abs(ex):0{exp_digits or 2}d}"
+from ._format import format_float_positional, format_float_scientific  # noqa: E402
 
 
 def fromfile(file, dtype='float64', count=-1, sep='', offset=0):
@@ -2129,6 +2222,12 @@ def genfromtxt(fname, dtype='float64', delimiter=None, skip_header=0, filling_va
 
 
 def __getattr__(name):
+    if name == 'ma':
+        import vectorphile.ma as ma
+        return ma
+    if name in ('polynomial', 'char', 'strings'):
+        import importlib
+        return importlib.import_module(f'{__name__}.{name}')
     if name == 'bool':                 # np.bool (kept out of the module globals so the builtin bool stays intact here)
         return bool_
     raise AttributeError(f"vectorphile.numpy has no attribute {name!r} yet (it covers the NumPy interface vectorphile's users need; "
@@ -2146,3 +2245,7 @@ _more.install_quantiles(globals()); _more.install_testing(type(testing)); flatit
 from vectorphile.numpy import _complex          # noqa: E402  (complex numbers in all of the above)
 _complex.install(globals())
 _ufunc.install(globals())
+
+import sys as _sys                               # noqa: E402
+for _n in ('linalg', 'fft', 'random', 'testing', 'lib', 'exceptions'): _sys.modules[f'{__name__}.{_n}'] = globals()[_n]     # `import vectorphile.numpy.linalg as la`
+del _n

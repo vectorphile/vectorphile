@@ -363,20 +363,14 @@ def _dtype_name(t):
 
 
 def _to_datetime_scalar(v):
+    from vectorphile.pandas._time import Timestamp, parse
     if isinstance(v, _dt.datetime):
         return v
     if isinstance(v, _dt.date):
         return _dt.datetime(v.year, v.month, v.day)
     if isinstance(v, (int, float)):
         return _dt.datetime(1970, 1, 1) + _dt.timedelta(seconds=v / 1e9)
-    s = str(v).strip().replace('Z', '+00:00')
-    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d', '%Y-%m-%dT%H:%M:%S', '%Y/%m/%d', '%m/%d/%Y', '%d/%m/%Y', '%Y-%m-%d %H:%M',
-                '%Y-%m-%dT%H:%M:%S.%f', '%Y-%m-%d %H:%M:%S.%f'):
-        try:
-            return _dt.datetime.strptime(s, fmt)
-        except ValueError:
-            pass
-    return _dt.datetime.fromisoformat(s)
+    return Timestamp._of(parse(str(v)))
 
 
 def _fmt_float(v):
@@ -389,6 +383,16 @@ def _fmt_float(v):
 
 
 # ===================================================================== Series
+
+def _windows():
+    from vectorphile.pandas import _window
+    return _window
+
+
+def _times():
+    from vectorphile.pandas import _time
+    return _time
+
 
 class Series:
     __array_priority__ = 1002
@@ -1108,6 +1112,13 @@ class Series:
         vals = self.tolist()
         return Series([vals[p] if p >= 0 else fill_value for p in pos], index=list(index), name=self.name)
 
+    def rolling(self, window, min_periods=None, center=False, win_type=None, on=None, closed=None, step=None): return _windows().Rolling(self, window, min_periods, center, closed)
+    def expanding(self, min_periods=1): return _windows().Expanding(self, min_periods)
+    def ewm(self, com=None, span=None, halflife=None, alpha=None, min_periods=0, adjust=True, ignore_na=False): return _windows().EWM(self, com, span, halflife, alpha, min_periods, adjust, ignore_na)
+    def interpolate(self, method='linear', limit=None, limit_direction=None, limit_area=None, **kw): return _windows().interpolate(self, method, limit, limit_direction, limit_area)
+    def resample(self, rule, closed=None, label=None, origin='start_day', offset=None, **kw): return _times().Resampler(self, rule, closed, label, None, origin, offset)
+    def asfreq(self, freq, fill_value=None): return _times().Resampler(self, freq, 'left', 'left', origin='start', whole=False).asfreq(fill_value)
+    def autocorr(self, lag=1): return self.corr(self.shift(lag))
     def explode(self):
         vals, idx = [], []
         for i, v in zip(self.index.tolist(), self.tolist()):
@@ -1458,6 +1469,23 @@ class _DtAccessor:
     quarter = property(lambda self: self._get(lambda d: (d.month - 1) // 3 + 1))
     date = property(lambda self: self._s._like([None if v is None else (v.date() if isinstance(v, _dt.datetime) else v) for v in self._s.tolist()], 'O'))
 
+    def _stamp(self, f, k=None): vals = [None if v is None else f(_times()._point(v)) for v in self._s.tolist()]; return self._s._like(vals, k) if k else self._s._like(*_infer_values(vals))
+    microsecond = property(lambda self: self._get(lambda d: getattr(d, 'microsecond', 0)))
+    day_of_week = dayofweek; day_of_year = dayofyear
+    days_in_month = daysinmonth = property(lambda self: self._stamp(lambda d: d.days_in_month))
+    is_month_start = property(lambda self: self._stamp(lambda d: d.is_month_start)); is_month_end = property(lambda self: self._stamp(lambda d: d.is_month_end))
+    is_quarter_start = property(lambda self: self._stamp(lambda d: d.is_quarter_start)); is_quarter_end = property(lambda self: self._stamp(lambda d: d.is_quarter_end))
+    is_year_start = property(lambda self: self._stamp(lambda d: d.is_year_start)); is_year_end = property(lambda self: self._stamp(lambda d: d.is_year_end)); is_leap_year = property(lambda self: self._stamp(lambda d: d.is_leap_year))
+    time = property(lambda self: self._s._like([None if v is None else v.time() for v in self._s.tolist()], 'O')); days = property(lambda self: self._get(lambda d: d.days))
+    def day_name(self): return self._stamp(lambda d: d.day_name(), 'O')
+    def month_name(self): return self._stamp(lambda d: d.month_name(), 'O')
+    def normalize(self): return self._stamp(lambda d: d.normalize(), 'M')
+    def floor(self, freq): return self._stamp(lambda d: d.floor(freq), 'M')
+    def ceil(self, freq): return self._stamp(lambda d: d.ceil(freq), 'M')
+    def round(self, freq): return self._stamp(lambda d: d.round(freq), 'M')
+    def isocalendar(self):
+        from vectorphile.pandas._frame import DataFrame
+        c = [v.isocalendar() for v in self._s.tolist()]; return DataFrame({n: [x[i] for x in c] for i, n in enumerate(('year', 'week', 'day'))}, index=self._s.index)
     def strftime(self, fmt): return self._s._like([None if v is None else v.strftime(fmt) for v in self._s.tolist()], 'O')
     def total_seconds(self): return self._get(lambda d: d.total_seconds())
 

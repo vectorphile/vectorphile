@@ -1050,6 +1050,7 @@ def vander(x, N=None, increasing=False):
     x = _a(x).reshape(-1)
     N = x.shape[0] if N is None else N
     pw = _np.arange(N) if increasing else _np.arange(N - 1, -1, -1)
+    if x.dtype.kind in 'iub': return _np.power(x.astype('int64')[:, None], pw[None, :])
     return _np.power(_f(x)[:, None], pw[None, :].astype('float64'))
 
 
@@ -1142,29 +1143,14 @@ def roots(p):
     n = len(c) - 1
     if n < 1:
         return _np.array([0.0] * nz) if nz else _np.array([])
-    # Durand–Kerner on the monic polynomial
-    a = [v / c[0] for v in c]
-    rts = [complex(0.4, 0.9) ** k for k in _b.range(n)]
-    for _ in _b.range(500):
-        done = True
-        new = []
-        for i, r in enumerate(rts):
-            num = 0j
-            for coef in a:
-                num = num * r + coef
-            den = 1 + 0j
-            for j, s in enumerate(rts):
-                if j != i:
-                    den *= (r - s)
-            nr = r - num / den if den != 0 else r + 1e-8
-            if abs(nr - r) > 1e-14 * _b.max(1.0, abs(nr)):
-                done = False
-            new.append(nr)
-        rts = new
-        if done:
-            break
-    rts += [0j] * nz
-    if _b.all(abs(r.imag) < 1e-10 * _b.max(1.0, abs(r)) for r in rts):
+    # eigenvalues of the companion matrix, with x scaled so that the coefficients are of like size
+    t = abs(c[-1] / c[0]) ** (1.0 / n)
+    t = 2.0 ** round(_math.log2(t)) if 0 < t < float('inf') else 1.0
+    a = [v / c[0] / t ** k for k, v in enumerate(c)]
+    m = _np.eye(n, k=-1)
+    m[0] = _np.array([-v for v in a[1:]])
+    rts = [complex(v) * t for v in _np.linalg.eigvals(m).tolist()] + [0j] * nz
+    if _b.all(r.imag == 0 for r in rts):
         return _np.array(sorted((r.real for r in rts), reverse=True))
     return _np.array(sorted(rts, key=lambda z: (-z.real, -z.imag)), dtype='complex128')
 
@@ -1366,27 +1352,19 @@ class printoptions:
     def __exit__(self, *a): _PRINT.clear(); _PRINT.update(self.old)
 
 
-def array2string(a, max_line_width=None, precision=None, suppress_small=None, separator=' ', **kw):
-    a = _a(a)
-    p = _PRINT['precision'] if precision is None else precision
-    def fmt(v):
-        if isinstance(v, float):
-            s = f'{v:.{p}f}'.rstrip('0')
-            return s + '0' if s.endswith('.') else s
-        return str(v)
-    def rec(x):
-        if isinstance(x, list):
-            return '[' + separator.join(rec(y) for y in x) + ']'
-        return fmt(x)
-    return rec(a.tolist()) if a.ndim else fmt(a.item())
+def array2string(a, max_line_width=None, precision=None, suppress_small=None, separator=' ', prefix='', *, formatter=None, threshold=None, edgeitems=None, sign=None, floatmode=None, suffix='', legacy=None):
+    from vectorphile.numpy import _print
+    own = {'linewidth': max_line_width, 'precision': precision, 'suppress': suppress_small, 'formatter': formatter, 'threshold': threshold, 'edgeitems': edgeitems, 'sign': sign, 'floatmode': floatmode}
+    return _print.text(_a(a), separator, prefix, suffix, **{**_PRINT, **{k: v for k, v in own.items() if v is not None}})
 
 
-def array_str(a, max_line_width=None, precision=None, suppress_small=None):
-    return array2string(a, max_line_width, precision, suppress_small)
+def array_str(a, max_line_width=None, precision=None, suppress_small=None): return array2string(a, max_line_width, precision, suppress_small)
 
 
 def array_repr(arr, max_line_width=None, precision=None, suppress_small=None):
-    return f'array({array2string(arr, max_line_width, precision, suppress_small, separator=", ")})'
+    arr = _a(arr); s = array2string(arr, max_line_width, precision, suppress_small, ', ', 'array(', suffix=')'); s += f', shape={tuple(arr.shape)}' if not arr.size and tuple(arr.shape) != (0,) or arr.size > _PRINT['threshold'] else ''
+    if arr.size and str(arr.dtype) in ('int64', 'float64', 'bool', 'complex128') or arr.dtype.kind in 'UO': return f'array({s})'
+    d = f'dtype={arr.dtype})'; room = max_line_width or _PRINT['linewidth']; return f'array({s},' + ('\n      ' if len('array(' + s) - ('array(' + s).rfind('\n') + len(d) + 1 > room else ' ') + d
 
 
 # ── np.fft ───────────────────────────────────────────────────────────────────

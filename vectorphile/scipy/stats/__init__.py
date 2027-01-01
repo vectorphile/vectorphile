@@ -11,6 +11,7 @@ from vectorphile.scipy.stats import _tests
 from vectorphile.scipy.stats._tests import *         # noqa: E402,F401,F403
 from vectorphile.scipy.stats import _compare
 from vectorphile.scipy.stats._compare import *       # noqa: E402,F401,F403
+from vectorphile.scipy.stats._multivariate import *  # noqa: E402,F401,F403
 
 
 def __getattr__(name):

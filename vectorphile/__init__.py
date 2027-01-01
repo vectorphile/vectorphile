@@ -236,7 +236,8 @@ _LAZY_MODULES = {
 
 # Lazy submodule attribute names that forward to a sub-attribute
 _LAZY_FROM = {
-    'stft': ('signal', 'stft'),
+    'stft': ('vectorphile.signal._torch', 'stft'), 'istft': ('vectorphile.signal._torch', 'istft'), 'hann_window': ('vectorphile.signal._torch', 'hann_window'), 'hamming_window': ('vectorphile.signal._torch', 'hamming_window'),
+    'blackman_window': ('vectorphile.signal._torch', 'blackman_window'), 'bartlett_window': ('vectorphile.signal._torch', 'bartlett_window'), 'kaiser_window': ('vectorphile.signal._torch', 'kaiser_window'),
     # module_name → (lazy_module_key, attr_name)
     'ModelCheckpoint': ('checkpoint', 'ModelCheckpoint'),
     'EarlyStopping': ('checkpoint', 'EarlyStopping'),

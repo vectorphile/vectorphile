@@ -10,7 +10,15 @@ from vectorphile._core.ndarray import NDArray as _N
 from vectorphile.scipy._base import _in, public as _public, scalar as _scalar
 
 
+_watch = False                                         # True while seterr asks for errors to be reported
+
+
 def _map(name, *args):
+    if not _watch: return _native(name, *args)
+    r = _native(name, *args); _more._report(name, [_in(a) for a in args], r); return r
+
+
+def _native(name, *args):
     args = [_in(a) for a in args]
     if all(type(a) in (int, float) for a in args):
         out = bytearray(8); _S.smap(name, 1, out, *(np.array([float(a)]).tobytes() for a in args)); return struct.unpack('d', out)[0]
@@ -33,7 +41,29 @@ _define('gamma gammaln gammasgn rgamma erfcx erfinv erfcinv ndtr log_ndtr ndtri 
 _define('gammainc gammaincc gammaincinv gammainccinv beta betaln jv yv iv ive kv kve expn xlogy xlog1py rel_entr kl_div huber stdtr stdtrit owens_t eval_legendre eval_chebyt eval_chebyu eval_hermite binom', 2, 'Element by element, as scipy.special')
 _define('betainc betaincc betaincinv betainccinv hyp1f1 eval_genlaguerre eval_gegenbauer lpmv', 3, 'Element by element, as scipy.special')
 _define('hyp2f1', 4, 'The hypergeometric function 2F1(a, b; c; z)')
-psi, loggamma, jn, erf_inv, lgamma = digamma, gammaln, jv, erfinv, gammaln
+psi, jn, erf_inv, lgamma = digamma, jv, erfinv, gammaln
+
+
+def loggamma(z, out=None):
+    """The logarithm of the gamma function, continued through the complex plane (cut along the negative real axis)"""
+    z = np.asarray(_in(z))
+    if z.dtype.kind != 'c': r = np.asarray(gammaln(z)); return _scalar(np.where(np.asarray(z) < 0, np.nan, r))
+    one = z.ndim == 0; w = z.astype('complex128').reshape(-1); x, y = w.real, w.imag; pole = (y == 0) & (x <= 0) & (x == np.floor(x)); mirror = (x < 0.1) & (np.abs(y) <= 7)
+    # left of 0.1 the value comes from 1 - z; what is left goes up until Stirling's series is exact
+    a = np.where(mirror, 1 - x, x); b = np.where(mirror, -y, y); sr, si = np.zeros(a.shape), np.zeros(a.shape); near = np.abs(b) <= 7
+    for _ in range(8):
+        up = near & (a < 8)
+        if not up.any(): break
+        sr = sr + np.where(up, 0.5 * np.log(np.where(up, a * a + b * b, 1.0)), 0.0); si = si + np.where(up, np.arctan2(b, a), 0.0); a = np.where(up, a + 1, a)
+    u = a + 1j * b; r = 1 / u; q = r * r; t = np.zeros(a.shape) + 0j
+    for c in (-2.955065359477124183e-2, 6.4102564102564102564e-3, -1.9175269175269175269e-3, 8.4175084175084175084e-4, -5.952380952380952381e-4, 7.9365079365079365079e-4, -2.7777777777777777778e-3, 8.3333333333333333333e-2): t = t * q + c
+    v = (u - 0.5) * np.log(u) - u + 0.91893853320467274178 + t * r - (sr + 1j * si)
+    if mirror.any():                                    # log(pi / sin(pi z)) - loggamma(1 - z), on the branch that joins up
+        m = np.where(mirror, x, 0.5); n = np.where(mirror, y, 0.0); k = np.round(m); f = math.pi * (m - k); g = np.where(k % 2 == 0, 1.0, -1.0)
+        s = g * np.sin(f) * np.cosh(math.pi * n) + 1j * (g * np.cos(f) * np.sinh(math.pi * n))
+        s = np.where(pole, 1.0, s); w2 = 1.1447298858494001741 + 1j * (np.copysign(2 * math.pi, n) * np.floor(0.5 * m + 0.25)) - np.log(s) - v; v = np.where(mirror, w2, v)
+    v = np.where(pole, complex('nan'), v).reshape(z.shape)
+    return complex(v.reshape(-1)[0]) if one else v
 
 
 def _complex_or(real_f, name):
@@ -53,6 +83,19 @@ def polygamma(n, x): return _map('polygamma', n, x)
 def eval_laguerre(n, x): return _map('eval_genlaguerre', n, 0.0, x)
 def eval_hermitenorm(n, x): return _map('eval_hermite', n, np.asarray(_in(x), 'float64') / math.sqrt(2)) * 2.0 ** (-0.5 * np.asarray(_in(n), 'float64'))
 def airy(x): return tuple(_map(f'airy{i}', x) for i in range(4))
+def _agm(m, m1):
+    """the arithmetic-geometric means of 1 and sqrt(m1): lists of a and c"""
+    a, b, c = [m * 0 + 1.0], np.sqrt(m1), [np.sqrt(m)]
+    for _ in range(9): p = a[-1]; a.append((p + b) / 2); c.append((p - b) / 2); b = np.sqrt(p * b)
+    return a, c
+def ellipkm1(p):
+    """The complete elliptic integral of the first kind around m = 1: K(1 - p), exact for tiny p"""
+    p = np.asarray(_in(p), 'float64'); z = p == 0; q = np.where(z, 1.0, p); a, _ = _agm(p * 0, q); return _scalar(np.where(z, np.inf, np.where(q < 1e-16, math.log(4) - 0.5 * np.log(q), math.pi / 2 / a[-1])))
+def ellipj(u, m):
+    """Jacobi's elliptic functions sn, cn, dn and the amplitude"""
+    u, m = np.broadcast_arrays(np.asarray(_in(u), 'float64'), np.asarray(_in(m), 'float64')); bad = (m < 0) | (m > 1) | np.isnan(m); one = m > 1 - 1e-15; q = np.where(bad | one, 0.0, m); a, c = _agm(q, 1 - q); f = 2.0 ** 9 * a[-1] * u
+    for i in range(9, 0, -1): f = (np.arcsin(np.clip(c[i] / a[i] * np.sin(f), -1.0, 1.0)) + f) / 2
+    s, k = np.sin(f), np.cos(f); h = 1 / np.cosh(np.clip(u, -700.0, 700.0)); r = (np.where(one, np.tanh(u), s), np.where(one, h, k), np.where(one, h, np.sqrt((1 - q) + q * k * k)), np.where(one, 2 * np.arctan(np.tanh(u / 2)), f)); return tuple(_scalar(np.where(bad, np.nan, v)) for v in r)
 def multigammaln(a, d): return d * (d - 1) / 4 * math.log(math.pi) + sum(gammaln(a - 0.5 * j) for j in range(d))
 def poch(z, m): return _scalar(np.asarray(np.exp(np.asarray(gammaln(np.asarray(_in(z), 'float64') + m)) - np.asarray(gammaln(z)))) * np.asarray(gammasgn(np.asarray(_in(z), 'float64') + m)) * np.asarray(gammasgn(z)))
 def pseudo_huber(delta, r): d, r = np.asarray(_in(delta), 'float64'), np.asarray(_in(r), 'float64'); return _scalar(d * d * (np.sqrt(1 + (r / d) ** 2) - 1))
@@ -146,4 +189,9 @@ def roots_chebyt(n, mu=False): x = np.cos(math.pi * (2 * np.arange(n)[::-1] + 1)
 p_roots, h_roots, l_roots = roots_legendre, roots_hermite, roots_laguerre
 
 
-__all__ = _public(globals()) + ['psi', 'loggamma', 'jn', 'p_roots', 'h_roots', 'l_roots']
+_own = _public(globals()) + ['psi', 'loggamma', 'jn', 'p_roots', 'h_roots', 'l_roots']
+from vectorphile.scipy import _special_more as _more  # noqa: E402  (it is built on the names above)
+from vectorphile.scipy._base import tensors as _tensors  # noqa: E402
+
+for _n in _more.__all__: globals()[_n] = _tensors(getattr(_more, _n)) if type(getattr(_more, _n)).__name__ == 'function' else getattr(_more, _n)
+__all__ = [*dict.fromkeys(_own + _more.__all__)]

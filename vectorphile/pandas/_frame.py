@@ -6,7 +6,7 @@ import math
 
 import vectorphile.numpy as vnp
 from vectorphile._core.ndarray import NDArray
-from vectorphile.pandas._core import (Index, RangeIndex, Series, _NAN, _duplicated, _ensure_index, _infer_values, _isna_scalar, _duplicated_series,
+from vectorphile.pandas._core import (_times, _windows, Index, RangeIndex, Series, _NAN, _duplicated, _ensure_index, _infer_values, _isna_scalar, _duplicated_series,
                                       _positions, _posarr, _dtype_name)
 
 
@@ -30,8 +30,8 @@ class DataFrame:
                     s = v.copy()
                     if index is not None and not isinstance(index, RangeIndex) and not s.index.equals(_ensure_index(index, len(s))):
                         s = s.reindex(list(index))
-                elif isinstance(v, (list, tuple, NDArray, vnp.ObjectArray, range)) or hasattr(v, '__array_interface__') or type(v).__module__ == 'numpy':
-                    s = Series(v if not isinstance(v, range) else list(v), dtype=dtype)
+                elif isinstance(v, (list, tuple, NDArray, vnp.ObjectArray, range, Index)) or hasattr(v, '__array_interface__') or type(v).__module__ == 'numpy':
+                    s = Series(list(v) if isinstance(v, range) else v.tolist() if isinstance(v, Index) else v, dtype=dtype)
                 else:   # a scalar: broadcast
                     s = None
                 cols[k] = s if s is not None else v
@@ -301,6 +301,13 @@ class DataFrame:
     def tail(self, n=5): return self._rows(list(range(_b.max(0, len(self) - n), len(self))))
 
     # -- reshaping
+    def rolling(self, window, min_periods=None, center=False, win_type=None, on=None, closed=None, step=None): return _windows().Rolling(self, window, min_periods, center, closed, on)
+    def expanding(self, min_periods=1): return _windows().Expanding(self, min_periods)
+    def ewm(self, com=None, span=None, halflife=None, alpha=None, min_periods=0, adjust=True, ignore_na=False): return _windows().EWM(self, com, span, halflife, alpha, min_periods, adjust, ignore_na)
+    def interpolate(self, method='linear', limit=None, limit_direction=None, limit_area=None, **kw):
+        return DataFrame({c: self[c].interpolate(method, limit, limit_direction, limit_area) if self[c].dtype.kind in 'fiub' else self[c] for c in self.columns}, index=self.index)
+    def resample(self, rule, closed=None, label=None, on=None, origin='start_day', offset=None, **kw): return _times().Resampler(self, rule, closed, label, on, origin, offset)
+    def asfreq(self, freq, fill_value=None): return _times().Resampler(self, freq, 'left', 'left', origin='start', whole=False).asfreq(fill_value)
     def drop(self, labels=None, axis=0, index=None, columns=None, inplace=False, errors='raise'):
         if labels is not None:
             if axis in (1, 'columns'):

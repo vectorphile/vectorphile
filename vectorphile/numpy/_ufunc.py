@@ -15,6 +15,7 @@ _PAIRS = ('frexp', 'modf', 'divmod')
 _IDENTITY = {'add': 0, 'multiply': 1, 'logical_and': True, 'logical_or': False, 'logical_xor': False, 'bitwise_and': -1, 'bitwise_or': 0, 'bitwise_xor': 0, 'hypot': 0, 'gcd': 0,
              'logaddexp': -float('inf'), 'logaddexp2': -float('inf')}
 _CHAIN = {'add', 'multiply', 'maximum', 'minimum', 'fmax', 'fmin', 'logical_and', 'logical_or', 'logical_xor', 'bitwise_and', 'bitwise_or', 'bitwise_xor', 'gcd', 'lcm', 'hypot', 'logaddexp', 'logaddexp2'}   # (a.b).c = a.(b.c)
+_RUNS = {'add': 0, 'multiply': 1, 'maximum': 2, 'minimum': 3}
 _ORDER = ('equal', 'not_equal', 'less', 'less_equal', 'greater', 'greater_equal')
 _BOOL = ('logical_and', 'logical_or', 'logical_xor')
 
@@ -38,6 +39,10 @@ class ufunc:
         if len(a) > self.nin:                                   # np.add(a, b, out)
             if out is not None or len(a) > self.nargs: raise TypeError(f'{self.__name__}() takes from {self.nin} to {self.nargs} positional arguments but {len(a)} were given')
             a, out = a[:self.nin], a[self.nin:]
+        if _b.any(type(v) in _np._complex._masked[0] for v in a):
+            r = _np._complex.masked_call(self.__name__, a, k)
+            if out is None and where is True and dtype is None: return r
+            raise NotImplementedError(f'{self.__name__} of masked arrays takes no out, where or dtype')
         if dtype is not None: a = tuple(_np.asarray(v).astype(dtype) for v in a)
         r = self._f(*a, **k)
         if out is None and where is True: return r
@@ -108,10 +113,15 @@ class ufunc:
         return r if out is None else _store(out[0] if type(out) is tuple else out, r, True)
 
     def reduceat(self, array, indices, axis=0, dtype=None, out=None):
-        self._two('reduceat'); a = self._values(array, dtype); x = _np.moveaxis(a, axis, 0); ix = [int(v) for v in _np.asarray(indices).tolist()]; n = x.shape[0]
+        self._two('reduceat'); a = self._values(array, dtype); x = _np.moveaxis(a, axis, 0); op = _RUNS.get(self.__name__)
+        if op is not None and x.size and x.dtype.kind in 'fiub' and (x.dtype != 'uint64' or op < 2) and isinstance(x, _np._NDArray):
+            real = x.dtype.kind == 'f'; b = _np._S.reduceat(x.astype('float64' if real else 'int64').contiguous()._get_buf(), _np.asarray(indices).reshape(-1).astype('int64').contiguous()._get_buf(), x.size // x.shape[0], op, real)
+            r = _np.moveaxis(_np.frombuffer(b, dtype='float64' if real else 'int64').reshape((-1, *x.shape[1:])).astype(x.dtype), 0, axis); return r if out is None else _store(out[0] if type(out) is tuple else out, r, True)
+        ix = [int(v) for v in _np.asarray(indices).tolist()]; n = x.shape[0]
+        if not ix: r = _np.moveaxis(x[:0], 0, axis); return r if out is None else _store(out[0] if type(out) is tuple else out, r, True)
         for i in ix:
             if not 0 <= i < n: raise IndexError(f'index {i} out-of-bounds in {self.__name__}.reduceat [0, {n})')
-        r = _np.stack([_np.asarray(self._reduce(x[i:j], (0,), None)) if j > i else x[i] for i, j in zip(ix, [*ix[1:], n])], axis=0); r = _np.moveaxis(r, 0, axis)
+        r = _np.stack([_np.asarray(self._reduce(x[i:j], (0,), None)) if j > i else x[i] for i, j in zip(ix, [*ix[1:], n])], axis=0); r = _np.moveaxis(r if self.__name__ in _BOOL else r.astype(x.dtype), 0, axis)
         return r if out is None else _store(out[0] if type(out) is tuple else out, r, True)
 
     def outer(self, A, B, **k):

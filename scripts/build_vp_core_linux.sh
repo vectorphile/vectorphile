@@ -106,6 +106,8 @@ cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_kern.c" -o "${OU
 echo "vp_kern exit code: $?"
 cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_spa.c" -o "${OUTDIR}/_vp_spa${EXT_SUFFIX}" -lm
 echo "vp_spa exit code: $?"
+cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_spm.c" -o "${OUTDIR}/_vp_spm${EXT_SUFFIX}" -lm
+echo "vp_spm exit code: $?"
 cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_sci.c" -o "${OUTDIR}/_vp_sci${EXT_SUFFIX}" -lm
 echo "vp_sci exit code: $?"
 cc -O3 -fPIC -shared ${OMP_FLAGS} -I"$PYINC" "${OUTDIR}/csrc/vp_lin.c" -o "${OUTDIR}/_vp_lin${EXT_SUFFIX}" -lm

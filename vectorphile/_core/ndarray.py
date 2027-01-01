@@ -23,6 +23,42 @@ _F32, _F64, _I64, _BOOL = _DType('float32'), _DType('float64'), _DType('int64'),
 _CODES = {name: code for code, name in _KERNEL_CODES.items()}
 
 
+class Flags:
+    """How an array lies in memory, asked as in NumPy: a.flags.c_contiguous or a.flags['C_CONTIGUOUS']."""
+    __slots__ = ('c_contiguous', 'f_contiguous', 'owndata', 'writeable', 'aligned', 'writebackifcopy')
+    _SHORT = {'C': 'c_contiguous', 'F': 'f_contiguous', 'O': 'owndata', 'W': 'writeable', 'A': 'aligned', 'X': 'writebackifcopy',
+              'CONTIGUOUS': 'c_contiguous', 'FORTRAN': 'f_contiguous'}
+
+    def __init__(self, shape, strides, own=True):
+        def packed(axes):
+            step = 1
+            for i in axes:
+                if shape[i] != 1 and strides[i] != step:
+                    return False
+                step *= shape[i]
+            return True
+        empty, n = 0 in shape, len(shape)
+        self.c_contiguous = empty or packed(range(n - 1, -1, -1))
+        self.f_contiguous = empty or packed(range(n))
+        self.owndata, self.writeable, self.aligned, self.writebackifcopy = own, True, True, False
+
+    @property
+    def contiguous(self): return self.c_contiguous
+    @property
+    def forc(self): return self.c_contiguous or self.f_contiguous
+    @property
+    def fnc(self): return self.f_contiguous and not self.c_contiguous
+
+    def __getitem__(self, key):
+        name = self._SHORT.get(key, str(key).lower())
+        if name not in self.__slots__ and name not in ('fnc', 'forc'):
+            raise KeyError('Unknown flag')
+        return getattr(self, name)
+
+    def __repr__(self):
+        return '\n'.join(f'  {k.upper()} : {getattr(self, k)}' for k in self.__slots__)
+
+
 class NDArray(_C.ArrayBase):
     """An n-dimensional array. NDArray(buffer, shape, strides=None, dtype='float32', offset=0) wraps an array.array."""
     __slots__ = ()
@@ -33,7 +69,11 @@ class NDArray(_C.ArrayBase):
     def itemsize_of(dtype) -> int:
         return _resolve_dtype(dtype).itemsize
 
+    @property
+    def flags(self): return Flags(self.shape, self.strides)
+
     # ── as a complex number ──
+    def __complex__(self): return complex(self.item())
     @property
     def real(self): return self
     @real.setter

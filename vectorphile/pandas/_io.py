@@ -413,15 +413,15 @@ def to_parquet(df, path, compression='zstd', index=None):
 
 def to_datetime(arg, errors='raise', format=None, unit=None, utc=False, **kw):
     from vectorphile.pandas._core import _to_datetime_scalar
+    from vectorphile.pandas._time import Timestamp
 
     def one(v):
         if _isna_scalar(v):
             return None
         try:
             if unit is not None and isinstance(v, (int, float)):
-                scale = {'s': 1, 'ms': 1e3, 'us': 1e6, 'ns': 1e9, 'D': 1 / 86400}[unit]
-                return _dt.datetime(1970, 1, 1) + _dt.timedelta(seconds=v / scale)
-            return _dt.datetime.strptime(str(v), format) if format else _to_datetime_scalar(v)
+                return Timestamp(v, unit=unit)
+            return Timestamp._of(_dt.datetime.strptime(str(v), format)) if format and format not in ('mixed', 'ISO8601') else _to_datetime_scalar(v)
         except (ValueError, TypeError):
             if errors == 'coerce':
                 return None

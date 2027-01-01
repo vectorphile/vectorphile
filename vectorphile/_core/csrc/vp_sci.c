@@ -12,6 +12,9 @@
 #include <string.h>
 #include <stdint.h>
 typedef Py_ssize_t S;
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #define EPS DBL_EPSILON
 #define TINY 1e-300
 
@@ -380,7 +383,9 @@ static double poispmf(double k, double l) { return k < 0 || k != floor(k) ? 0 : 
 static double binompmf(double k, double n, double p) { if (k < 0 || k > n || k != floor(k)) return 0; if (p == 0) return k == 0; if (p == 1) return k == n; if (k == 0) return exp(n * log1p(-p)); if (k == n) return exp(n * log(p)); return exp(stirlerr(n) - stirlerr(k) - stirlerr(n - k) - bd0(k, n * p) - bd0(n - k, n * (1 - p))) * sqrt(n / (2 * M_PI * k * (n - k))); }
 static double gampdf(double x, double a) { return x < 0 ? 0 : x == 0 ? (a < 1 ? INFINITY : a == 1) : pois(a, x) * a / x; }
 static double betapdf(double x, double a, double b) { return x < 0 || x > 1 ? 0 : x == 0 ? (a < 1 ? INFINITY : a == 1 ? b : 0) : x == 1 ? (b < 1 ? INFINITY : b == 1 ? a : 0) : betafac(a, b, x, 1 - x) / (x * (1 - x)); }
+#include "vp_special.h"
 static const struct { const char *name; int n; void *f; } FN[] = {
+    MORE_FN
     {"gamma", 1, gammaf}, {"gammaln", 1, gammaln}, {"gammasgn", 1, gammasgn}, {"rgamma", 1, rgamma}, {"digamma", 1, digamma}, {"zeta1", 1, zeta1}, {"erf", 1, erf_d}, {"erfc", 1, erfc_d}, {"erfcx", 1, erfcxf}, {"erfinv", 1, erfinv}, {"erfcinv", 1, erfcinv}, {"ndtr", 1, ndtr}, {"log_ndtr", 1, log_ndtr},
     {"ndtri", 1, ndtri}, {"ndtri_exp", 1, ndtri_exp}, {"j0", 1, j0f}, {"j1", 1, j1f}, {"y0", 1, y0f}, {"y1", 1, y1f}, {"i0", 1, i0f}, {"i1", 1, i1f}, {"i0e", 1, i0e}, {"i1e", 1, i1e}, {"k0", 1, k0f}, {"k1", 1, k1f}, {"airy0", 1, ai}, {"airy1", 1, aip}, {"airy2", 1, bi}, {"airy3", 1, bip},
     {"ellipk", 1, ellipk}, {"ellipe", 1, ellipe}, {"exp1", 1, exp1}, {"expi", 1, expi}, {"entr", 1, entr}, {"expit", 1, expit}, {"logit", 1, logit}, {"dawsn", 1, dawsn}, {"exprel", 1, exprel}, {"log1p", 1, log1p_d}, {"expm1", 1, expm1_d}, {"cbrt", 1, cbrt_d}, {"kolmogorov", 1, kolmogorov},
@@ -628,14 +633,50 @@ static PyObject *py_lfilter(PyObject *self, PyObject *args) {   /* lfilter(nb, b
     Py_END_ALLOW_THREADS
     for (int i = 0; i < 5; i++) PyBuffer_Release(&v[i]); Py_RETURN_NONE;
 }
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+/* q[i] += sum of c[k] v[k][i], four rows at a time */
+static void addrows(double *q, const double *const *v, const double *c, int k, S n) {
+    S i = 0;
+#if defined(__AVX2__)
+    if (k == 4) { const __m256d a = _mm256_set1_pd(c[0]), b = _mm256_set1_pd(c[1]), d = _mm256_set1_pd(c[2]), e = _mm256_set1_pd(c[3]);
+        for (; i + 4 <= n; i += 4) { __m256d y = _mm256_loadu_pd(q + i); y = _mm256_fmadd_pd(a, _mm256_loadu_pd(v[0] + i), y); y = _mm256_fmadd_pd(b, _mm256_loadu_pd(v[1] + i), y); y = _mm256_fmadd_pd(d, _mm256_loadu_pd(v[2] + i), y); y = _mm256_fmadd_pd(e, _mm256_loadu_pd(v[3] + i), y); _mm256_storeu_pd(q + i, y); } }
+    else if (k == 3) { const __m256d a = _mm256_set1_pd(c[0]), b = _mm256_set1_pd(c[1]), d = _mm256_set1_pd(c[2]);
+        for (; i + 4 <= n; i += 4) { __m256d y = _mm256_loadu_pd(q + i); y = _mm256_fmadd_pd(a, _mm256_loadu_pd(v[0] + i), y); y = _mm256_fmadd_pd(b, _mm256_loadu_pd(v[1] + i), y); y = _mm256_fmadd_pd(d, _mm256_loadu_pd(v[2] + i), y); _mm256_storeu_pd(q + i, y); } }
+    else if (k == 2) { const __m256d a = _mm256_set1_pd(c[0]), b = _mm256_set1_pd(c[1]);
+        for (; i + 4 <= n; i += 4) { __m256d y = _mm256_loadu_pd(q + i); y = _mm256_fmadd_pd(a, _mm256_loadu_pd(v[0] + i), y); y = _mm256_fmadd_pd(b, _mm256_loadu_pd(v[1] + i), y); _mm256_storeu_pd(q + i, y); } }
+    else if (k == 1) { const __m256d a = _mm256_set1_pd(c[0]); for (; i + 4 <= n; i += 4) _mm256_storeu_pd(q + i, _mm256_fmadd_pd(a, _mm256_loadu_pd(v[0] + i), _mm256_loadu_pd(q + i))); }
+#endif
+    for (; i < n; i++) { double y = q[i]; for (int j = 0; j < k; j++) y += c[j] * v[j][i]; q[i] = y; }
+}
+/* the larger (top) or smaller of out and v + c */
+static void extreme(double *out, const double *v, double c, S n, int top) {
+    S j = 0;
+#if defined(__AVX2__)
+    const __m256d a = _mm256_set1_pd(c);
+    if (top) for (; j + 4 <= n; j += 4) _mm256_storeu_pd(out + j, _mm256_max_pd(_mm256_add_pd(_mm256_loadu_pd(v + j), a), _mm256_loadu_pd(out + j)));
+    else for (; j + 4 <= n; j += 4) _mm256_storeu_pd(out + j, _mm256_min_pd(_mm256_add_pd(_mm256_loadu_pd(v + j), a), _mm256_loadu_pd(out + j)));
+#endif
+    for (; j < n; j++) { double e = v[j] + c; if (top ? e > out[j] : e < out[j]) out[j] = e; }
+}
+/* Threads for this much work. Few for little work, and rows are handed out in small pieces: on a busy computer a fixed share waits for its slowest thread. */
+static int team(double work) {
+#ifdef _OPENMP
+    int t = omp_get_max_threads(), w = (int)(work / 200000) + 1; return w < t ? w : t;
+#else
+    return 1;
+#endif
+}
 static PyObject *py_corr1d(PyObject *self, PyObject *args) {   /* corr1d(rows, n, m, x, w, y): y[r, i] = sum_k w[k] x[r, i + k], x has n + m - 1 columns */
     S rows, n, m; PyObject *ox, *ow, *oy; Py_buffer x, w, y; if (!PyArg_ParseTuple(args, "nnnOOO", &rows, &n, &m, &ox, &ow, &oy)) return NULL;
     if (getbuf(ox, &x, rows * (n + m - 1) * 8, 0, "x") < 0) return NULL; if (getbuf(ow, &w, m * 8, 0, "w") < 0) { PyBuffer_Release(&x); return NULL; } if (getbuf(oy, &y, rows * n * 8, 1, "y") < 0) { PyBuffer_Release(&x); PyBuffer_Release(&w); return NULL; }
     const double *X = x.buf, *W = w.buf; double *Y = y.buf;
     Py_BEGIN_ALLOW_THREADS
-    S r;
-#pragma omp parallel for if (rows * n * m > 100000)
-    for (r = 0; r < rows; r++) { const double *p = X + r * (n + m - 1); double *q = Y + r * n; memset(q, 0, n * 8); for (S k = 0; k < m; k++) { double c = W[k]; if (c != 0) for (S i = 0; i < n; i++) q[i] += c * p[i + k]; } }
+    S r; const int T = team((double)rows * n * m); const S bit = rows / (8 * T) + 1;
+#pragma omp parallel for schedule(dynamic, bit) num_threads(T) if (T > 1)
+    for (r = 0; r < rows; r++) { const double *p = X + r * (n + m - 1), *v[4]; double *q = Y + r * n, c[4]; memset(q, 0, n * 8);
+        for (S b = 0; b < n; b += 1024) { S len = n - b < 1024 ? n - b : 1024; int u = 0; for (S k = 0; k < m; k++) { if (W[k] != 0) { c[u] = W[k]; v[u++] = p + b + k; } if (u == 4 || (u && k == m - 1)) { addrows(q + b, v, c, u, len); u = 0; } } } }
     Py_END_ALLOW_THREADS
     PyBuffer_Release(&x); PyBuffer_Release(&w); PyBuffer_Release(&y); Py_RETURN_NONE;
 }
@@ -651,14 +692,15 @@ static PyObject *py_neighbours(PyObject *self, PyObject *args) {
     if (getbuf(ox, &x, pn * 8, 0, "x") < 0) goto d; if (getbuf(oy, &y, n * 8, 1, "y") < 0) { PyBuffer_Release(&x); goto d; }
     S last = nd ? (S)sh[nd - 1] : 1, lines = last ? n / last : 0; const double *X = x.buf, *W = ow == Py_None ? NULL : w.buf; double *Y = y.buf; int bad = 0;
     Py_BEGIN_ALLOW_THREADS
-#pragma omp parallel if (n * m > 50000)
+    const int T = team((double)n * m * (rank < 0 || rank == 0 || rank == m - 1 ? 1 : 20)); const S bit = lines / (8 * T) + 1;
+#pragma omp parallel num_threads(T) if (T > 1)
     { double *t = rank >= 0 ? malloc(m * 8) : NULL; if (rank >= 0 && !t) bad = 1; else {
         S l;
-#pragma omp for schedule(static)
+#pragma omp for schedule(dynamic, bit)
         for (l = 0; l < lines; l++) { S at = start, q = l, st = nd ? (S)ps[nd - 1] : 1; for (int i = nd - 2; i >= 0; i--) { at += (q % (S)sh[i]) * st; q /= (S)sh[i]; st *= (S)ps[i]; }
             double *out = Y + l * last; const double *in = X + at;
-            if (rank < 0) { memset(out, 0, last * 8); for (S k = 0; k < m; k++) { double c = W ? W[k] : 1; const double *v = in + of[k]; if (c != 0) for (S j = 0; j < last; j++) out[j] += c * v[j]; } }
-            else if (rank == 0 || rank == m - 1) { for (S j = 0; j < last; j++) out[j] = rank && m > 1 ? -INFINITY : INFINITY; for (S k = 0; k < m; k++) { double c = W ? W[k] : 0; const double *v = in + of[k]; if (rank && m > 1) for (S j = 0; j < last; j++) { double e = v[j] + c; if (e > out[j]) out[j] = e; } else for (S j = 0; j < last; j++) { double e = v[j] + c; if (e < out[j]) out[j] = e; } } }
+            if (rank < 0) { memset(out, 0, last * 8); const double *v[4]; double c[4]; int u = 0; for (S k = 0; k < m; k++) { if (!W || W[k] != 0) { c[u] = W ? W[k] : 1; v[u++] = in + of[k]; } if (u == 4 || (u && k == m - 1)) { addrows(out, v, c, u, last); u = 0; } } }
+            else if (rank == 0 || rank == m - 1) { for (S j = 0; j < last; j++) out[j] = rank && m > 1 ? -INFINITY : INFINITY; for (S k = 0; k < m; k++) extreme(out, in + of[k], W ? W[k] : 0, last, rank && m > 1); }
             else for (S j = 0; j < last; j++) { for (S k = 0; k < m; k++) t[k] = in[j + of[k]] + (W ? W[k] : 0); out[j] = kth(t, m, rank); } } }
         free(t); }
     Py_END_ALLOW_THREADS
@@ -753,7 +795,460 @@ static PyObject *py_spline_eval(PyObject *self, PyObject *args) {   /* spline_ev
     PyBuffer_Release(&s); PyBuffer_Release(&c); PyBuffer_Release(&x); PyBuffer_Release(&y); Py_RETURN_NONE;
 }
 
-static PyMethodDef methods[] = {{"smap", py_smap, METH_VARARGS, "A special function, element by element."}, {"schur", py_schur, METH_VARARGS, "Schur form."}, {"ztri", py_ztri, METH_VARARGS, "Triangular complex matrices: Sylvester equations, square roots, QZ."}, {"zlu", py_zlu, METH_VARARGS, "Complex LU: solves and returns the determinant."},
+/* ================================================================ signals */
+static PyObject *py_firdn(PyObject *self, PyObject *args) {   /* firdn(rows, n, x, m, w, count, y, start, step): y[r][k] = w . x[r][start[k % up] + (k / up) step ...]; w holds up filters of m, start up offsets */
+    S rows, n, m, count, step; int up; PyObject *o[4]; Py_buffer v[4]; if (!PyArg_ParseTuple(args, "nnOnOnOOni", &rows, &n, &o[0], &m, &o[1], &count, &o[2], &o[3], &step, &up)) return NULL;
+    if (rows < 0 || n < 0 || m < 1 || count < 0 || up < 1 || step < 0) { PyErr_SetString(PyExc_ValueError, "firdn: wrong sizes"); return NULL; }
+    S need[4] = {rows * n * 8, up * m * 8, rows * count * 8, (S)up * 8}; for (int i = 0; i < 4; i++) if (getbuf(o[i], &v[i], need[i], i == 2, "firdn") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const long long *st = v[3].buf; int bad = 0;
+    for (int p = 0; p < up && p < count; p++) { S last = (count - 1 - p) / up; if (st[p] < 0 || st[p] + last * step + m > n) bad = 1; }
+    if (!bad) { Py_BEGIN_ALLOW_THREADS
+        S r;
+#pragma omp parallel for if (rows > 1 && rows * count * m > 200000)
+        for (r = 0; r < rows; r++) { const double *x = (double *)v[0].buf + r * n; double *y = (double *)v[2].buf + r * count;
+            for (S k = 0; k < count; k++) { const S p = k % up; const double *w = (double *)v[1].buf + p * m, *q = x + st[p] + (k / up) * step; double t = 0; S j = 0;
+#if defined(__AVX2__)
+                __m256d a = _mm256_setzero_pd(), b = a; for (; j + 8 <= m; j += 8) { a = _mm256_fmadd_pd(_mm256_loadu_pd(w + j), _mm256_loadu_pd(q + j), a); b = _mm256_fmadd_pd(_mm256_loadu_pd(w + j + 4), _mm256_loadu_pd(q + j + 4), b); }
+                double u[4]; _mm256_storeu_pd(u, _mm256_add_pd(a, b)); t = u[0] + u[1] + u[2] + u[3];
+#endif
+                for (; j < m; j++) t += w[j] * q[j];
+                y[k] = t; } }
+        Py_END_ALLOW_THREADS }
+    for (int i = 0; i < 4; i++) PyBuffer_Release(&v[i]);
+    if (bad) { PyErr_SetString(PyExc_ValueError, "firdn: reads outside the signal"); return NULL; } Py_RETURN_NONE;
+}
+static PyObject *py_prominence(PyObject *self, PyObject *args) {   /* prominence(n, x, k, peaks, wlen, prom, left, right) */
+    S n, k, wlen; PyObject *o[5]; Py_buffer v[5]; if (!PyArg_ParseTuple(args, "nOnOnOOO", &n, &o[0], &k, &o[1], &wlen, &o[2], &o[3], &o[4])) return NULL;
+    S need[5] = {n * 8, k * 8, k * 8, k * 8, k * 8}; for (int i = 0; i < 5; i++) if (getbuf(o[i], &v[i], need[i], i > 1, "prominence") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const double *x = v[0].buf; const long long *p = v[1].buf; double *pr = v[2].buf; long long *l = v[3].buf, *r = v[4].buf; S bad = -1;
+    for (S i = 0; i < k; i++) if (p[i] < 0 || p[i] >= n) bad = i;
+    if (bad < 0) { Py_BEGIN_ALLOW_THREADS
+        for (S q = 0; q < k; q++) { const S c = (S)p[q]; S lo = 0, hi = n - 1, i; if (wlen >= 2) { lo = c - wlen / 2 > 0 ? c - wlen / 2 : 0; hi = c + wlen / 2 < n - 1 ? c + wlen / 2 : n - 1; }
+            double a = x[c], b = a; l[q] = r[q] = c; for (i = c; i >= lo && x[i] <= x[c]; i--) if (x[i] < a) { a = x[i]; l[q] = i; } for (i = c; i <= hi && x[i] <= x[c]; i++) if (x[i] < b) { b = x[i]; r[q] = i; }
+            pr[q] = x[c] - (a > b ? a : b); }
+        Py_END_ALLOW_THREADS }
+    for (int i = 0; i < 5; i++) PyBuffer_Release(&v[i]);
+    if (bad >= 0) { PyErr_SetString(PyExc_ValueError, "peaks are not valid indices of x"); return NULL; } Py_RETURN_NONE;
+}
+static PyObject *py_peakwidth(PyObject *self, PyObject *args) {   /* peakwidth(n, x, k, peaks, height, left, right): left and right come in as bases (doubles) and leave as crossings */
+    S n, k; PyObject *o[5]; Py_buffer v[5]; if (!PyArg_ParseTuple(args, "nOnOOOO", &n, &o[0], &k, &o[1], &o[2], &o[3], &o[4])) return NULL;
+    S need[5] = {n * 8, k * 8, k * 8, k * 8, k * 8}; for (int i = 0; i < 5; i++) if (getbuf(o[i], &v[i], need[i], i > 2, "peakwidth") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const double *x = v[0].buf, *h = v[2].buf; const long long *p = v[1].buf; double *l = v[3].buf, *r = v[4].buf; int bad = 0;
+    for (S q = 0; q < k && !bad; q++) { if (!(l[q] >= 0 && l[q] <= p[q] && p[q] <= r[q] && r[q] < n)) { bad = 1; break; }
+        S i = (S)p[q], a = (S)l[q], b = (S)r[q]; while (a < i && h[q] < x[i]) i--; l[q] = (double)i; if (x[i] < h[q]) l[q] += (h[q] - x[i]) / (x[i + 1] - x[i]);
+        i = (S)p[q]; while (i < b && h[q] < x[i]) i++; r[q] = (double)i; if (x[i] < h[q]) r[q] -= (h[q] - x[i]) / (x[i - 1] - x[i]); }
+    for (int i = 0; i < 5; i++) PyBuffer_Release(&v[i]);
+    if (bad) { PyErr_SetString(PyExc_ValueError, "prominence data is invalid for a peak"); return NULL; } Py_RETURN_NONE;
+}
+
+static PyObject *py_sosfilt(PyObject *self, PyObject *args) {   /* sosfilt(sections, sos, rows, n, x, y, z): z holds rows x sections x 2 */
+    int m; S rows, n; PyObject *o[4]; Py_buffer v[4]; if (!PyArg_ParseTuple(args, "iOnnOOO", &m, &o[0], &rows, &n, &o[1], &o[2], &o[3])) return NULL;
+    S need[4] = {(S)m * 48, rows * n * 8, rows * n * 8, rows * m * 16}; for (int i = 0; i < 4; i++) if (getbuf(o[i], &v[i], need[i], i > 1, "sosfilt") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const double *c = v[0].buf; Py_BEGIN_ALLOW_THREADS
+    S r;
+#pragma omp parallel for if (rows > 1 && rows * n * m > 20000)
+    for (r = 0; r < rows; r++) { const double *x = (double *)v[1].buf + r * n; double *y = (double *)v[2].buf + r * n, *z = (double *)v[3].buf + r * m * 2;
+        for (S i = 0; i < n; i++) { double q = x[i]; for (int s = 0; s < m; s++) { const double *h = c + s * 6; double *u = z + s * 2, w = h[0] * q + u[0]; u[0] = h[1] * q - h[4] * w + u[1]; u[1] = h[2] * q - h[5] * w; q = w; } y[i] = q; } }
+    Py_END_ALLOW_THREADS
+    for (int i = 0; i < 4; i++) PyBuffer_Release(&v[i]); Py_RETURN_NONE;
+}
+static PyObject *py_maxima(PyObject *self, PyObject *args) {   /* maxima(n, x, left, right): the flat tops higher than both sides; left and right hold n / 2 + 1 places */
+    S n, k = 0; PyObject *o[3]; Py_buffer v[3]; if (!PyArg_ParseTuple(args, "nOOO", &n, &o[0], &o[1], &o[2])) return NULL;
+    S need[3] = {n * 8, (n / 2 + 1) * 8, (n / 2 + 1) * 8}; for (int i = 0; i < 3; i++) if (getbuf(o[i], &v[i], need[i], i > 0, "maxima") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const double *x = v[0].buf; long long *l = v[1].buf, *r = v[2].buf; Py_BEGIN_ALLOW_THREADS
+    for (S i = 1; i < n - 1; i++) if (x[i - 1] < x[i]) { S j = i + 1; while (j < n - 1 && x[j] == x[i]) j++; if (x[j] < x[i]) { l[k] = i; r[k++] = j - 1; i = j; } }
+    Py_END_ALLOW_THREADS
+    for (int i = 0; i < 3; i++) PyBuffer_Release(&v[i]); return PyLong_FromSsize_t(k);
+}
+
+/* ── hierarchical clustering ────────────────────────────────────────────────
+ * linkage(n, d, method, Z): d is the condensed distance matrix (overwritten); Z gets n - 1 rows (a, b, height, size).
+ * Single linkage by a spanning tree, complete/average/weighted/ward by nearest-neighbour chains, centroid/median by nearest-neighbour lists. */
+static inline S cond(S n, S i, S j) { if (i > j) { S t = i; i = j; j = t; } return n * i - i * (i + 1) / 2 + (j - i - 1); }
+static inline double merged(int m, double a, double b, double c, double nx, double ny, double ni) {   /* distance of cluster i to x + y, from d(i, x), d(i, y), d(x, y) */
+    switch (m) { case 0: return a < b ? a : b; case 1: return a > b ? a : b; case 2: return (nx * a + ny * b) / (nx + ny); case 6: return 0.5 * (a + b);
+        case 3: { double q = (nx * a * a + ny * b * b - nx * ny * c * c / (nx + ny)) / (nx + ny); return q > 0 ? sqrt(q) : 0; } case 4: { double q = 0.5 * (a * a + b * b) - 0.25 * c * c; return q > 0 ? sqrt(q) : 0; }
+        default: { double t = 1 / (nx + ny + ni); double q = (ni + nx) * t * a * a + (ni + ny) * t * b * b - ni * t * c * c; return q > 0 ? sqrt(q) : 0; } }
+}
+static void linkmerge(double *d, S n, int m, S x, S y, double c, const double *size, double nx, double ny) {   /* row y takes over what was x and y */
+    for (S i = 0; i < n; i++) { if (size[i] == 0 || i == y) continue; double *q = d + cond(n, i, y); *q = merged(m, d[cond(n, i, x)], *q, c, nx, ny, size[i]); }
+}
+static S nearest(const double *d, S n, const double *size, S x, double *best, S y) {   /* the closest live cluster nearer than *best, first one wins */
+    double b = *best; S q = x - 1; const S up = x;
+    for (S i = 0; i < up; i++) { if (size[i] != 0 && d[q] < b) { b = d[q]; y = i; } q += n - i - 2; }
+    const double *r = d + cond(n, x, x + 1); for (S i = x + 1; i < n; i++, r++) if (*r < b && size[i] != 0) { b = *r; y = i; }
+    *best = b; return y;
+}
+typedef struct { double h; S k; } HK;
+static int hkcmp(const void *a, const void *b) { const HK *p = a, *q = b; return p->h < q->h ? -1 : p->h > q->h ? 1 : p->k < q->k ? -1 : p->k > q->k; }
+static int linklabel(double *Z, S n) {   /* sorts the merges by height and names the clusters n, n + 1, ... */
+    HK *o = malloc((size_t)n * sizeof(HK)); double *c = malloc((size_t)n * 4 * sizeof(double)); S *up = malloc((size_t)(2 * n) * sizeof(S)); double *sz = malloc((size_t)(2 * n) * sizeof(double));
+    if (!o || !c || !up || !sz) { free(o); free(c); free(up); free(sz); return -1; }
+    for (S i = 0; i < n - 1; i++) { o[i].h = Z[i * 4 + 2]; o[i].k = i; } qsort(o, (size_t)(n - 1), sizeof(HK), hkcmp); memcpy(c, Z, (size_t)(n - 1) * 32);
+    for (S i = 0; i < 2 * n; i++) { up[i] = i; sz[i] = 1; }
+    for (S i = 0; i < n - 1; i++) { S p[2]; for (int s = 0; s < 2; s++) { S a = (S)c[o[i].k * 4 + s], r = a; while (up[r] != r) r = up[r]; while (up[a] != r) { S t = up[a]; up[a] = r; a = t; } p[s] = r; }
+        if (p[0] > p[1]) { S t = p[0]; p[0] = p[1]; p[1] = t; } double *z = Z + i * 4; z[0] = (double)p[0]; z[1] = (double)p[1]; z[2] = o[i].h; z[3] = sz[n + i] = sz[p[0]] + sz[p[1]]; up[p[0]] = up[p[1]] = n + i; }
+    free(o); free(c); free(up); free(sz); return 0;
+}
+static int linkage_run(double *d, S n, int m, double *Z) {
+    double *size = malloc((size_t)n * sizeof(double)), *best = malloc((size_t)n * sizeof(double)); S *w = malloc((size_t)(2 * n) * sizeof(S)); int bad = 0;
+    if (!size || !best || !w) { free(size); free(best); free(w); return -1; }
+    for (S i = 0; i < n; i++) size[i] = 1;
+    if (m == 0) { S x = 0; for (S i = 0; i < n; i++) best[i] = INFINITY;
+        for (S k = 0; k < n - 1; k++) { double b = INFINITY; S y = 0; size[x] = 0; S q = x - 1;
+            for (S i = 0; i < x; i++) { if (size[i] != 0) { if (d[q] < best[i]) best[i] = d[q]; if (best[i] < b) { b = best[i]; y = i; } } q += n - i - 2; }
+            const double *r = d + cond(n, x, x + 1); for (S i = x + 1; i < n; i++, r++) if (size[i] != 0) { if (*r < best[i]) best[i] = *r; if (best[i] < b) { b = best[i]; y = i; } }
+            Z[k * 4] = (double)x; Z[k * 4 + 1] = (double)y; Z[k * 4 + 2] = b; x = y; }
+        bad = linklabel(Z, n);
+    } else if (m != 3 && m != 4) { S len = 0;
+        for (S k = 0; k < n - 1; k++) { if (len == 0) { S i = 0; while (size[i] == 0) i++; w[0] = i; len = 1; }
+            S x, y; double c; for (;;) { x = w[len - 1]; y = -1; c = INFINITY; if (len > 1) { y = w[len - 2]; c = d[cond(n, x, y)]; }
+                y = nearest(d, n, size, x, &c, y); if (len > 1 && y == w[len - 2]) break; w[len++] = y; }
+            len -= 2; if (x > y) { S t = x; x = y; y = t; } double nx = size[x], ny = size[y]; double *z = Z + k * 4; z[0] = (double)x; z[1] = (double)y; z[2] = c; z[3] = nx + ny;
+            size[x] = 0; size[y] = nx + ny; linkmerge(d, n, m, x, y, c, size, nx, ny); }
+        bad = linklabel(Z, n);
+    } else { S *id = w, *nb = w + n;
+        for (S i = 0; i < n; i++) id[i] = i;
+#define FAR_MIN(X) { double b_ = INFINITY; S y_ = -1; if (X < n - 1) { const double *r_ = d + cond(n, X, X + 1); for (S i_ = X + 1; i_ < n; i_++, r_++) if (*r_ < b_ && size[i_] != 0) { b_ = *r_; y_ = i_; } } nb[X] = y_; best[X] = b_; }
+        for (S x = 0; x < n; x++) FAR_MIN(x)
+        for (S k = 0; k < n - 1; k++) { S x, y; double c;
+            for (;;) { x = 0; c = INFINITY; for (S i = 0; i < n; i++) if (best[i] < c) { c = best[i]; x = i; } y = nb[x]; if (y < 0 || c == d[cond(n, x, y)]) break; FAR_MIN(x) }
+            if (y < 0) { bad = -2; break; }   /* only when a distance is not a number */
+            double nx = size[x], ny = size[y], *z = Z + k * 4; S a = id[x], b = id[y]; z[0] = (double)(a < b ? a : b); z[1] = (double)(a < b ? b : a); z[2] = c; z[3] = nx + ny;
+            size[x] = 0; best[x] = INFINITY; size[y] = nx + ny; id[y] = n + k; linkmerge(d, n, m, x, y, c, size, nx, ny);
+            for (S i = 0; i < x; i++) if (size[i] != 0 && nb[i] == x) nb[i] = y;
+            for (S i = 0; i < y; i++) if (size[i] != 0) { double e = d[cond(n, i, y)]; if (e < best[i]) { best[i] = e; nb[i] = y; } }
+            FAR_MIN(y) }
+#undef FAR_MIN
+    }
+    free(size); free(best); free(w); return bad;
+}
+static PyObject *py_linkage(PyObject *self, PyObject *args) {
+    S n; int m, bad; PyObject *o[2]; Py_buffer v[2]; if (!PyArg_ParseTuple(args, "nOiO", &n, &o[0], &m, &o[1])) return NULL;
+    if (n < 2) { PyErr_SetString(PyExc_ValueError, "linkage: at least two points are needed"); return NULL; }
+    if (getbuf(o[0], &v[0], n * (n - 1) / 2 * 8, 1, "linkage") < 0) return NULL; if (getbuf(o[1], &v[1], (n - 1) * 32, 1, "linkage") < 0) { PyBuffer_Release(&v[0]); return NULL; }
+    Py_BEGIN_ALLOW_THREADS bad = linkage_run(v[0].buf, n, m, v[1].buf); Py_END_ALLOW_THREADS
+    PyBuffer_Release(&v[0]); PyBuffer_Release(&v[1]); if (bad == -2) { PyErr_SetString(PyExc_ValueError, "linkage: a distance is not a number"); return NULL; } if (bad) return PyErr_NoMemory(); Py_RETURN_NONE;
+}
+/* hier(op, n, Z, in, out, t): what follows from a tree. Children come before their parents, so one pass down the rows places every cluster on a
+ * contiguous stretch of the leaves. op 0 leaves in order, 1 cophenetic distances, 2 inconsistency (t = depth), 3 largest in[] of each subtree,
+ * 4 flat clusters where in[] <= t, 5 leaders of the flat clusters in[] (out: n pairs; returns their number, or -1 - node), 6 best order of the
+ * leaves for the condensed distances in[] (swaps the children in Z) */
+static S hier_run(int op, S n, double *Z, const double *in, double *out, double t) {
+    S ret = 0, *st = malloc((size_t)(2 * n) * sizeof(S)), *ct = malloc((size_t)(2 * n) * sizeof(S)), *w = malloc((size_t)(2 * n) * sizeof(S)); if (!st || !ct || !w) { ret = PY_SSIZE_T_MIN; goto end; }
+#define A(i) ((S)Z[(i) * 4])
+#define B(i) ((S)Z[(i) * 4 + 1])
+    for (S i = 0; i < n; i++) ct[i] = 1; for (S i = 0; i < n - 1; i++) { if (A(i) < 0 || B(i) < 0 || A(i) >= n + i || B(i) >= n + i) { ret = PY_SSIZE_T_MIN + 1; goto end; } ct[n + i] = ct[A(i)] + ct[B(i)]; }
+    if (ct[2 * n - 2] != n) { ret = PY_SSIZE_T_MIN + 1; goto end; }
+    for (S i = 0; i < 2 * n; i++) st[i] = -1; st[2 * n - 2] = 0; for (S i = n - 2; i >= 0; i--) { if (st[n + i] < 0) { ret = PY_SSIZE_T_MIN + 1; goto end; } st[A(i)] = st[n + i]; st[B(i)] = st[n + i] + ct[A(i)]; }
+    for (S i = 0; i < n; i++) if (st[i] < 0 || st[i] >= n) { ret = PY_SSIZE_T_MIN + 1; goto end; }
+    if (op == 0) for (S i = 0; i < n; i++) out[st[i]] = (double)i;
+    else if (op == 1) { for (S i = 0; i < n; i++) w[st[i]] = i;
+        for (S i = 0; i < n - 1; i++) { S a = A(i), b = B(i); for (S p = st[a]; p < st[a] + ct[a]; p++) for (S q = st[b]; q < st[b] + ct[b]; q++) out[cond(n, w[p], w[q])] = Z[i * 4 + 2]; } }
+    else if (op == 2) { S depth = (S)t; S *lv = ct;
+        for (S i = 0; i < n - 1; i++) { S k = 1; double c = 0, s = 0, q = 0; w[0] = i; lv[0] = 1;
+            while (k) { k--; S r = w[k], l = lv[k]; double h = Z[r * 4 + 2]; c++; s += h; q += h * h; if (l < depth) { if (B(r) >= n) { w[k] = B(r) - n; lv[k++] = l + 1; } if (A(r) >= n) { w[k] = A(r) - n; lv[k++] = l + 1; } } }
+            double *o = out + i * 4, u = c < 2 ? (q - s * s) / c : (q - s * s / c) / (c - 1); o[0] = s / c; o[2] = c; o[1] = o[3] = 0; if (u > 0) { o[1] = sqrt(u); o[3] = (Z[i * 4 + 2] - o[0]) / o[1]; } } }
+    else if (op == 3) for (S i = 0; i < n - 1; i++) { double m = in[i]; if (A(i) >= n && out[A(i) - n] > m) m = out[A(i) - n]; if (B(i) >= n && out[B(i) - n] > m) m = out[B(i) - n]; out[i] = m; }
+    else if (op == 4) { S k = 0, lead = -1, c = 0; char *seen = calloc((size_t)n, 1); if (!seen) { ret = PY_SSIZE_T_MIN; goto end; } w[0] = n - 2;
+        while (k >= 0) { S r = w[k]; if (lead < 0 && in[r] <= t) { lead = r; c++; }
+            if (seen[r] == 0) { seen[r] = 1; if (A(r) >= n) { w[++k] = A(r) - n; continue; } } if (seen[r] == 1) { seen[r] = 2; if (B(r) >= n) { w[++k] = B(r) - n; continue; } }
+            if (A(r) < n) { if (lead < 0) c++; out[A(r)] = (double)c; } if (B(r) < n) { if (lead < 0) c++; out[B(r)] = (double)c; } if (lead == r) lead = -1; k--; }
+        free(seen); ret = c; }
+    else if (op == 5) { S k = 0, c = 0, most = (S)t; char *seen = calloc((size_t)n, 1); if (!seen) { ret = PY_SSIZE_T_MIN; goto end; } S *id = ct; for (S i = 0; i < n; i++) id[i] = (S)in[i]; w[0] = n - 2;
+        while (k >= 0) { S r = w[k]; if (seen[r] == 0) { seen[r] = 1; if (A(r) >= n) { w[++k] = A(r) - n; continue; } } if (seen[r] == 1) { seen[r] = 2; if (B(r) >= n) { w[++k] = B(r) - n; continue; } }
+            S a = id[A(r)], b = id[B(r)]; id[n + r] = a == b ? a : -1; if (a != b) for (int s = 0; s < 2; s++) { S e = s ? b : a; if (e != -1) { if (c >= most) { free(seen); ret = -1 - (n + r); goto end; } out[c * 2] = Z[r * 4 + s]; out[c * 2 + 1] = (double)e; c++; } } k--; }
+        if (id[2 * n - 2] != -1) { if (c >= most) { free(seen); ret = -1 - (2 * n - 2); goto end; } out[c * 2] = (double)(2 * n - 2); out[c * 2 + 1] = (double)id[2 * n - 2]; c++; } free(seen); ret = c; }
+    else { double *D = malloc((size_t)(n * n) * 8), *C = calloc((size_t)(n * n), 8); if (!D || !C) { free(D); free(C); ret = PY_SSIZE_T_MIN; goto end; }   /* C[u][w]: cheapest order of the smallest cluster with u and w that starts at u and ends at w */
+        for (S i = 0; i < n; i++) w[st[i]] = i; for (S i = 0; i < n; i++) for (S j = 0; j < n; j++) D[i * n + j] = i == j ? 0 : in[cond(n, w[i], w[j])];
+#define ENDS(c, u, lo, hi) { if ((c) < n) { lo = st[c]; hi = lo + 1; } else { S a_ = A((c) - n), b_ = B((c) - n); if ((u) < st[b_]) a_ = b_; lo = st[a_]; hi = lo + ct[a_]; } }   /* where a cluster that starts at u can end */
+        for (S i = 0; i < n - 1; i++) { S a = A(i), b = B(i), b0 = st[b], b1 = b0 + ct[b], u; int fail = 0;
+#pragma omp parallel if (ct[a] * ct[b] * (ct[a] + ct[b]) > 100000 && ct[a] > 1)
+            { double *T = malloc((size_t)ct[b] * 8); if (!T) fail = 1;
+#pragma omp for schedule(dynamic, 4)
+            for (u = st[a]; u < st[a] + ct[a]; u++) { if (!T) continue; S lo, hi; ENDS(a, u, lo, hi) S nb = ct[b]; for (S k = 0; k < nb; k++) T[k] = INFINITY;
+                for (S m = lo; m < hi; m++) { const double s = C[u * n + m], *e = D + m * n + b0; S k = 0;
+#if defined(__AVX2__)
+                    __m256d sv = _mm256_set1_pd(s); for (; k + 4 <= nb; k += 4) _mm256_storeu_pd(T + k, _mm256_min_pd(_mm256_loadu_pd(T + k), _mm256_add_pd(sv, _mm256_loadu_pd(e + k))));
+#endif
+                    for (; k < nb; k++) if (s + e[k] < T[k]) T[k] = s + e[k]; }
+                double *o = C + u * n + b0; for (S k = 0; k < nb; k++) o[k] = INFINITY;
+                if (b < n) o[0] = T[0]; else for (S k = 0; k < nb; k++) { S p, q; ENDS(b, b0 + k, p, q) const double s = T[k], *e = C + (b0 + k) * n; S j = p;   /* C is symmetric within b */
+#if defined(__AVX2__)
+                    __m256d sv = _mm256_set1_pd(s); for (; j + 4 <= q; j += 4) _mm256_storeu_pd(o + j - b0, _mm256_min_pd(_mm256_loadu_pd(o + j - b0), _mm256_add_pd(sv, _mm256_loadu_pd(e + j))));
+#endif
+                    for (; j < q; j++) if (s + e[j] < o[j - b0]) o[j - b0] = s + e[j]; } }
+            free(T); }
+            if (fail) { ret = PY_SSIZE_T_MIN; break; }
+            for (u = st[a]; u < st[a] + ct[a]; u++) for (S k = b0; k < b1; k++) C[k * n + u] = C[u * n + k]; }
+        if (ret == 0) { S r = n - 2, a = A(r), b = B(r), *E = malloc((size_t)(4 * n) * sizeof(S)); double z = INFINITY; if (!E) ret = PY_SSIZE_T_MIN; else { S *F = E + 2 * n; E[n + r] = st[a]; F[n + r] = st[b];
+            for (S u = st[a]; u < st[a] + ct[a]; u++) for (S k = st[b]; k < st[b] + ct[b]; k++) if (C[u * n + k] < z) { z = C[u * n + k]; E[n + r] = u; F[n + r] = k; }
+            for (S i = n - 2; i >= 0; i--) { S u = E[n + i], v = F[n + i], l = A(i), g = B(i); int flip = u >= st[g] && u < st[g] + ct[g]; if (flip) { S h = l; l = g; g = h; }   /* this cluster runs from u to v: where do the two parts meet? */
+                S p, q, x, y, bm, bk; double c = INFINITY; ENDS(l, u, p, q) ENDS(g, v, x, y) bm = p; bk = x;
+                for (S m = p; m < q; m++) for (S k = x; k < y; k++) { double e = C[u * n + m] + D[m * n + k] + C[k * n + v]; if (e < c) { c = e; bm = m; bk = k; } }
+                E[l] = u; F[l] = bm; E[g] = bk; F[g] = v; w[i] = flip; }
+            for (S i = 0; i < n - 1; i++) if (w[i]) { double h = Z[i * 4]; Z[i * 4] = Z[i * 4 + 1]; Z[i * 4 + 1] = h; } free(E); } }
+        free(D); free(C); }
+end: free(st); free(ct); free(w); return ret;
+#undef A
+#undef B
+#undef ENDS
+}
+static PyObject *py_hier(PyObject *self, PyObject *args) {
+    int op; S n; double t; PyObject *o[3]; Py_buffer v[3]; if (!PyArg_ParseTuple(args, "inOOOd", &op, &n, &o[0], &o[1], &o[2], &t)) return NULL;
+    if (n < 2 || op < 0 || op > 6) { PyErr_SetString(PyExc_ValueError, "hier: wrong arguments"); return NULL; }
+    const S pairs = n * (n - 1) / 2, in[7] = {0, 0, 0, n - 1, n - 1, n, pairs}, out[7] = {n, pairs, (n - 1) * 4, n - 1, n, 2 * n, 0}; S r;
+    if (getbuf(o[0], &v[0], (n - 1) * 32, op == 6, "hier") < 0) return NULL; if (getbuf(o[1], &v[1], in[op] * 8, 0, "hier") < 0) { PyBuffer_Release(&v[0]); return NULL; }
+    if (getbuf(o[2], &v[2], out[op] * 8, 1, "hier") < 0) { PyBuffer_Release(&v[0]); PyBuffer_Release(&v[1]); return NULL; }
+    Py_BEGIN_ALLOW_THREADS r = hier_run(op, n, v[0].buf, v[1].buf, v[2].buf, t); Py_END_ALLOW_THREADS
+    for (int i = 0; i < 3; i++) PyBuffer_Release(&v[i]); if (r == PY_SSIZE_T_MIN) return PyErr_NoMemory(); if (r == PY_SSIZE_T_MIN + 1) { PyErr_SetString(PyExc_ValueError, "the linkage matrix is not a tree"); return NULL; }
+    return PyLong_FromSsize_t(r);
+}
+
+/* ── what cosine and sine transforms do around the Fourier transform ───────
+ * dct(step, single, sine, rows, n, x, y, re, im). Type 2: step 0 x -> y (even places forwards, odd ones backwards), 1 spectrum -> y. Type 3: 2 x -> spectrum,
+ * 3 x -> y (undoes 0, times n). Type 4 of even n: 4 x -> n / 2 complex numbers, 5 those -> y. sine: signs and order of the sine transforms.
+ * On one thread: it takes turns with the transform, whose own threads would compete with OpenMP's. */
+#define DCT(NAME, T) static void NAME(int step, int sine, S rows, S n, const T *X, T *Y, T *RE, T *IM, const T *c, const T *s) { \
+    const S m = step >= 4 ? n / 2 : n / 2 + 1, h = (n + 1) / 2; S r; const T sg = sine ? (T)-1 : (T)1; \
+    for (r = 0; r < rows; r++) { const T *x = X + (X ? r * n : 0); T *y = Y + (Y ? r * n : 0), *re = RE + (RE ? r * m : 0), *im = IM + (IM ? r * m : 0); S k; \
+        if (step == 0) { for (k = 0; k < h; k++) y[k] = x[2 * k]; for (k = 0; k < n / 2; k++) y[n - 1 - k] = sg * x[2 * k + 1]; } \
+        else if (step == 1) { if (!sine) { for (k = 0; k < m; k++) y[k] = 2 * (re[k] * c[k] + im[k] * s[k]); for (k = 1; k < h; k++) y[n - k] = 2 * (re[k] * s[k] - im[k] * c[k]); } \
+            else { for (k = 0; k < m; k++) y[n - 1 - k] = 2 * (re[k] * c[k] + im[k] * s[k]); for (k = 1; k < h; k++) y[k - 1] = 2 * (re[k] * s[k] - im[k] * c[k]); } } \
+        else if (step == 2) { if (!sine) { re[0] = x[0]; im[0] = 0; for (k = 1; k < m; k++) { const T a = x[k], b = x[n - k]; re[k] = a * c[k] + b * s[k]; im[k] = a * s[k] - b * c[k]; } } \
+            else { re[0] = x[n - 1]; im[0] = 0; for (k = 1; k < m; k++) { const T a = x[n - 1 - k], b = x[k - 1]; re[k] = a * c[k] + b * s[k]; im[k] = a * s[k] - b * c[k]; } } } \
+        else if (step == 3) { const T q = (T)n; for (k = 0; k < h; k++) y[2 * k] = q * x[k]; for (k = 0; k < n / 2; k++) y[2 * k + 1] = sg * q * x[n - 1 - k]; } \
+        else if (step == 4) { for (k = 0; k < m; k++) { const T a = x[sine ? n - 1 - 2 * k : 2 * k], b = x[sine ? 2 * k : n - 1 - 2 * k]; re[k] = a * c[k] + b * s[k]; im[k] = b * c[k] - a * s[k]; } } \
+        else for (k = 0; k < m; k++) { const T a = re[k] * c[k] + im[k] * s[k], b = im[k] * c[k] - re[k] * s[k]; y[2 * k] = 2 * a; y[n - 1 - 2 * k] = -2 * b * sg; } } }
+DCT(dct_f64, double)
+DCT(dct_f32, float)
+static PyObject *py_dct(PyObject *self, PyObject *args) {
+    int step, single, sine; S rows, n; PyObject *o[4]; Py_buffer v[4]; if (!PyArg_ParseTuple(args, "iiinnOOOO", &step, &single, &sine, &rows, &n, &o[0], &o[1], &o[2], &o[3])) return NULL;
+    if (step < 0 || step > 5 || rows < 0 || n < 2 || (step >= 4 && n % 2)) { PyErr_SetString(PyExc_ValueError, "dct: wrong arguments"); return NULL; }
+    static const char use[6] = {3, 14, 13, 3, 13, 14}, put[6] = {2, 2, 12, 2, 12, 2}; const S e = single ? 4 : 8, m = step >= 4 ? n / 2 : n / 2 + 1; int have = 0; void *p[4] = {0};
+    for (int i = 0; i < 4; i++) if (use[step] >> i & 1) { if (getbuf(o[i], &v[i], rows * (i < 2 ? n : m) * e, put[step] >> i & 1, "dct") < 0) { for (int j = 0; j < i; j++) if (have >> j & 1) PyBuffer_Release(&v[j]); return NULL; } have |= 1 << i; p[i] = v[i].buf; }
+    void *w = malloc((size_t)(2 * m * e)); if (w) { Py_BEGIN_ALLOW_THREADS
+        const double pi = 3.14159265358979323846, a = step == 4 ? pi / (4.0 * n) : 0, b = step >= 4 ? pi / n : pi / (2.0 * n);
+        if (step != 0 && step != 3) for (S k = 0; k < m; k++) { const double t = a + b * k; if (single) { ((float *)w)[k] = (float)cos(t); ((float *)w)[m + k] = (float)sin(t); } else { ((double *)w)[k] = cos(t); ((double *)w)[m + k] = sin(t); } }
+        if (single) dct_f32(step, sine, rows, n, p[0], p[1], p[2], p[3], w, (float *)w + m); else dct_f64(step, sine, rows, n, p[0], p[1], p[2], p[3], w, (double *)w + m);
+        Py_END_ALLOW_THREADS }
+    for (int i = 0; i < 4; i++) if (have >> i & 1) PyBuffer_Release(&v[i]);
+    if (!w) return PyErr_NoMemory(); free(w); Py_RETURN_NONE;
+}
+
+/* ── moving windows ────────────────────────────────────────────────────────
+ * windows(op, n, lo, hi, x, y, out, need, arg, kind): a statistic of x[lo[i]:hi[i]] for every i; NaN counts as missing. op 0 count, 1 sum, 2 mean, 3 variance (arg = ddof),
+ * 4 skew, 5 kurtosis, 6 min, 7 max, 8 covariance with y (ddof), 9 correlation with y, 10 quantile arg (kind: linear, lower, higher, midpoint, nearest), 11 rank of the last
+ * number (kind: average, min, max; arg 1 for fractions), 12 different numbers.
+ * Nothing is ever taken out of a window again: every window is the end of one stretch joined to the start of the next, and both are only added to. So nothing cancels. */
+typedef struct { double n, a, b, c, d, e; } Win;       /* sum, rest | mean, M2, M3, M4 | mean x, mean y, Sxx, Syy, Sxy | extreme */
+static __forceinline void two_sum(double *s, double *r, double v) { const double t = *s + v, z = t - *s; *r += (*s - (t - z)) + (v - z); *s = t; }
+static __forceinline void win_add(int k, Win *w, double x, double y) {
+    if (x != x || (k == 4 && y != y)) return; const double m = w->n, n = m + 1; w->n = n;
+    if (k == 0) return; if (k == 1) { two_sum(&w->a, &w->b, x); return; }
+    if (k == 5) { if (m == 0 || x > w->a) w->a = x; return; }
+    const double g = x - w->a, h = g / n; w->a += h;
+    if (k == 4) { const double p = y - w->b, q = p / n; w->b += q; w->c += g * h * m; w->d += p * q * m; w->e += g * q * m; return; }
+    const double t = g * h * m; if (k == 3) { const double h2 = h * h; w->d += t * h2 * (n * n - 3 * n + 3) + 6 * h2 * w->b - 4 * h * w->c; w->c += t * h * (n - 2) - 3 * h * w->b; } w->b += t;
+}
+static __forceinline Win win_join(int k, const Win *u, const Win *v) {
+    if (u->n == 0) return *v; if (v->n == 0) return *u; Win w = *u; const double p = u->n, q = v->n, n = p + q; w.n = n;
+    if (k == 0) return w; if (k == 1) { two_sum(&w.a, &w.b, v->a); w.b += v->b; return w; }
+    if (k == 5) { if (v->a > w.a) w.a = v->a; return w; }
+    const double g = v->a - u->a, h = g / n; w.a = u->a + h * q;
+    if (k == 4) { const double r = v->b - u->b, s = r / n; w.b = u->b + s * q; w.c = u->c + v->c + g * h * p * q; w.d = u->d + v->d + r * s * p * q; w.e = u->e + v->e + g * s * p * q; return w; }
+    const double t = g * h * p * q; w.b = u->b + v->b + t;
+    if (k == 3) { const double h2 = h * h; w.c = u->c + v->c + t * h * (p - q) + 3 * h * (p * v->b - q * u->b);
+        w.d = u->d + v->d + t * h2 * (p * p - p * q + q * q) + 6 * h2 * (p * p * v->b + q * q * u->b) + 4 * h * (p * v->c - q * u->c); }
+    return w;
+}
+static __forceinline double win_value(int op, const Win *w, double need, double arg) {
+    const double n = w->n; if (op == 0) return n; if (n < need) return NAN;
+    switch (op) {
+    case 1: return w->a + w->b;
+    case 2: if (n == 0) return NAN; { const double m = w->a / n; return m + (fma(-m, n, w->a) + w->b) / n; }
+    case 3: return n > arg ? w->b / (n - arg) : NAN;
+    case 4: { if (n < 3 || w->b <= n * w->a * w->a * 1e-30) return NAN; const double v = w->b / n; return sqrt(n * (n - 1)) / (n - 2) * (w->c / n) / (v * sqrt(v)); }
+    case 5: { if (n < 4 || w->b <= n * w->a * w->a * 1e-30) return NAN; const double v = w->b / n; return (n - 1) / ((n - 2) * (n - 3)) * ((n + 1) * (w->d / n) / (v * v) - 3 * (n - 1)); }
+    case 6: return n ? -w->a : NAN;
+    case 7: return n ? w->a : NAN;
+    case 8: return n > arg ? w->e / (n - arg) : NAN;
+    default: { if (n < 1 || w->c <= n * w->a * w->a * 1e-30 || w->d <= n * w->b * w->b * 1e-30) return NAN; const double r = w->e / sqrt(w->c * w->d); return r > 1 ? 1 : r < -1 ? -1 : r; } }
+}
+static __forceinline void win_run(int k, int op, S n, const int64_t *lo, const int64_t *hi, const double *x, const double *y, double *out, double need, double arg, Win *suf) {
+    S mid = 0, at = 0, base = 0, last = 0; Win acc = {0}; const Win none = {0};
+    for (S i = 0; i < n; i++) { const S a = lo[i], b = hi[i] < a ? a : hi[i];
+        if (a >= mid || b < at || a < last) { acc = none; suf[b - a] = none; for (S j = b - 1; j >= a; j--) { suf[j - a] = suf[j - a + 1]; win_add(k, &suf[j - a], op == 6 ? -x[j] : x[j], y[j]); } base = a; mid = at = b; }
+        for (; at < b; at++) win_add(k, &acc, op == 6 ? -x[at] : x[at], y[at]);
+        last = a; const Win w = a < mid ? win_join(k, &suf[a - base], &acc) : acc; out[i] = win_value(op, &w, need, arg); }
+}
+/* order statistics: the window sorted, or for wide windows counts over the ranks of all numbers in a Fenwick tree */
+typedef struct { double v; S i; } WinKey;
+static int win_cmp(const void *p, const void *q) { const WinKey *a = p, *b = q; return a->v < b->v ? -1 : a->v > b->v ? 1 : a->i < b->i ? -1 : a->i > b->i; }
+static S win_find(const double *s, S m, double v, int after) { S a = 0, b = m; while (a < b) { const S c = (a + b) / 2; if (s[c] < v || (after && s[c] == v)) a = c + 1; else b = c; } return a; }
+static double win_mix(double p, double u, double v, double g, int kind) { return kind == 0 ? (u == v ? u : u + (v - u) * g) : kind == 1 ? u : kind == 2 ? v : kind == 3 ? (u + v) / 2 : g < 0.5 || (g == 0.5 && fmod(floor(p), 2) == 0) ? u : v; }
+static double win_rank(double less, double upto, double m, double arg, int kind) { const double r = kind == 0 ? (less + 1 + upto) / 2 : kind == 1 ? less + 1 : upto; return arg ? r / m : r; }
+static int win_order(int op, S n, S width, const int64_t *lo, const int64_t *hi, const double *x, double *out, double need, double arg, int kind) {
+    S a = 0, b = 0, m = 0; if (need < 1) need = 1;
+    if (op != 12 && width <= 1500) { double *s = malloc((size_t)(width + 2) * 8); if (!s) return -1;
+        for (S i = 0; i < n; i++) { const S l = lo[i], h = hi[i] < l ? l : hi[i]; if (l < a || h < b || l >= b) { a = b = l; m = 0; }
+            for (; a < l; a++) if (x[a] == x[a]) { const S p = win_find(s, m, x[a], 0); m--; memmove(s + p, s + p + 1, (size_t)(m - p) * 8); }
+            for (; b < h; b++) if (x[b] == x[b]) { const S p = win_find(s, m, x[b], 1); memmove(s + p + 1, s + p, (size_t)(m - p) * 8); s[p] = x[b]; m++; }
+            if (m < need) { out[i] = NAN; continue; }
+            if (op == 10) { const double p = (m - 1) * arg, f = floor(p); out[i] = win_mix(p, s[(S)f], s[(S)ceil(p)], p - f, kind); }
+            else { const double v = h > l ? x[h - 1] : NAN; out[i] = v != v ? NAN : win_rank((double)win_find(s, m, v, 0), (double)win_find(s, m, v, 1), (double)m, arg, kind); } }
+        free(s); return 0; }
+    WinKey *k = malloc((size_t)(n + 1) * sizeof(WinKey)); S *id = malloc((size_t)(n + 1) * sizeof(S)), *cnt = calloc((size_t)n + 2, sizeof(S)), u = 0, top = 1; if (!k || !id || !cnt) { free(k); free(id); free(cnt); return -1; }
+    S c = 0; for (S i = 0; i < n; i++) if (x[i] == x[i]) { k[c].v = x[i]; k[c++].i = i; } qsort(k, (size_t)c, sizeof(WinKey), win_cmp);
+    for (S i = 0; i < c; i++) { if (i == 0 || k[i].v != k[u - 1].v) k[u++].v = k[i].v; id[k[i].i] = u; } while (top * 2 <= u) top *= 2; S distinct = 0;   /* k[id - 1].v is the number */
+#define PUT(j, d) { if (op == 12) { const S o = cnt[id[j]]; cnt[id[j]] = o + (d); distinct += (o + (d) > 0) - (o > 0); } else for (S q = id[j]; q <= u; q += q & -q) cnt[q] += (d); m += (d); }
+#define KTH(r, z) { S t = (r), q = 0; for (S g = top; g; g >>= 1) if (q + g <= u && cnt[q + g] <= t) { q += g; t -= cnt[q]; } z = k[q].v; }
+#define UPTO(j, z) { S t = 0; for (S q = (j); q > 0; q -= q & -q) t += cnt[q]; z = (double)t; }
+    for (S i = 0; i < n; i++) { const S l = lo[i], h = hi[i] < l ? l : hi[i]; if (l < a || h < b || l >= b) { for (; a < b; a++) if (x[a] == x[a]) PUT(a, -1) a = b = l; }
+        for (; b < h; b++) if (x[b] == x[b]) PUT(b, 1) for (; a < l; a++) if (x[a] == x[a]) PUT(a, -1)
+        if (m < need) { out[i] = NAN; continue; }
+        if (op == 12) out[i] = (double)distinct;
+        else if (op == 10) { const double p = (m - 1) * arg, f = floor(p); double v, w; KTH((S)f, v) if (ceil(p) != f) KTH((S)f + 1, w) else w = v; out[i] = win_mix(p, v, w, p - f, kind); }
+        else if (h <= l || x[h - 1] != x[h - 1]) out[i] = NAN; else { double v, w; UPTO(id[h - 1] - 1, v) UPTO(id[h - 1], w) out[i] = win_rank(v, w, (double)m, arg, kind); } }
+#undef PUT
+#undef KTH
+#undef UPTO
+    free(k); free(id); free(cnt); return 0;
+}
+static PyObject *py_windows(PyObject *self, PyObject *args) {
+    int op, kind, r = 0; S n; double need, arg; PyObject *o[5]; Py_buffer v[5]; if (!PyArg_ParseTuple(args, "inOOOOOddi", &op, &n, &o[0], &o[1], &o[2], &o[3], &o[4], &need, &arg, &kind)) return NULL;
+    if (op < 0 || op > 12 || n < 0 || (op == 10 && !(arg >= 0 && arg <= 1))) { PyErr_SetString(PyExc_ValueError, "windows: wrong arguments"); return NULL; }
+    for (int i = 0; i < 5; i++) if (getbuf(o[i], &v[i], n * 8, i == 4, "windows") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const int64_t *lo = v[0].buf, *hi = v[1].buf; const double *x = v[2].buf, *y = v[3].buf; double *out = v[4].buf; S w = 0; int ok = 1;
+    for (S i = 0; i < n; i++) { if (lo[i] < 0 || hi[i] > n || lo[i] > n) ok = 0; if (hi[i] - lo[i] > w) w = hi[i] - lo[i]; }
+    if (ok) { Py_BEGIN_ALLOW_THREADS
+        if (op >= 10) r = win_order(op, n, w, lo, hi, x, out, need, arg, kind);
+        else { Win *suf = malloc((size_t)(w + 2) * sizeof(Win)); if (!suf) r = -1; else {
+            switch (op) {
+            case 0: win_run(0, 0, n, lo, hi, x, y, out, need, arg, suf); break; case 1: win_run(1, 1, n, lo, hi, x, y, out, need, arg, suf); break;
+            case 2: win_run(1, 2, n, lo, hi, x, y, out, need, arg, suf); break; case 3: win_run(2, 3, n, lo, hi, x, y, out, need, arg, suf); break;
+            case 4: win_run(3, 4, n, lo, hi, x, y, out, need, arg, suf); break; case 5: win_run(3, 5, n, lo, hi, x, y, out, need, arg, suf); break;
+            case 6: win_run(5, 6, n, lo, hi, x, y, out, need, arg, suf); break; case 7: win_run(5, 7, n, lo, hi, x, y, out, need, arg, suf); break;
+            case 8: win_run(4, 8, n, lo, hi, x, y, out, need, arg, suf); break; default: win_run(4, 9, n, lo, hi, x, y, out, need, arg, suf); }
+            free(suf); } }
+        Py_END_ALLOW_THREADS }
+    for (int i = 0; i < 5; i++) PyBuffer_Release(&v[i]);
+    if (!ok) { PyErr_SetString(PyExc_IndexError, "windows: a window lies outside the data"); return NULL; } if (r) return PyErr_NoMemory(); Py_RETURN_NONE;
+}
+/* fading(op, n, x, y, out, alpha, adjust, skip, need, bias): weights that shrink by 1 - alpha. op 0 mean, 1 sum, 2 covariance of x and y. skip: rows without a number do not count */
+static PyObject *py_fading(PyObject *self, PyObject *args) {
+    int op, adjust, skip, bias; S n; double alpha, need; PyObject *o[3]; Py_buffer v[3]; if (!PyArg_ParseTuple(args, "inOOOdiidi", &op, &n, &o[0], &o[1], &o[2], &alpha, &adjust, &skip, &need, &bias)) return NULL;
+    for (int i = 0; i < 3; i++) if (getbuf(o[i], &v[i], n * 8, i == 2, "fading") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const double *x = v[0].buf, *y = v[1].buf, f = 1 - alpha, add = adjust ? 1 : alpha; double *out = v[2].buf;
+    Py_BEGIN_ALLOW_THREADS
+    double old = 1, mx = 0, my = 0, c = 0, w = 1, w2 = 1, m = 0;
+    for (S i = 0; i < n; i++) { const double a = x[i], b = y[i]; const int is = a == a && b == b;
+        if (m > 0) { if (is || !skip) { old *= f; w *= f; w2 *= f * f; if (op == 1) mx *= f; }
+            if (is) { if (op == 1) mx += a; else { const double t = old + add, g = add / t, dx = a - mx, dy = b - my;
+                mx += dx * g; my += dy * g; if (op == 2) c = (1 - g) * (c + g * dx * dy); old = t; w += add; w2 += add * add; if (!adjust) { w /= old; w2 /= old * old; old = 1; } } } }
+        else if (is) { mx = a; my = b; }
+        m += is; if (m < need || m == 0) out[i] = NAN; else if (op < 2) out[i] = mx; else if (bias) out[i] = c; else { const double d = w * w - w2; out[i] = d > 0 ? w * w / d * c : NAN; } }
+    Py_END_ALLOW_THREADS
+    for (int i = 0; i < 3; i++) PyBuffer_Release(&v[i]); Py_RETURN_NONE;
+}
+
+/* ── interpolation ─────────────────────────────────────────────────────────
+ * bsp(op, nt, k, nu, extra, t, nx, x, m, c, out): splines on the knots t of degree k, their nu-th derivative. op 0: values with coefficients c (n x m); op 1: the k + 1 basis
+ * functions that are not 0 at every x, with the number of the first one in c (int64). extra 0: NaN outside. */
+static S knot_at(const double *t, S lo, S hi, double x, S g) {   /* lo <= g < hi, the last g with t[g] <= x, inside the range */
+    if (g < lo || g >= hi) g = lo; if (t[g] <= x && (x < t[g + 1] || g == hi - 1)) return g; if (g + 1 < hi && t[g + 1] <= x && (x < t[g + 2] || g + 2 == hi)) return g + 1;
+    S a = lo, b = hi; while (b - a > 1) { const S c = (a + b) / 2; if (t[c] <= x) a = c; else b = c; } return a;
+}
+static void bsp_basis(const double *t, S l, int k, int nu, double x, double *h) {
+    double g[32]; h[0] = 1; for (int j = 1; j <= k; j++) { memcpy(g, h, (size_t)j * 8); h[0] = 0;
+        for (int n = 1; n <= j; n++) { const double b = t[l + n], a = t[l + n - j]; if (a == b) { h[n] = 0; continue; }
+            if (j <= k - nu) { const double w = g[n - 1] / (b - a); h[n - 1] += w * (b - x); h[n] = w * (x - a); } else { const double w = j * g[n - 1] / (b - a); h[n - 1] -= w; h[n] = w; } } }
+}
+static PyObject *py_bsp(PyObject *self, PyObject *args) {
+    int op, k, nu, extra; S nt, nx, m; PyObject *o[4]; Py_buffer v[4]; if (!PyArg_ParseTuple(args, "iniiiOnOnOO", &op, &nt, &k, &nu, &extra, &o[0], &nx, &o[1], &m, &o[2], &o[3])) return NULL;
+    const S n = nt - k - 1; if (k < 0 || k > 30 || nu < 0 || n < k + 1) { PyErr_SetString(PyExc_ValueError, "bsp: wrong arguments"); return NULL; }
+    const S need[4] = {nt * 8, nx * 8, (op ? nx : n * m) * 8, (op ? nx * (k + 1) : nx * m) * 8}; for (int i = 0; i < 4; i++) if (getbuf(o[i], &v[i], need[i], i == 3 || (i == 2 && op), "bsp") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const double *t = v[0].buf, *x = v[1].buf, *c = v[2].buf; double *out = v[3].buf; int64_t *at = v[2].buf;
+    Py_BEGIN_ALLOW_THREADS S l = k; double h[32];
+    for (S i = 0; i < nx; i++) { const double z = x[i]; double *r = out + i * (op ? k + 1 : m); const S w = op ? k + 1 : m;
+        if (z != z || (!extra && (z < t[k] || z > t[n]))) { for (S j = 0; j < w; j++) r[j] = NAN; if (op) at[i] = 0; continue; }
+        l = knot_at(t, k, n, z, l); if (nu > k) { for (S j = 0; j < w; j++) r[j] = 0; if (op) at[i] = l - k; continue; }
+        bsp_basis(t, l, k, nu, z, h); if (op) { at[i] = l - k; memcpy(r, h, (size_t)(k + 1) * 8); continue; }
+        const double *q = c + (l - k) * m; if (m == 1) { double s = 0; for (int j = 0; j <= k; j++) s += h[j] * q[j]; *r = s; continue; }
+        for (S j = 0; j < m; j++) r[j] = h[0] * q[j]; for (int p = 1; p <= k; p++) { const double *u = q + p * m, f = h[p]; for (S j = 0; j < m; j++) r[j] += f * u[j]; } }
+    Py_END_ALLOW_THREADS for (int i = 0; i < 4; i++) PyBuffer_Release(&v[i]); Py_RETURN_NONE;
+}
+/* ppval(k, n, m, c (k x n x m, highest power first), b (n + 1 edges, rising or falling), nx, x, nu, extra, out) */
+static PyObject *py_ppval(PyObject *self, PyObject *args) {
+    int nu, extra; S k, n, m, nx; PyObject *o[4]; Py_buffer v[4]; if (!PyArg_ParseTuple(args, "nnnOOnOiiO", &k, &n, &m, &o[0], &o[1], &nx, &o[2], &nu, &extra, &o[3])) return NULL;
+    const S need[4] = {k * n * m * 8, (n + 1) * 8, nx * 8, nx * m * 8}; if (k < 1 || n < 1 || nu < 0) { PyErr_SetString(PyExc_ValueError, "ppval: wrong arguments"); return NULL; }
+    for (int i = 0; i < 4; i++) if (getbuf(o[i], &v[i], need[i], i == 3, "ppval") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    double *f = malloc((size_t)k * 8); const double *c = v[0].buf, *b = v[1].buf, *x = v[2].buf; double *out = v[3].buf; if (f) { Py_BEGIN_ALLOW_THREADS
+        for (S p = 0; p < k; p++) { double w = 1; for (int j = 0; j < nu; j++) w *= (double)(p - j); f[k - 1 - p] = p < nu ? 0 : w; }     /* what the derivative makes of each power */
+        const int up = b[n] >= b[0]; S g = 0; const S top = k - nu;
+        for (S i = 0; i < nx; i++) { const double z = x[i]; double *r = out + i * m; if (z != z || (!extra && (up ? z < b[0] || z > b[n] : z > b[0] || z < b[n]))) { for (S j = 0; j < m; j++) r[j] = NAN; continue; }
+            if (up) { if (!(b[g] <= z && (z < b[g + 1] || g == n - 1))) { S p = 0, q = n; while (q - p > 1) { const S e = (p + q) / 2; if (b[e] <= z) p = e; else q = e; } g = p; } }
+            else if (!(b[g] >= z && (z > b[g + 1] || g == n - 1))) { S p = 0, q = n; while (q - p > 1) { const S e = (p + q) / 2; if (b[e] >= z) p = e; else q = e; } g = p; }
+            const double s = z - b[g]; if (m == 1) { double y = 0; for (S p = 0; p < top; p++) y = y * s + c[p * n + g] * f[p]; *r = y; continue; }
+            for (S j = 0; j < m; j++) r[j] = 0; for (S p = 0; p < top; p++) { const double *q = c + (p * n + g) * m, w = f[p]; for (S j = 0; j < m; j++) r[j] = r[j] * s + q[j] * w; } }
+        Py_END_ALLOW_THREADS free(f); }
+    for (int i = 0; i < 4; i++) PyBuffer_Release(&v[i]); if (!f) return PyErr_NoMemory(); Py_RETURN_NONE;
+}
+/* bandls(rows, n, w, m, at, A (rows x w), y (rows x m), R (n x w), z (n x m)): least squares with rows of w neighbouring numbers starting at column at[i], at not falling, by
+ * rotations. R holds the triangle, z the solution; returns the sum of squares that is left, or -1 - j when column j has no pivot. A and y are used up. */
+static PyObject *py_bandls(PyObject *self, PyObject *args) {
+    S rows, n, w, m, bad = -1; double rest = 0; PyObject *o[5]; Py_buffer v[5]; if (!PyArg_ParseTuple(args, "nnnnOOOOO", &rows, &n, &w, &m, &o[0], &o[1], &o[2], &o[3], &o[4])) return NULL;
+    const S need[5] = {rows * 8, rows * w * 8, rows * m * 8, n * w * 8, n * m * 8}; for (int i = 0; i < 5; i++) if (getbuf(o[i], &v[i], need[i], i > 0, "bandls") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const int64_t *at = v[0].buf; double *A = v[1].buf, *y = v[2].buf, *R = v[3].buf, *z = v[4].buf; int ok = 1; for (S i = 0; i < rows; i++) if (at[i] < 0 || at[i] >= n || (i && at[i] < at[i - 1])) ok = 0;
+    if (ok) { Py_BEGIN_ALLOW_THREADS memset(R, 0, (size_t)(n * w) * 8); memset(z, 0, (size_t)(n * m) * 8);
+        for (S i = 0; i < rows; i++) { double *h = A + i * w, *u = y + i * m; for (S p = 0; p < w && at[i] + p < n; p++) { const S j = at[i] + p; const double a = h[p]; if (a == 0) continue;
+                double *r = R + j * w, *q = z + j * m; const double d = hypot(a, r[0]), c = r[0] / d, s = a / d; r[0] = d;
+                for (S e = 1; e < w - p; e++) { const double f = r[e], g = h[p + e]; r[e] = c * f + s * g; h[p + e] = c * g - s * f; } for (S e = 0; e < m; e++) { const double f = q[e], g = u[e]; q[e] = c * f + s * g; u[e] = c * g - s * f; } }
+            for (S e = 0; e < m; e++) rest += u[e] * u[e]; }
+        for (S j = n - 1; j >= 0; j--) { const double *r = R + j * w; double *q = z + j * m; if (!(fabs(r[0]) > 1e-300)) { bad = j; break; } for (S e = 1; e < w && j + e < n; e++) for (S g = 0; g < m; g++) q[g] -= r[e] * z[(j + e) * m + g]; for (S g = 0; g < m; g++) q[g] /= r[0]; }
+        Py_END_ALLOW_THREADS }
+    for (int i = 0; i < 5; i++) PyBuffer_Release(&v[i]); if (!ok) { PyErr_SetString(PyExc_ValueError, "bandls: the rows are not in order"); return NULL; } return PyFloat_FromDouble(bad >= 0 ? -1.0 - (double)bad : rest);
+}
+/* ctgrad(np, m, xy, ptr, nbr, f (np x m), tol, maxit, g (np x m x 2)): slopes at the corners of a triangulation that make the cubic edges bend least; returns the rounds, 0 without success.
+ * cteval(m, nx, tri (nx x 3), nb (nx x 3 corners x 2 : the far corner of each neighbour, NaN where there is none), P (nx x 3 x 2), b (nx x 3), f, g, out) */
+static PyObject *py_ctgrad(PyObject *self, PyObject *args) {
+    S np, m; double tol; int maxit; PyObject *o[5]; Py_buffer v[5]; if (!PyArg_ParseTuple(args, "nnOOOOdiO", &np, &m, &o[0], &o[1], &o[2], &o[3], &tol, &maxit, &o[4])) return NULL;
+    const S need[5] = {np * 16, (np + 1) * 8, 0, np * m * 8, np * m * 16}; for (int i = 0; i < 5; i++) if (getbuf(o[i], &v[i], need[i], i == 4, "ctgrad") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const double *P = v[0].buf, *f = v[3].buf; double *g = v[4].buf; const int64_t *ptr = v[1].buf, *nbr = v[2].buf; int done = 0, most = 1;
+    if (ptr[np] * 8 > v[2].len) most = 0; else { Py_BEGIN_ALLOW_THREADS memset(g, 0, (size_t)(np * m) * 16);
+        for (S q = 0; q < m; q++) { int it; for (it = 1; it <= maxit; it++) { double err = 0; for (S i = 0; i < np; i++) { double a = 0, b = 0, d = 0, s0 = 0, s1 = 0;
+                    for (int64_t e = ptr[i]; e < ptr[i + 1]; e++) { const S j = (S)nbr[e]; const double x = P[2 * j] - P[2 * i], y = P[2 * j + 1] - P[2 * i + 1], L = sqrt(x * x + y * y), L3 = L * L * L, w = 6 * (f[i * m + q] - f[j * m + q]) + 2 * (g[(j * m + q) * 2] * x + g[(j * m + q) * 2 + 1] * y);
+                        a += 4 * x * x / L3; b += 4 * x * y / L3; d += 4 * y * y / L3; s0 += (w * x) / L3; s1 += (w * y) / L3; }
+                    const double det = a * d - b * b, r0 = (d * s0 - b * s1) / det, r1 = (-b * s0 + a * s1) / det, h0 = g[(i * m + q) * 2] + r0, h1 = g[(i * m + q) * 2 + 1] + r1; g[(i * m + q) * 2] = -r0; g[(i * m + q) * 2 + 1] = -r1;
+                    double c = fmax(fabs(h0), fabs(h1)); c /= fmax(1.0, fmax(fabs(r0), fabs(r1))); if (c > err) err = c; }
+                if (err < tol) break; } if (it > maxit) done++; else if (it > most) most = it; }
+        Py_END_ALLOW_THREADS }
+    for (int i = 0; i < 5; i++) PyBuffer_Release(&v[i]); return PyLong_FromLong(done ? 0 : most);
+}
+static PyObject *py_cteval(PyObject *self, PyObject *args) {
+    S m, nx; PyObject *o[7]; Py_buffer v[7]; if (!PyArg_ParseTuple(args, "nnOOOOOOO", &m, &nx, &o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6])) return NULL;
+    const S need[7] = {nx * 24, nx * 48, nx * 48, nx * 24, 0, 0, nx * m * 8}; for (int i = 0; i < 7; i++) if (getbuf(o[i], &v[i], need[i], i == 6, "cteval") < 0) { while (i--) PyBuffer_Release(&v[i]); return NULL; }
+    const int64_t *tri = v[0].buf; const double *N = v[1].buf, *Q = v[2].buf, *B = v[3].buf, *F = v[4].buf, *G = v[5].buf; double *out = v[6].buf; const S top = v[4].len / 8 / (m ? m : 1); int ok = v[5].len >= v[4].len * 2; for (S i = 0; i < 3 * nx; i++) if (tri[i] < 0 || tri[i] >= top) ok = 0;
+    if (ok) { Py_BEGIN_ALLOW_THREADS
+        for (S i = 0; i < nx; i++) { const double *p = Q + i * 6, *b = B + i * 3, e12x = p[2] - p[0], e12y = p[3] - p[1], e23x = p[4] - p[2], e23y = p[5] - p[3], e31x = p[0] - p[4], e31y = p[1] - p[5]; double g[3];
+            for (int k = 0; k < 3; k++) { const double *z = N + i * 6 + 2 * k; if (z[0] != z[0]) { g[k] = -0.5; continue; }      /* towards the centre of the neighbouring triangle, in the coordinates of this one */
+                const int a = (k + 1) % 3, c = (k + 2) % 3; const double cx = (p[2 * a] + p[2 * c] + z[0]) / 3, cy = (p[2 * a + 1] + p[2 * c + 1] + z[1]) / 3, det = (p[0] - p[4]) * (p[3] - p[5]) - (p[2] - p[4]) * (p[1] - p[5]); double q[3];
+                q[0] = ((p[3] - p[5]) * (cx - p[4]) - (p[2] - p[4]) * (cy - p[5])) / det; q[1] = (-(p[1] - p[5]) * (cx - p[4]) + (p[0] - p[4]) * (cy - p[5])) / det; q[2] = 1 - q[0] - q[1];
+                g[k] = (2 * q[c] + q[a] - 1) / (2 - 3 * q[c] - 3 * q[a]); }
+            double lo = b[0] < b[1] ? b[0] : b[1]; if (b[2] < lo) lo = b[2]; const double b1 = b[0] - lo, b2 = b[1] - lo, b3 = b[2] - lo, b4 = 3 * lo;
+            for (S j = 0; j < m; j++) { const S A = tri[3 * i] * m + j, Bb = tri[3 * i + 1] * m + j, C = tri[3 * i + 2] * m + j; const double f1 = F[A], f2 = F[Bb], f3 = F[C], *g1 = G + 2 * A, *g2 = G + 2 * Bb, *g3 = G + 2 * C;
+                const double d12 = g1[0] * e12x + g1[1] * e12y, d21 = -(g2[0] * e12x + g2[1] * e12y), d23 = g2[0] * e23x + g2[1] * e23y, d32 = -(g3[0] * e23x + g3[1] * e23y), d31 = g3[0] * e31x + g3[1] * e31y, d13 = -(g1[0] * e31x + g1[1] * e31y);
+                const double c3000 = f1, c2100 = (d12 + 3 * c3000) / 3, c2010 = (d13 + 3 * c3000) / 3, c0300 = f2, c1200 = (d21 + 3 * c0300) / 3, c0210 = (d23 + 3 * c0300) / 3, c0030 = f3, c1020 = (d31 + 3 * c0030) / 3, c0120 = (d32 + 3 * c0030) / 3,
+                    c2001 = (c2100 + c2010 + c3000) / 3, c0201 = (c1200 + c0300 + c0210) / 3, c0021 = (c1020 + c0120 + c0030) / 3;
+                const double c0111 = (g[0] * (-c0300 + 3 * c0210 - 3 * c0120 + c0030) + (-c0300 + 2 * c0210 - c0120 + c0021 + c0201)) / 2, c1011 = (g[1] * (-c0030 + 3 * c1020 - 3 * c2010 + c3000) + (-c0030 + 2 * c1020 - c2010 + c2001 + c0021)) / 2,
+                    c1101 = (g[2] * (-c3000 + 3 * c2100 - 3 * c1200 + c0300) + (-c3000 + 2 * c2100 - c1200 + c2001 + c0201)) / 2, c1002 = (c1101 + c1011 + c2001) / 3, c0102 = (c1101 + c0111 + c0201) / 3, c0012 = (c1011 + c0111 + c0021) / 3, c0003 = (c1002 + c0102 + c0012) / 3;
+                out[i * m + j] = b1 * b1 * b1 * c3000 + 3 * b1 * b1 * b2 * c2100 + 3 * b1 * b1 * b3 * c2010 + 3 * b1 * b1 * b4 * c2001 + 3 * b1 * b2 * b2 * c1200 + 6 * b1 * b2 * b4 * c1101 + 3 * b1 * b3 * b3 * c1020 + 6 * b1 * b3 * b4 * c1011 + 3 * b1 * b4 * b4 * c1002
+                    + b2 * b2 * b2 * c0300 + 3 * b2 * b2 * b3 * c0210 + 3 * b2 * b2 * b4 * c0201 + 3 * b2 * b3 * b3 * c0120 + 6 * b2 * b3 * b4 * c0111 + 3 * b2 * b4 * b4 * c0102 + b3 * b3 * b3 * c0030 + 3 * b3 * b3 * b4 * c0021 + 3 * b3 * b4 * b4 * c0012 + b4 * b4 * b4 * c0003; } }
+        Py_END_ALLOW_THREADS }
+    for (int i = 0; i < 7; i++) PyBuffer_Release(&v[i]); if (!ok) { PyErr_SetString(PyExc_IndexError, "cteval: a corner that does not exist"); return NULL; } Py_RETURN_NONE;
+}
+
+static PyMethodDef methods[] = {{"bsp", py_bsp, METH_VARARGS, "Splines on knots."}, {"ppval", py_ppval, METH_VARARGS, "Piecewise polynomials."}, {"bandls", py_bandls, METH_VARARGS, "Least squares with banded rows."}, {"ctgrad", py_ctgrad, METH_VARARGS, "Slopes for smooth surfaces over triangles."}, {"cteval", py_cteval, METH_VARARGS, "Smooth surfaces over triangles."}, {"windows", py_windows, METH_VARARGS, "Statistics of moving windows."}, {"fading", py_fading, METH_VARARGS, "Statistics whose weights fade."}, {"dct", py_dct, METH_VARARGS, "The parts of cosine and sine transforms around the Fourier transform."}, {"linkage", py_linkage, METH_VARARGS, "Hierarchical clustering."}, {"hier", py_hier, METH_VARARGS, "What follows from a tree of clusters."}, {"sosfilt", py_sosfilt, METH_VARARGS, "Second-order sections."}, {"maxima", py_maxima, METH_VARARGS, "Local maxima."}, {"firdn", py_firdn, METH_VARARGS, "Filters by several phases, keeping some of the outputs."}, {"prominence", py_prominence, METH_VARARGS, "Prominences of peaks."}, {"peakwidth", py_peakwidth, METH_VARARGS, "Widths of peaks."}, {"smap", py_smap, METH_VARARGS, "A special function, element by element."}, {"schur", py_schur, METH_VARARGS, "Schur form."}, {"ztri", py_ztri, METH_VARARGS, "Triangular complex matrices: Sylvester equations, square roots, QZ."}, {"zlu", py_zlu, METH_VARARGS, "Complex LU: solves and returns the determinant."},
     {"lfilter", py_lfilter, METH_VARARGS, "Recursive filter."}, {"corr1d", py_corr1d, METH_VARARGS, "Correlation along rows."}, {"neighbours", py_neighbours, METH_VARARGS, "Weighted sums or ranks of neighbours."}, {"label", py_label, METH_VARARGS, "Connected components."},
     {"edt", py_edt, METH_VARARGS, "Exact squared Euclidean distances."}, {"spline_filter", py_spline_filter, METH_VARARGS, "Spline coefficients."}, {"spline_eval", py_spline_eval, METH_VARARGS, "Splines at any points."}, {NULL, NULL, 0, NULL}};
 static struct PyModuleDef mod = {PyModuleDef_HEAD_INIT, "_vp_sci", "Numerical core of vectorphile.scipy.", -1, methods};

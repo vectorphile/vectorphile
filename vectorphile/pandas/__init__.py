@@ -21,7 +21,7 @@ from vectorphile.pandas._frame import DataFrame, concat, merge
 from vectorphile.pandas._io import read_csv, read_excel, read_json, read_parquet, to_datetime
 
 __version__ = '2.2.0'   # the pandas interface level this module follows
-Timestamp = __import__('datetime').datetime
+from vectorphile.pandas._time import Timedelta, Timestamp, bdate_range, date_range, infer_freq, timedelta_range, to_timedelta   # noqa: E402
 Categorical = list
 
 
@@ -173,23 +173,6 @@ def get_dummies(data, columns=None, prefix=None, prefix_sep='_', drop_first=Fals
     return DataFrame(out, index=data.index)
 
 
-def date_range(start=None, end=None, periods=None, freq='D'):
-    import datetime as dt
-    start = to_datetime(start)
-    step = {'D': dt.timedelta(days=1), 'H': dt.timedelta(hours=1), 'h': dt.timedelta(hours=1), 'min': dt.timedelta(minutes=1),
-            'T': dt.timedelta(minutes=1), 'S': dt.timedelta(seconds=1), 's': dt.timedelta(seconds=1), 'W': dt.timedelta(weeks=1)}[freq]
-    out = []
-    if periods is not None:
-        out = [start + i * step for i in range(periods)]
-    else:
-        end = to_datetime(end)
-        cur = start
-        while cur <= end:
-            out.append(cur)
-            cur = cur + step
-    return Index(out)
-
-
 def crosstab(index, columns, normalize=False):
     a = index.tolist() if hasattr(index, 'tolist') else list(index)
     b = columns.tolist() if hasattr(columns, 'tolist') else list(columns)
@@ -309,4 +292,4 @@ def __getattr__(name):
 
 
 __all__ = ['DataFrame', 'Series', 'Index', 'RangeIndex', 'NA', 'NaT', 'concat', 'merge', 'read_csv', 'read_json', 'read_parquet', 'read_excel',
-           'to_datetime', 'to_numeric', 'isna', 'notna', 'isnull', 'notnull', 'unique', 'qcut', 'cut', 'get_dummies', 'crosstab', 'api']
+           'to_datetime', 'to_timedelta', 'Timedelta', 'date_range', 'bdate_range', 'timedelta_range', 'infer_freq', 'to_numeric', 'isna', 'notna', 'isnull', 'notnull', 'unique', 'qcut', 'cut', 'get_dummies', 'crosstab', 'api']

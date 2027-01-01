@@ -94,3 +94,21 @@ def test_arguments_that_change_the_result():
     assert str(np.random.default_rng(0).random(3, dtype='float32').dtype) == 'float32' and str(np.random.randint(0, 5, 3, dtype='uint8').dtype) == 'uint8'
     b = R.normal(size=(6, 2, 3)); same(np.linalg.tensorsolve(mine(b), mine(b[..., 0].reshape(6, 2)[:, 0])), onp.linalg.tensorsolve(b, b[..., 0].reshape(6, 2)[:, 0]))
     assert np.linspace(3, -2, 1).tolist() == [3.0] and np.linspace(0, 1, 0).tolist() == []
+
+
+@pytest.mark.parametrize('dt', ['float64', 'float32', 'int64', 'int32', 'uint8', 'bool', 'uint64', 'complex128'])
+def test_reduceat_and_repeat_by_counts(dt):
+    import numpy as N
+    import vectorphile.numpy as V
+    g = N.random.default_rng(1); d = g.normal(size=(12, 3)) * 9; d = (abs(d) if dt[0] == 'u' else d).astype(dt); ix = [0, 3, 3, 7, 5, 11]
+    if dt[0] == 'f': d[4, 1] = N.nan
+    def same(f):
+        r = []
+        for M in (N, V):
+            try: x = f(M, M.asarray(d.tolist(), dtype=dt)); r.append((N.asarray(x.tolist()), str(x.dtype), tuple(x.shape)))
+            except Exception as e: r.append(type(e))
+        a, b = r
+        assert a == b if isinstance(a, type) or isinstance(b, type) else a[1:] == b[1:] and N.allclose(a[0], b[0], 1e-6, equal_nan=True), (a, b)
+    for op in ['add', 'multiply', 'maximum', 'minimum', 'logical_or', 'logical_and']:
+        for f in (lambda M, x: getattr(M, op).reduceat(x, ix), lambda M, x: getattr(M, op).reduceat(x, [0, 2], axis=1), lambda M, x: getattr(M, op).reduceat(x[:, 0], ix), lambda M, x: getattr(M, op).reduceat(x, [0, 12])): same(f)
+    for k, ax in [([1, 0, 2], 1), ([2] * 12, 0), ([3], 0), (list(range(36)), None), ([1, 2], 0), ([1, -1, 2], 1), ([1., 2, 3], 1), (2, 1)]: same(lambda M, x: M.repeat(x, k if isinstance(k, int) else M.asarray(k), ax))

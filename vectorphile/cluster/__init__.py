@@ -15,3 +15,10 @@ __all__ = [
     'AgglomerativeCluster', 'Birch', 'AffinityPropagation', 'MeanShift', 'SpectralClustering', 'estimate_bandwidth',
     'get_bin_seeds', 'cluster_optics_dbscan', 'GaussianMixture',
 ]
+
+
+def __getattr__(name):              # the two modules of scipy.cluster
+    if name in ('hierarchy', 'vq'):
+        import importlib
+        return importlib.import_module(f'{__name__}.{name}')
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

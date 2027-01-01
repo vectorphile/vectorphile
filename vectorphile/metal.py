@@ -18,7 +18,8 @@ _DEVICE = 'cpu'
 # ── PyTorch MPS (Metal Performance Shaders) ───────────────────────────────────
 try:
     import torch as _torch
-    if hasattr(_torch.backends, 'mps') and _torch.backends.mps.is_available():
+    _mps = getattr(getattr(_torch, 'backends', None), 'mps', None)      # an empty folder named torch also imports
+    if _mps is not None and _mps.is_available():
         _MPS_AVAILABLE = True
         _DEVICE = 'mps'
 except ImportError:

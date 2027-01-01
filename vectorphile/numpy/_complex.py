@@ -63,7 +63,7 @@ def expm1(z):
     np = _np(); s = np.sin(z.imag * 0.5); return Z(np.expm1(z.real) * np.cos(z.imag) - 2 * s * s, np.exp(z.real) * np.sin(z.imag), z.dtype)
 @_elementwise
 def sqrt(z):
-    np = _np(); a = np.sqrt((np.abs(z.real) + z.abs()) * 0.5); b = np.where(a > 0, np.abs(z.imag) / np.where(a > 0, 2 * a, 1.0), 0.0); s = np.where((z.imag < 0), -1.0, 1.0); pos = z.real >= 0
+    np = _np(); a = np.sqrt((np.abs(z.real) + z.abs()) * 0.5); b = np.where(a > 0, np.abs(z.imag) / np.where(a > 0, 2 * a, 1.0), 0.0); s = np.where(np.signbit(z.imag), -1.0, 1.0); pos = z.real >= 0
     return Z(np.where(pos, a, b), np.where(pos, b, a) * s, z.dtype)
 @_elementwise
 def sin(z): np = _np(); return Z(np.sin(z.real) * np.cosh(z.imag), np.cos(z.real) * np.sinh(z.imag), z.dtype)
@@ -80,13 +80,16 @@ def tanh(z):
 @_elementwise
 def tan(z): return tanh(z * 1j) * -1j
 @_elementwise
-def arcsin(z): return log(z * 1j + sqrt(1 - z * z)) * -1j
+def arcsin(z): return _asin(z)
+def _asin(z):                                           # Kahan's formulas: right on both sides of the cuts, and nothing cancels
+    np = _np(); p, q = _halves(z); return Z(np.arctan2(z.real, p.real * q.real - p.imag * q.imag), np.arcsinh(p.real * q.imag - p.imag * q.real), z.dtype)
+def _halves(z): return _z(sqrt(Z(1 - z.real, -z.imag, z.dtype))), _z(sqrt(Z(1 + z.real, z.imag, z.dtype)))
 @_elementwise
-def arccos(z): return math.pi / 2 - _z(arcsin(z))
+def arccos(z): np = _np(); p, q = _halves(z); return Z(2 * np.arctan2(p.real, q.real), np.arcsinh(q.real * p.imag - q.imag * p.real), z.dtype)
 @_elementwise
-def arctan(z): return (log(1 - z * 1j) - log(1 + z * 1j)) * 0.5j
+def arctan(z): w = _z(arctanh(Z(-z.imag, z.real, z.dtype))); return Z(w.imag, -w.real, z.dtype)
 @_elementwise
-def arcsinh(z): return log(z + sqrt(z * z + 1))
+def arcsinh(z): w = _asin(Z(-z.imag, z.real, z.dtype)); return Z(w.imag, -w.real, z.dtype)
 @_elementwise
 def arccosh(z): return log(z + sqrt(z + 1) * sqrt(z - 1))
 @_elementwise
@@ -174,7 +177,12 @@ def prod(a, axis=None, dtype=None, keepdims=False):
     return _out(r)
 
 
-def cumprod(a, axis=None):
+def compress(condition, a, axis=None): z = _z(a); return Z(*(_np().compress(condition, p, axis) for p in (z.real, z.imag)), z.dtype)
+def clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None):
+    np = _np(); lo, hi = a_min if min is None else min, a_max if max is None else max; a = a if lo is None else np.maximum(_z(a), lo); a = a if hi is None else np.minimum(_z(a), hi)
+    if out is None: return a
+    out[...] = a; return out
+def cumprod(a, axis=None, dtype=None):
     z = _z(a); z, ax = (z.reshape(-1), 0) if axis is None else (z, axis % z.ndim); out = z.copy(); at = lambda i: (slice(None),) * ax + (i,)
     for i in range(1, z.shape[ax]): out[at(i)] = out[at(i - 1)] * z[at(i)]
     return out
@@ -213,7 +221,7 @@ def _end(k):
     return f
 
 
-def argmax(a, axis=None): z = _z(a); return int(argsort(z.reshape(-1))[-1]) if axis is None else _np().take(argsort(z, axis), z.shape[axis] - 1, axis)
+def argmax(a, axis=None): return argmin(-_z(a), axis)
 def argmin(a, axis=None): z = _z(a); return int(argsort(z.reshape(-1))[0]) if axis is None else _np().take(argsort(z, axis), 0, axis)
 
 
@@ -232,6 +240,18 @@ def where(c, x=None, y=None):
     if x is None: return np.nonzero(_z(c) != 0)
     p = lambda v: (v.real, v.imag) if isinstance(v, (complex, Z)) else (v, 0.0) if isinstance(v, (int, float)) else (lambda w: (w.real, w.imag))(_z(v)); (a, b), (c1, d) = p(x), p(y); r, i = np.where(c, a, c1), np.where(c, b, d)
     r, i = np.asarray(r, 'float64') if not isinstance(r, NDArray) or r.dtype.kind != 'f' else r, np.asarray(i, 'float64') if not isinstance(i, NDArray) or i.dtype.kind != 'f' else i; return Z(r, i)
+
+
+def _truth(name):
+    def f(*a, **k): return getattr(_np(), name)(*(_z(x) != 0 if is_complex(x) else x for x in a), **k)
+    return f
+def _order(name):
+    def f(a, b): np = _np(); a, b = _z(a), _z(b); return where((a >= b if name[1] == 'a' else a <= b) | (isnan(a) if name[1] in 'ai' else False), a, b)
+    return f
+def _compare(name): return lambda a, b: getattr(_z(a), name)(_z(b))
+def _none(name):
+    def f(*a, **k): raise TypeError(f"ufunc '{name}' not supported for complex numbers")
+    return f
 
 
 def nonzero(a): return _np().nonzero(_z(a) != 0)
@@ -256,6 +276,16 @@ def _roots(c):
     return np.concatenate([w, np.zeros(tail) + 0j]) if tail else w
 
 
+_masked = ((), None)                                   # vectorphile.ma puts its types and itself here
+
+
+def masked_call(name, a, k):
+    """The function for masked arrays, or what NumPy does for one without: the numbers alone"""
+    kinds, ma = _masked; f = getattr(ma, name, None)
+    if f is None or not callable(f): return getattr(_np(), name)(*(x._data if type(x) in kinds else x for x in a), **k)
+    return f(*a, **k)
+
+
 def install(ns):
     """Puts the functions here in front of those in the namespace, for complex arguments"""
     real_ones, table = dict(ns), {}
@@ -267,17 +297,24 @@ def install(ns):
     for n in 'concatenate stack vstack hstack column_stack dstack block'.split(): table[n] = _joined(real_ones[n]) if n in real_ones else None
     for n, first, cj in (('dot', 0, ()), ('matmul', 0, ()), ('inner', 0, ()), ('outer', 0, ()), ('kron', 0, ()), ('cross', 0, ()), ('convolve', 0, ()), ('tensordot', 0, ()), ('vdot', 0, (0,)), ('correlate', 0, (1,)), ('einsum', 1, ())):
         table[n] = _products(real_ones[n], first, cj) if n in real_ones else None
+    table['compress'], table['clip'] = compress, clip
+    for n in ('logical_and', 'logical_or', 'logical_xor', 'logical_not'): table[n] = _truth(n)
+    for n in ('floor', 'ceil', 'trunc', 'fabs', 'floor_divide', 'remainder', 'mod', 'fmod', 'arctan2', 'hypot'): table[n] = _none(n)
+    for n, m in (('less', '__lt__'), ('less_equal', '__le__'), ('greater', '__gt__'), ('greater_equal', '__ge__')): table[n] = _compare(m)
+    table |= {'maximum': _order('maximum'), 'minimum': _order('minimum')}
     lists = {'concatenate', 'stack', 'vstack', 'hstack', 'column_stack', 'dstack', 'block'}
 
-    def front(real_f, cf):
+    def front(real_f, cf, name):
         @functools.wraps(real_f)
         def f(*a, **k):
             for x in a:
-                if type(x) not in _PLAIN and is_complex(x): return cf(*a, **k)
+                if type(x) not in _PLAIN:
+                    if type(x) in _masked[0]: return masked_call(name, a, k)
+                    if is_complex(x): return cf(*a, **k)
             return real_f(*a, **k)
         return f
     for n, cf in table.items():
-        if cf is not None: ns[n] = front(real_ones[n], cf) if n in real_ones else cf
+        if cf is not None: ns[n] = front(real_ones[n], cf, n) if n in real_ones else cf
 
     def filled(real_f, v):
         @functools.wraps(real_f)
@@ -325,11 +362,55 @@ def _error(m):
 def _eigvals(a): t = schur(a)[0]; np = _np(); return Z(np.diag(t.real), np.diag(t.imag))
 
 
-def _eig(a):
-    np = _np(); t, v = schur(a); n = a.shape[0]; w = Z(np.diag(t.real), np.diag(t.imag)); x = np.eye(n, dtype=complex); small = 2.2e-16 * _b.max(float(t.abs().max()) if n else 0.0, 1e-300)
+def _eig(a): t, v = schur(a); np = _np(); return Z(np.diag(t.real), np.diag(t.imag)), _tri_vectors(t, v)
+def _tri_vectors(t, v):
+    np = _np(); n = t.shape[0]; w = Z(np.diag(t.real), np.diag(t.imag)); x = np.eye(n, dtype=complex); small = 2.2e-16 * _b.max(float(t.abs().max()) if n else 0.0, 1e-300)
     for i in range(n - 2, -1, -1):                             # back substitution for all eigenvectors at once
         r = t[i, i + 1:].reshape(1, -1) @ x[i + 1:]; r = r.reshape(-1); d = w - complex(w[i]); m = d.abs() < small; d = Z(np.where(m, small, d.real), np.where(m, 0.0, d.imag)); k = np.arange(n) > i; e = r / d; x[i] = Z(np.where(k, e.real, x.real[i]), np.where(k, e.imag, x.imag[i]))
-    x = v @ x; return w, x / np.sqrt((x.real ** 2 + x.imag ** 2).sum(axis=0))
+    x = v @ x; return x / np.sqrt((x.real ** 2 + x.imag ** 2).sum(axis=0))
+
+
+def real_eig(a, vectors):
+    """Eigenvalues (and vectors) of real matrices: real where all of them are real, otherwise in exact conjugate pairs"""
+    from vectorphile._core import _vp_sci as S
+    np = _np(); single = a.dtype == 'float32'; a = a.astype('float64'); n = a.shape[-1]
+    if a.ndim < 2 or a.shape[-2] != n: raise _error('Last 2 dimensions of the array must be square')
+    if not bool(np.isfinite(a).all()): raise _error('Array must not contain infs or NaNs')
+    ws, vs, cplx = [], [], False
+    for m in a.reshape(-1, n, n) if n else ():
+        d = [1.0] * n; M = m.tolist(); done = n < 2 or n > 256       # balance: scale rows and columns by powers of two to like size
+        while not done:
+            done = True
+            for i in range(n):
+                c = sum(_b.abs(M[j][i]) for j in range(n) if j != i); r = sum(_b.abs(v) for j, v in enumerate(M[i]) if j != i)
+                if not c or not r: continue
+                f = 2.0 ** round(math.log2(r / c) / 2)
+                if c * f + r / f < 0.95 * (c + r):
+                    done = False; d[i] *= f; M[i] = [v / f if j != i else v for j, v in enumerate(M[i])]
+                    for j in range(n):
+                        if j != i: M[j][i] *= f
+        h, v = bytearray(np.asarray(M, dtype='float64').tobytes()), bytearray(8 * n * n); S.schur(n, h, v, 0); T = np.frombuffer(h, dtype='float64').reshape(n, n); sub = np.diag(T, -1).tolist() + [0.0]; dg, up = np.diag(T).tolist(), np.diag(T, 1).tolist(); w = []; i = 0
+        while i < n:
+            if sub[i] == 0: w.append(dg[i]); i += 1; continue
+            p = (dg[i] - dg[i + 1]) / 2; q = p * p + sub[i] * up[i]; z = math.sqrt(_b.abs(q)); m0 = (dg[i] + dg[i + 1]) / 2; w += [complex(m0, z), complex(m0, -z)] if q < 0 else [m0 + z, m0 - z]; i += 2
+        real = not _b.any(type(x) is complex for x in w); cplx |= not real; ws.append(w)
+        if not vectors: continue
+        if real and not _b.any(sub):
+            V = np.frombuffer(v, dtype='float64').reshape(n, n); W = np.diag(T); x = np.eye(n); small = 2.2e-16 * _b.max(float(np.abs(T).max()), 1e-300)
+            for i in range(n - 2, -1, -1): r = (T[i:i + 1, i + 1:] @ x[i + 1:]).reshape(-1); e = W - dg[i]; e = np.where(np.abs(e) < small, small, e); x[i] = np.where(np.arange(n) > i, r / e, x[i])
+            x = V @ x
+        else:
+            t, V = schur(_z(np.asarray(M, dtype='float64'))); x = _tri_vectors(t, V); near = np.diag(t.real).tolist(), np.diag(t.imag).tolist(); left = list(range(n)); order = []
+            for y in w: k = _b.min(left, key=lambda k: _b.abs(complex(near[0][k], near[1][k]) - y)); left.remove(k); order.append(k)
+            x = x[:, order]; p = x[np.argmax(x.abs(), axis=0), np.arange(n)]; x = x * (p.conj() / p.abs())
+            for i, y in enumerate(w):
+                if type(y) is not complex: x[:, i] = Z(x.real[:, i].copy(), np.zeros(n))
+                elif y.imag < 0: x[:, i] = x[:, i - 1].conj()
+        x = x * np.asarray(d).reshape(-1, 1); vs.append(x / np.sqrt((np.abs(x) ** 2).sum(axis=0)))
+    t = ('complex64' if single else 'complex128') if cplx else 'float32' if single else 'float64'
+    w = np.asarray([[complex(y) if cplx else y for y in w] for w in ws], dtype='complex128' if cplx else 'float64').reshape(a.shape[:-1]).astype(t) if n and ws else np.zeros(a.shape[:-1])
+    if not vectors: return w
+    return w, (np.stack([_z(x) if cplx else x for x in vs]).reshape(a.shape).astype(t) if n and vs else np.zeros(a.shape))
 
 
 def _eigh(a, UPLO='L'):

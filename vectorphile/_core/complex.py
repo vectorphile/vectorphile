@@ -23,6 +23,9 @@ class ComplexNDArray:
         part = _F64 if dtype is _C128 else _F32
         self.real, self.imag, self._dtype = real.astype(part, copy=False), imag.astype(part, copy=False), dtype
 
+    @property
+    def flags(self): return self.real.flags
+
     @classmethod
     def from_real(cls, real, dtype=None):
         dtype = _resolve_dtype(dtype) if dtype is not None else _C128 if real.dtype is _F64 else _C64
@@ -200,6 +203,13 @@ class ComplexNDArray:
         if self.size != 1: raise ValueError(f"the truth value of an array with {self.size} elements is ambiguous; use any() or all()")
         return self.item() != 0
 
+    def _before(self, o, strict, turn):
+        """By the real part, and by the imaginary part where that is equal"""
+        o = _complex(o); a, b = (o, self) if turn else (self, o); return (a.real < b.real) | ((a.real == b.real) & (a.imag < b.imag if strict else a.imag <= b.imag))
+    def __lt__(self, o): return self._before(o, True, False)
+    def __le__(self, o): return self._before(o, False, False)
+    def __gt__(self, o): return self._before(o, True, True)
+    def __ge__(self, o): return self._before(o, False, True)
     def __eq__(self, o):
         o = _complex(o)
         return NotImplemented if o is None else (self.real == o.real) & (self.imag == o.imag)

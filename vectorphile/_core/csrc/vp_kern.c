@@ -24,6 +24,24 @@
 #include <omp.h>
 #endif
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#if defined(__FMA__) || defined(_MSC_VER)
+#define VP_MADD(a, b, c) _mm256_fmadd_pd(a, b, c)
+#else
+#define VP_MADD(a, b, c) _mm256_add_pd(_mm256_mul_pd(a, b), c)
+#endif
+static inline double hsum4(__m256d v) {
+    __m128d l = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+    return _mm_cvtsd_f64(_mm_add_sd(l, _mm_unpackhi_pd(l, l)));
+}
+/* [sum(a), sum(b), sum(c), sum(d)] */
+static inline __m256d hsum4x4(__m256d a, __m256d b, __m256d c, __m256d d) {
+    const __m256d ab = _mm256_hadd_pd(a, b), cd = _mm256_hadd_pd(c, d);
+    return _mm256_add_pd(_mm256_permute2f128_pd(ab, cd, 0x20), _mm256_permute2f128_pd(ab, cd, 0x31));
+}
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -295,34 +313,111 @@ static PyObject *py_kernel(PyObject *self, PyObject *args) {
 }
 
 /* ------------------------------------------------------------------ dense SPD linear algebra */
-/* In-place lower Cholesky of the row-major n*n matrix L (upper triangle ignored). Returns 0, or the failing pivot + 1.
- * Left-looking by rows; the dot products vectorise and rows of a column are computed in parallel inside one region. */
-static Py_ssize_t chol_inplace(double *L, Py_ssize_t n) {
-    Py_ssize_t fail = 0;
-    #pragma omp parallel if (n > 160)
-    {
-        for (Py_ssize_t j = 0; j < n; j++) {
-            #pragma omp single
-            {
-                double s = L[j * n + j];
-                const double *lj = L + j * n;
-                for (Py_ssize_t t = 0; t < j; t++) s -= lj[t] * lj[t];
-                if (!(s > 0) && !fail) fail = j + 1;
-                L[j * n + j] = s > 0 ? sqrt(s) : 1.0;
+/* Dot product of two contiguous rows (explicit SIMD: /fp:precise forbids the compiler from vectorising a reduction). */
+static inline double ddot(const double *a, const double *b, Py_ssize_t n) {
+    Py_ssize_t t = 0; double s = 0;
+#if defined(__AVX2__)
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; t + 16 <= n; t += 16) {
+        s0 = VP_MADD(_mm256_loadu_pd(a + t), _mm256_loadu_pd(b + t), s0);
+        s1 = VP_MADD(_mm256_loadu_pd(a + t + 4), _mm256_loadu_pd(b + t + 4), s1);
+        s2 = VP_MADD(_mm256_loadu_pd(a + t + 8), _mm256_loadu_pd(b + t + 8), s2);
+        s3 = VP_MADD(_mm256_loadu_pd(a + t + 12), _mm256_loadu_pd(b + t + 12), s3);
+    }
+    for (; t + 4 <= n; t += 4) s0 = VP_MADD(_mm256_loadu_pd(a + t), _mm256_loadu_pd(b + t), s0);
+    s = hsum4(_mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+#endif
+    for (; t < n; t++) s += a[t] * b[t];
+    return s;
+}
+
+/* Cholesky block size: the width of the panels that are factored before the rest of the matrix is updated. */
+#define VP_CHOL_NB 64
+#define VP_CHOL_JB 48   /* rows of the panel kept in the L1 cache during the update */
+#define VP_CHOL_IB 24   /* rows updated per task */
+
+/* Rows [i0, i1) of the trailing matrix: C[i][j] -= P[i] . P[j] for ke <= j <= i, where P = L[:, k:ke]. Entries just above
+ * the diagonal may be touched (own rows only); they are cleared at the end of the factorisation. */
+static void chol_update_rows(double *L, Py_ssize_t n, Py_ssize_t k, Py_ssize_t ke, Py_ssize_t i0, Py_ssize_t i1) {
+    const Py_ssize_t w = ke - k;
+    for (Py_ssize_t jb = ke; jb < i1; jb += VP_CHOL_JB) {
+        const Py_ssize_t jt = jb + VP_CHOL_JB < i1 ? jb + VP_CHOL_JB : i1;
+        Py_ssize_t i = i0;
+#if defined(__AVX2__)
+        for (; i + 3 <= i1; i += 3) {
+            const Py_ssize_t je = jt < i + 3 ? jt : i + 3;
+            const double *a0 = L + i * n + k, *a1 = a0 + n, *a2 = a1 + n;
+            double *c0 = L + i * n, *c1 = c0 + n, *c2 = c1 + n;
+            Py_ssize_t j = jb;
+            for (; j + 4 <= je; j += 4) {
+                const double *b0 = L + j * n + k, *b1 = b0 + n, *b2 = b1 + n, *b3 = b2 + n;
+                __m256d z = _mm256_setzero_pd();
+                __m256d s00 = z, s01 = z, s02 = z, s03 = z, s10 = z, s11 = z, s12 = z, s13 = z, s20 = z, s21 = z, s22 = z, s23 = z;
+                Py_ssize_t t = 0;
+                for (; t + 4 <= w; t += 4) {
+                    const __m256d x0 = _mm256_loadu_pd(a0 + t), x1 = _mm256_loadu_pd(a1 + t), x2 = _mm256_loadu_pd(a2 + t);
+                    __m256d y = _mm256_loadu_pd(b0 + t);
+                    s00 = VP_MADD(x0, y, s00); s10 = VP_MADD(x1, y, s10); s20 = VP_MADD(x2, y, s20);
+                    y = _mm256_loadu_pd(b1 + t);
+                    s01 = VP_MADD(x0, y, s01); s11 = VP_MADD(x1, y, s11); s21 = VP_MADD(x2, y, s21);
+                    y = _mm256_loadu_pd(b2 + t);
+                    s02 = VP_MADD(x0, y, s02); s12 = VP_MADD(x1, y, s12); s22 = VP_MADD(x2, y, s22);
+                    y = _mm256_loadu_pd(b3 + t);
+                    s03 = VP_MADD(x0, y, s03); s13 = VP_MADD(x1, y, s13); s23 = VP_MADD(x2, y, s23);
+                }
+                /* w is VP_CHOL_NB here (a multiple of 4): only the last panel is narrower, and nothing follows it */
+                _mm256_storeu_pd(c0 + j, _mm256_sub_pd(_mm256_loadu_pd(c0 + j), hsum4x4(s00, s01, s02, s03)));
+                _mm256_storeu_pd(c1 + j, _mm256_sub_pd(_mm256_loadu_pd(c1 + j), hsum4x4(s10, s11, s12, s13)));
+                _mm256_storeu_pd(c2 + j, _mm256_sub_pd(_mm256_loadu_pd(c2 + j), hsum4x4(s20, s21, s22, s23)));
             }
-            if (fail) break;
-            const double dj = L[j * n + j]; const double *lj = L + j * n;
-            Py_ssize_t i;
+            for (; j < je; j++) {
+                const double *bj = L + j * n + k;
+                c0[j] -= ddot(a0, bj, w); c1[j] -= ddot(a1, bj, w); c2[j] -= ddot(a2, bj, w);
+            }
+        }
+#endif
+        for (; i < i1; i++) {
+            const Py_ssize_t je = jt < i + 1 ? jt : i + 1;
+            for (Py_ssize_t j = jb; j < je; j++) L[i * n + j] -= ddot(L + i * n + k, L + j * n + k, w);
+        }
+    }
+}
+
+/* In-place lower Cholesky of the row-major n*n matrix L (upper triangle ignored). Returns 0, or the failing pivot + 1.
+ * Blocked and right-looking. Threads meet twice per block of 64 columns, not twice per column: meeting at every column
+ * made a 200 x 200 matrix take seconds whenever other programs were using the processor. */
+static Py_ssize_t chol_inplace(double *L, Py_ssize_t n) {
+    for (Py_ssize_t k = 0; k < n; k += VP_CHOL_NB) {
+        const Py_ssize_t ke = k + VP_CHOL_NB < n ? k + VP_CHOL_NB : n, rest = n - ke;
+        for (Py_ssize_t i = k; i < ke; i++) {
+            double *li = L + i * n;
+            for (Py_ssize_t j = k; j < i; j++) li[j] = (li[j] - ddot(li + k, L + j * n + k, j - k)) / L[j * n + j];
+            const double s = li[i] - ddot(li + k, li + k, i - k);
+            if (!(s > 0)) return i + 1;
+            li[i] = sqrt(s);
+        }
+        if (!rest) break;
+        const Py_ssize_t tasks = (rest + VP_CHOL_IB - 1) / VP_CHOL_IB;
+        #pragma omp parallel if (rest >= 384)
+        {
+            Py_ssize_t b;
             #pragma omp for schedule(static)
-            for (i = j + 1; i < n; i++) {
-                double *li = L + i * n; double s = li[j];
-                for (Py_ssize_t t = 0; t < j; t++) s -= li[t] * lj[t];
-                li[j] = s / dj;
+            for (b = 0; b < tasks; b++) {
+                const Py_ssize_t i0 = ke + b * VP_CHOL_IB, i1 = i0 + VP_CHOL_IB < n ? i0 + VP_CHOL_IB : n;
+                for (Py_ssize_t i = i0; i < i1; i++) {
+                    double *li = L + i * n;
+                    for (Py_ssize_t j = k; j < ke; j++) li[j] = (li[j] - ddot(li + k, L + j * n + k, j - k)) / L[j * n + j];
+                }
+            }
+            #pragma omp for schedule(dynamic, 1)
+            for (b = 0; b < tasks; b++) {
+                const Py_ssize_t i0 = ke + b * VP_CHOL_IB, i1 = i0 + VP_CHOL_IB < n ? i0 + VP_CHOL_IB : n;
+                chol_update_rows(L, n, k, ke, i0, i1);
             }
         }
     }
-    if (!fail) for (Py_ssize_t i = 0; i < n; i++) for (Py_ssize_t j = i + 1; j < n; j++) L[i * n + j] = 0.0;
-    return fail;
+    for (Py_ssize_t i = 0; i < n; i++) for (Py_ssize_t j = i + 1; j < n; j++) L[i * n + j] = 0.0;
+    return 0;
 }
 /* Solve L X = B (trans 0) or L^T X = B (trans 1) in place in B (n*m row-major). Columns are independent, so B is cut
  * into blocks of up to 64 contiguous columns, one block per task: each step updates a short contiguous row segment
@@ -331,6 +426,15 @@ static Py_ssize_t chol_inplace(double *L, Py_ssize_t n) {
 static void trsolve_inplace(const double *L, Py_ssize_t n, double *B, Py_ssize_t m, int trans) {
     const Py_ssize_t nb = (m + VP_TRS_CW - 1) / VP_TRS_CW;
     Py_ssize_t blk;
+    if (m == 1) {   /* one right-hand side: walk L along its rows in both directions */
+        if (!trans) for (Py_ssize_t i = 0; i < n; i++) B[i] = (B[i] - ddot(L + i * n, B, i)) / L[i * n + i];
+        else for (Py_ssize_t i = n - 1; i >= 0; i--) {
+            const double *li = L + i * n, x = B[i] / li[i];
+            B[i] = x;
+            for (Py_ssize_t t = 0; t < i; t++) B[t] -= x * li[t];
+        }
+        return;
+    }
     #pragma omp parallel for schedule(dynamic, 1) if (nb > 1 && n * n * m > 400000)
     for (blk = 0; blk < nb; blk++) {
         const Py_ssize_t c0 = blk * VP_TRS_CW, w = (c0 + VP_TRS_CW < m ? c0 + VP_TRS_CW : m) - c0;
@@ -420,12 +524,12 @@ static PyObject *py_laplace(PyObject *self, PyObject *args) {
         if ((fail = chol_inplace(L, n))) break;
         /* b = W f + (y - pi);  a = b - W^1/2 L^T \ (L \ (W^1/2 K b)) */
         for (Py_ssize_t i = 0; i < n; i++) b[i] = sw[i] * sw[i] * f[i] + (y[i] - pi[i]);
-        for (Py_ssize_t i = 0; i < n; i++) { double s = 0; const double *ki = K + i * n; for (Py_ssize_t j = 0; j < n; j++) s += ki[j] * b[j]; v[i] = sw[i] * s; }
+        for (Py_ssize_t i = 0; i < n; i++) { double s = 0; const double *ki = K + i * n; s = ddot(ki, b, n); v[i] = sw[i] * s; }
         trsolve_inplace(L, n, v, 1, 0); trsolve_inplace(L, n, v, 1, 1);
         for (Py_ssize_t i = 0; i < n; i++) a[i] = b[i] - sw[i] * v[i];
         /* f = K a; objective -0.5 a^T f + sum log p(y|f) */
         double obj = 0;
-        for (Py_ssize_t i = 0; i < n; i++) { double s = 0; const double *ki = K + i * n; for (Py_ssize_t j = 0; j < n; j++) s += ki[j] * a[j]; f[i] = s; }
+        for (Py_ssize_t i = 0; i < n; i++) { double s = 0; const double *ki = K + i * n; s = ddot(ki, a, n); f[i] = s; }
         for (Py_ssize_t i = 0; i < n; i++) {
             double z = (2 * y[i] - 1) * f[i];
             obj += -0.5 * a[i] * f[i] - (z > 0 ? log1p(exp(-z)) : -z + log1p(exp(z)));
