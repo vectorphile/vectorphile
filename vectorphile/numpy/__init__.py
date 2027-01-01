@@ -762,12 +762,14 @@ def cumsum(a, axis=None, dtype=None, out=None):
     if out is not None: out[...] = cumsum(a, axis); return out
     if a.dtype == 'bool':
         a = a.astype('int64')
+    if dtype is None and a.dtype.kind in 'iu' and a.dtype.itemsize < 8: a = a.astype('uint64' if a.dtype.kind == 'u' else 'int64')
     return a.reshape(-1).cumsum(0) if axis is None else a.cumsum(axis)
 
 
 def cumprod(a, axis=None, dtype=None, out=None):
     a = _num_a(a) if dtype is None else _num_a(a).astype(_dtype_name(dtype))
     if a.dtype == 'bool': a = a.astype('int64')
+    if dtype is None and a.dtype.kind in 'iu' and a.dtype.itemsize < 8: a = a.astype('uint64' if a.dtype.kind == 'u' else 'int64')
     if out is not None: out[...] = cumprod(a, axis); return out
     return a.reshape(-1).cumprod(0) if axis is None else a.cumprod(axis)
 
@@ -925,9 +927,13 @@ def _unary(x, name, scalar, keep_int=False):
             return _py(_unary(array([float(x)]), name, scalar, keep_int)[0]) if True else nan
     a = _num_a(x)
     if a.dtype.kind != 'f':
-        if keep_int and a.dtype.kind in 'iu':
+        if keep_int and a.dtype.kind in 'iub':
             return a.copy()
-        a = a.astype('float64')
+        t = _float_of(a.dtype)
+        if t == 'float64': a = a.astype('float64')
+        else:
+            from vectorphile._core import arith as _A
+            return _A.fn(name, a.astype('float32')).astype(t)      # computed in 32 bits, stored as NumPy stores it
     from vectorphile._core import arith as _A
     return _A.fn(name, a)
 
@@ -962,13 +968,18 @@ def round(a, decimals=0, out=None):
 around = round_ = round
 
 
-def rint(x): return round(x if isinstance(x, (int, float)) or _num_a(x).dtype.kind not in 'iub' else _num_a(x).astype('float64'))
+def rint(x): return round(x if isinstance(x, (int, float)) or _num_a(x).dtype.kind not in 'iub' else _num_a(x).astype(_float_of(_num_a(x).dtype)))
 
 
 def clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None):
     a_min, a_max = a_min if min is None else min, a_max if max is None else max
     if out is not None: out[...] = clip(a, a_min, a_max); return out
-    return _O.clip(_num_a(a), a_min, a_max)
+    x = _num_a(a)
+    if isinstance(x, _NDArray) and x.dtype.kind in 'iub':
+        bounds = [v for v in (a_min, a_max) if v is not None and not isinstance(v, complex)]
+        t = str(result_type(x, *bounds)) if _b.all(isinstance(v, (int, float, _NDArray)) for v in bounds) else str(x.dtype)
+        if t != str(x.dtype): x = x.astype(t)
+    return _O.clip(x, a_min, a_max)
 
 
 def maximum(x1, x2, out=None):
@@ -997,33 +1008,49 @@ def fmin(x1, x2): a, b = _pair(x1, x2); return where((a <= b) | (b != b), a, b)
 
 
 def _pair(x1, x2):
-    if isinstance(x1, (int, float)) and isinstance(x2, (int, float)): return _num_a(x1), _num_a(x2)
-    a = _num_a(x1) if not isinstance(x1, (int, float)) else x1
-    b = _num_a(x2) if not isinstance(x2, (int, float)) else x2
-    if isinstance(a, (int, float)):
-        a = full(b.shape, a, 'float64' if isinstance(a, float) else b.dtype)
-    if isinstance(b, (int, float)):
-        b = full(a.shape, b, 'float64' if isinstance(b, float) else a.dtype)
+    s1, s2 = isinstance(x1, (int, float)), isinstance(x2, (int, float))
+    if s1 and s2: return _num_a(x1), _num_a(x2)
+    a = x1 if s1 else _num_a(x1)
+    b = x2 if s2 else _num_a(x2)
+    if not _b.all(isinstance(v, (int, float, _NDArray)) for v in (a, b)): return _a(a), _a(b)
+    t = str(result_type(a, b))                      # a plain number does not widen the array beside it
+    a = full(b.shape, a, t) if s1 else a.astype(t) if str(a.dtype) != t else a
+    b = full(a.shape, b, t) if s2 else b.astype(t) if str(b.dtype) != t else b
     return a, b
 
 
+_PYNUM = (int, float, complex)
+
+
+def _ops(a, b):
+    """Both sides ready for an operator: a plain number stays plain next to an array, so that it does not widen the result"""
+    sa, sb = isinstance(a, _PYNUM), isinstance(b, _PYNUM)
+    if sa and sb: return _num_a(a), b
+    return (a if sa else _num_a(a)), (b if sb else _num_a(b))
+
+
 def power(a, b):
-    a = _num_a(a)
-    if a.dtype.kind in 'iub' and not isinstance(b, float):
+    a, b = _ops(a, b)
+    if (isinstance(a, int) or getattr(getattr(a, 'dtype', None), 'kind', 'f') in 'iub') and not isinstance(b, (float, complex)):
         e = b if isinstance(b, int) else _num_a(b)
         if (e < 0 if isinstance(e, int) else e.dtype.kind == 'i' and e.size and e.min() < 0): raise ValueError('Integers to negative integer powers are not allowed.')
     return a ** b
-def divide(a, b): return _num_a(a) / b
+def divide(a, b): a, b = _ops(a, b); return a / b
 true_divide = divide
-def multiply(a, b): return _num_a(a) * b
-def add(a, b): return _num_a(a) + b
-def subtract(a, b): return _num_a(a) - b
+def multiply(a, b): a, b = _ops(a, b); return a * b
+def add(a, b): a, b = _ops(a, b); return a + b
+def subtract(a, b): a, b = _ops(a, b); return a - b
 def _whole_div(a, b, div):
     """a // b or a % b; whole numbers divided by 0 give 0, as in NumPy"""
     if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b: return a // b if div else a % b
+    if isinstance(a, (int, float)) and not isinstance(a, bool) and not isinstance(b, (int, float)):
+        y0 = _num_a(b)
+        if isinstance(y0, _NDArray) and (y0.dtype.kind != 'b' or isinstance(a, float)): a = array(a, dtype=str(result_type(a, y0)))      # a plain number first takes the array's type
     x, y = _num_a(a), b if isinstance(b, (int, float)) and not isinstance(b, bool) and b else _num_a(b)
-    if x.dtype.kind == 'b' and (isinstance(y, int) or getattr(y, 'dtype', x.dtype).kind == 'b'): x = x.astype('int8')
-    if isinstance(y, _NDArray) and y.dtype.kind == 'b': y = y.astype('int8')
+    if x.dtype.kind == 'b' and isinstance(y, float): x = x.astype('float64')
+    elif x.dtype.kind == 'b' and isinstance(y, int): x = x.astype('int64')
+    elif x.dtype.kind == 'b' and getattr(y, 'dtype', x.dtype).kind in 'iub': x = x.astype(str(y.dtype) if y.dtype.kind != 'b' else 'int8')
+    if isinstance(y, _NDArray) and y.dtype.kind == 'b': y = y.astype(str(x.dtype) if x.dtype.kind in 'iu' else 'int8')
     z = y == 0 if isinstance(y, _NDArray) and y.dtype.kind in 'iu' and x.dtype.kind in 'iu' else None
     if z is None or not bool(z.any()): return x // y if div else x % y
     y = where(z, 1, y).astype(y.dtype); r = x // y if div else x % y; return where(z, 0, r).astype(r.dtype)
@@ -1075,7 +1102,14 @@ def array_equal(a, b):
 
 
 def nan_to_num(x, copy=True, nan=0.0, posinf=None, neginf=None):
-    a = _num_a(x).astype('float64')
+    a = _num_a(x)
+    if a.dtype.kind in 'iub': return a.copy()
+    kept = str(a.dtype)
+    if kept in ('float16', 'float32'):
+        big = 65504.0 if kept == 'float16' else 3.4028234663852886e+38
+        r = where(a != a, nan, a); r = where(a == inf, big if posinf is None else posinf, r)
+        return where(a == -inf, -big if neginf is None else neginf, r).astype(kept)
+    a = a.astype('float64')
     big = 1.7976931348623157e308
     a = where(a != a, nan, a)
     a = where(a == inf, big if posinf is None else posinf, a)
@@ -1089,7 +1123,7 @@ def logical_xor(a, b): return _num_a(a).astype('bool') ^ _num_a(b).astype('bool'
 
 
 def dot(a, b): return _py(_O.dot(_num_a(a), _num_a(b)))
-def matmul(a, b): return _num_a(a) @ _num_a(b)
+def matmul(a, b): return _py(_num_a(a) @ _num_a(b))
 def outer(a, b): return _O.outer(_num_a(a).reshape(-1), _num_a(b).reshape(-1))
 def einsum(subscripts, *ops): return _O.einsum(subscripts, *[_num_a(o) for o in ops])
 
@@ -1136,18 +1170,18 @@ def concatenate(arrays, axis=0, dtype=None):
 
 
 def _common(arrays):
-    """NumPy's result type for joins: the widest kind (bool < int < float), float64 when ints meet floats."""
+    """The arrays cast to NumPy's result type for a join"""
     names = {str(x.dtype) for x in arrays}
-    if len(names) <= 1:
+    if len(names) <= 1 or not _b.all(isinstance(x, (_NDArray, _CArray)) for x in arrays):
         return arrays
-    kinds = {x.dtype.kind for x in arrays}
-    if 'f' in kinds:
-        target = 'float64' if (kinds & {'i', 'u'} or 'float64' in names) else _b.max((x.dtype for x in arrays if x.dtype.kind == 'f'), key=lambda d: d.itemsize)
-    elif kinds & {'i', 'u'}:
-        target = 'int64'
-    else:
-        return arrays
-    return [x.astype(target) if x.dtype != target else x for x in arrays]
+    target = str(result_type(*(dtype(n) for n in names)))
+    return [x.astype(target) if str(x.dtype) != target else x for x in arrays]
+
+
+def _float_of(d):
+    """The floating type NumPy computes a function such as sqrt in, for numbers of type d"""
+    n = str(d)
+    return n if n.startswith(('float', 'complex')) else 'float16' if n in ('bool', 'int8', 'uint8') else 'float32' if n in ('int16', 'uint16') else 'float64'
 
 
 def stack(arrays, axis=0):
@@ -1563,9 +1597,9 @@ def isin(element, test_elements, invert=False):
 in1d = isin
 
 
-def intersect1d(a, b): return unique(array(sorted(set(_a(a).tolist()) & set(_a(b).tolist()), key=_sort_key)))
+def intersect1d(a, b): a, b = _a(a), _a(b); r = unique(array(sorted(set(a.tolist()) & set(b.tolist()), key=_sort_key))); return r.astype(str(result_type(a, b))) if isinstance(a, _NDArray) and isinstance(b, _NDArray) else r
 def union1d(a, b): return unique(concatenate([ravel(a), ravel(b)]))
-def setdiff1d(a, b): sb = set(_a(b).tolist()); return unique(array([v for v in _a(a).tolist() if v not in sb]) if _a(a).size else _a(a))
+def setdiff1d(a, b): a = _a(a).reshape(-1); sb = set(_a(b).reshape(-1).tolist()); r = unique(array([v for v in a.tolist() if v not in sb]) if a.size else a); return r.astype(str(a.dtype)) if isinstance(a, _NDArray) else r
 
 
 def bincount(x, weights=None, minlength=0):
@@ -1595,6 +1629,7 @@ def histogram(a, bins=10, range=None, density=False, weights=None):
 
 
 def digitize(x, bins, right=False):
+    if 'complex' in str(_num_a(bins).dtype) or 'complex' in str(_num_a(x).dtype): raise TypeError('x may not be complex')
     b = _num_a(bins).astype('float64')
     return searchsorted(b, _num_a(x).astype('float64'), 'left' if right else 'right')
 
