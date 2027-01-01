@@ -1,0 +1,384 @@
+# Cases for vectorphile.statsmodels: 'name | expression'.  Every expression is evaluated by statsmodels itself
+# (scripts/make_statsmodels_reference.py stores what it returns) and by vectorphile.statsmodels (tests/test_statsmodels.py).
+# The names np, pd, sm, M and the data makers X, Y, ... come from tests/statsmodels_harness.py.
+
+# tol=1e-8 linear regression
+ols_params | sm.OLS(Y(), X()).fit().params
+ols_everything | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.rsquared, r.rsquared_adj, r.fvalue, r.f_pvalue, r.llf, r.aic, r.bic, r.ssr, r.ess, r.centered_tss, r.uncentered_tss, r.mse_model, r.mse_resid, r.mse_total, r.scale, r.df_model, r.df_resid, r.nobs, r.condition_number])(sm.OLS(Y(), X()).fit())
+ols_residuals | (lambda r: [r.resid, r.fittedvalues, r.wresid, r.resid_pearson])(sm.OLS(Y(), X()).fit())
+ols_conf_int | (lambda r: [r.conf_int(), r.conf_int(0.1), r.conf_int(alpha=0.01)])(sm.OLS(Y(), X()).fit())
+ols_covariance | (lambda r: [r.cov_params(), r.normalized_cov_params, r.eigenvals, r.cov_params(r_matrix=np.eye(4)[1:3]), r.cov_params(column=[0, 2])])(sm.OLS(Y(), X()).fit())
+ols_no_constant | (lambda r: [r.params, r.bse, r.rsquared, r.rsquared_adj, r.fvalue, r.f_pvalue, r.llf, r.aic, r.bic, r.ess, r.mse_total, r.df_model, r.df_resid])(sm.OLS(Y(), N(60, 1, 3)).fit())
+ols_one_column | (lambda r: [r.params, r.bse, r.rsquared, r.fvalue, r.llf])(sm.OLS(Y(40, 1, 2), X(40, 1, 2)).fit())
+ols_constant_only | (lambda r: [r.params, r.bse, r.rsquared, r.llf, r.aic, r.df_model, r.df_resid])(sm.OLS(Y(), np.ones((60, 1))).fit())
+ols_constant_last | (lambda r: [r.params, r.bse, r.rsquared, r.fvalue, r.model.exog_names])(sm.OLS(Y(), sm.add_constant(N(60, 1, 3), prepend=False)).fit())
+ols_names | [sm.OLS(Y(), X()).exog_names, sm.OLS(Y(), N(60, 1, 3)).exog_names, sm.OLS(Y(), X()).endog_names]
+ols_hc_standard_errors | (lambda r: [r.HC0_se, r.HC1_se, r.HC2_se, r.HC3_se, r.cov_HC0, r.cov_HC3])(sm.OLS(Y(), X()).fit())
+ols_fit_hc0 | (lambda r: [r.bse, r.tvalues, r.pvalues, r.fvalue, r.f_pvalue, r.conf_int(), r.use_t])(sm.OLS(Y(), X()).fit(cov_type='HC0'))
+ols_fit_hc1 | (lambda r: [r.bse, r.tvalues, r.pvalues, r.fvalue, r.f_pvalue, r.conf_int(), r.use_t])(sm.OLS(Y(), X()).fit(cov_type='HC1'))
+ols_fit_hc3_with_t | (lambda r: [r.bse, r.pvalues, r.fvalue, r.f_pvalue, r.conf_int(), r.use_t])(sm.OLS(Y(), X()).fit(cov_type='HC3', use_t=True))
+ols_robust_afterwards | (lambda r: [r.bse, r.pvalues, r.use_t, r.fvalue])(sm.OLS(Y(), X()).fit().get_robustcov_results('HC2'))
+ols_hac | (lambda r: [r.bse, r.pvalues, r.fvalue, r.f_pvalue])(sm.OLS(Y(), X()).fit(cov_type='HAC', cov_kwds={'maxlags': 3}))
+ols_hac_corrected | (lambda r: [r.bse, r.pvalues])(sm.OLS(Y(), X()).fit(cov_type='HAC', cov_kwds={'maxlags': 5, 'use_correction': True}))
+ols_hac_uniform | (lambda r: [r.bse])(sm.OLS(Y(), X()).fit(cov_type='HAC', cov_kwds={'maxlags': 2, 'kernel': 'uniform'}))
+ols_cluster | (lambda r: [r.bse, r.tvalues, r.pvalues, r.conf_int(), r.fvalue, r.f_pvalue])(sm.OLS(Y(), X()).fit(cov_type='cluster', cov_kwds={'groups': G()}))
+ols_cluster_uncorrected | (lambda r: [r.bse, r.pvalues])(sm.OLS(Y(), X()).fit(cov_type='cluster', cov_kwds={'groups': G(), 'use_correction': False, 'df_correction': False}))
+ols_fixed_scale | (lambda r: [r.bse, r.pvalues])(sm.OLS(Y(), X()).fit(cov_type='fixed scale', cov_kwds={'scale': 2.0}))
+ols_qr | (lambda r: [r.params, r.bse, r.rsquared])(sm.OLS(Y(), X()).fit(method='qr'))
+ols_t_test | (lambda t: [t.effect, t.sd, t.tvalue, t.pvalue, t.conf_int(), t.df_denom])(sm.OLS(Y(), X()).fit().t_test([0, 1, -1, 0]))
+ols_t_test_rows | (lambda t: [t.effect, t.sd, t.tvalue, t.pvalue, t.conf_int(0.1)])(sm.OLS(Y(), X()).fit().t_test(np.eye(4)))
+ols_t_test_text | (lambda t: [t.effect, t.sd, t.tvalue, t.pvalue])(sm.OLS(Y(), X()).fit().t_test('x1 = x2'))
+ols_t_test_text_value | (lambda t: [t.effect, t.sd, t.tvalue, t.pvalue])(sm.OLS(Y(), X()).fit().t_test('x1 + 2*x2 = 1, const = 0.5'))
+ols_f_test | (lambda t: [t.fvalue, t.pvalue, t.df_num, t.df_denom])(sm.OLS(Y(), X()).fit().f_test(np.eye(4)[1:]))
+ols_f_test_text | (lambda t: [t.fvalue, t.pvalue, t.df_num])(sm.OLS(Y(), X()).fit().f_test('x1 = 0, x3 = 0'))
+ols_f_test_chain | (lambda t: [t.fvalue, t.pvalue, t.df_num])(sm.OLS(Y(), X()).fit().f_test('x1 = x2 = x3'))
+ols_wald_chi2 | (lambda t: [t.statistic, t.pvalue, t.df_denom])(sm.OLS(Y(), X()).fit().wald_test(np.eye(4)[1:], use_f=False, scalar=True))
+ols_wald_robust | (lambda t: [t.statistic, t.pvalue])(sm.OLS(Y(), X()).fit(cov_type='HC1').wald_test(np.eye(4)[1:3], scalar=True))
+ols_predict | (lambda r: [r.predict(X(10, 3, 5)), r.predict(), r.model.predict(r.params, X(4, 3, 6))])(sm.OLS(Y(), X()).fit())
+ols_prediction | (lambda p: [p.predicted_mean, p.se_mean, p.se_obs, p.conf_int(), p.conf_int(obs=True, alpha=0.1), p.var_pred_mean])(sm.OLS(Y(), X()).fit().get_prediction(X(10, 3, 5)))
+ols_prediction_in_sample | (lambda p: [p.predicted_mean, p.se_mean, p.se_obs])(sm.OLS(Y(), X()).fit().get_prediction())
+ols_prediction_frame | (lambda f: [list(f.columns), f.to_numpy()])(sm.OLS(Y(), X()).fit().get_prediction(X(5, 3, 5)).summary_frame(alpha=0.1))
+ols_influence | (lambda i: [i.hat_matrix_diag, i.resid_studentized_internal, i.resid_studentized_external, i.cooks_distance[0], i.cooks_distance[1], i.dffits[0], i.dffits[1], i.dffits_internal[0], i.dfbetas, i.dfbeta, i.cov_ratio, i.resid_press, i.ess_press, i.resid_std, i.sigma2_not_obsi, i.influence])(sm.OLS(Y(), X()).fit().get_influence())
+ols_influence_frame | (lambda f: [list(f.columns), f.to_numpy()])(sm.OLS(Y(30, 2, 4), X(30, 2, 4)).fit().get_influence().summary_frame())
+ols_outlier_test | sm.OLS(Y(), X()).fit().outlier_test()
+ols_compare_nested | (lambda full, small: [full.compare_f_test(small), full.compare_lr_test(small)])(sm.OLS(Y(), X()).fit(), sm.OLS(Y(), X()[:, :2]).fit())
+ols_likelihood | (lambda m, r: [m.loglike(r.params), m.loglike(r.params, scale=0.3), m.score(r.params + 0.1), m.score(r.params, scale=0.3), m.hessian(r.params, scale=0.3)])(sm.OLS(Y(), X()), sm.OLS(Y(), X()).fit())
+ols_info_criteria | (lambda r: [r.info_criteria('aic'), r.info_criteria('bic'), r.info_criteria('aicc'), r.info_criteria('hqic'), r.info_criteria('aic', dk_params=1)])(sm.OLS(Y(), X()).fit())
+ols_missing_dropped | (lambda y: [sm.OLS(y, X(), missing='drop').fit().params, sm.OLS(y, X(), missing='drop').fit().nobs])(np.where(np.arange(60) % 9 == 4, np.nan, Y()))
+ols_elastic_net | sm.OLS(Y(), X()).fit_regularized(alpha=0.1, L1_wt=0.5).params
+ols_lasso | sm.OLS(Y(), X()).fit_regularized(alpha=0.3, L1_wt=1.0).params
+ols_lasso_refit | sm.OLS(Y(), X()).fit_regularized(alpha=0.5, L1_wt=1.0, refit=True).params
+ols_ridge | sm.OLS(Y(), X()).fit_regularized(alpha=0.2, L1_wt=0.0).params
+ols_elastic_net_per_coefficient | sm.OLS(Y(), X()).fit_regularized(alpha=np.asarray([0.0, 0.1, 0.2, 0.4]), L1_wt=0.7).params
+wls_everything | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.rsquared, r.rsquared_adj, r.fvalue, r.f_pvalue, r.llf, r.aic, r.bic, r.ssr, r.ess, r.centered_tss, r.uncentered_tss, r.scale, r.resid, r.wresid, r.fittedvalues, r.HC1_se])(sm.WLS(Y(), X(), weights=W()).fit())
+wls_prediction | (lambda r: [r.get_prediction().se_obs, r.get_prediction(X(6, 3, 5)).se_obs, r.get_prediction(X(6, 3, 5), weights=W(6, 2)).se_obs])(sm.WLS(Y(), X(), weights=W()).fit())
+wls_one_weight | sm.WLS(Y(), X(), weights=2.0).fit().bse
+gls_diagonal | (lambda r: [r.params, r.bse, r.rsquared, r.fvalue, r.llf, r.aic, r.centered_tss, r.resid, r.wresid])(sm.GLS(Y(), X(), sigma=W()).fit())
+gls_matrix | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.rsquared, r.rsquared_adj, r.fvalue, r.llf, r.aic, r.bic, r.centered_tss, r.ssr, r.scale])(sm.GLS(Y(), X(), sigma=np.asarray([[0.5 ** abs(i - j) for j in range(60)] for i in range(60)])).fit())
+gls_plain | (lambda r: [r.params, r.bse, r.llf])(sm.GLS(Y(), X()).fit())
+glsar_fit | (lambda m: (lambda r: [r.params, r.bse, m.rho, r.rsquared, r.llf])(m.iterative_fit(maxiter=6)))(sm.GLSAR(AR(80, 3) + Y(80), X(80), rho=1))
+glsar_order_2 | (lambda m: (lambda r: [r.params, r.bse, m.rho])(m.iterative_fit(maxiter=4)))(sm.GLSAR(AR(80, 3) + Y(80), X(80), rho=2))
+glsar_given_rho | (lambda r: [r.params, r.bse, r.nobs])(sm.GLSAR(Y(), X(), rho=[0.5, -0.2]).fit())
+yule_walker | [M('regression.linear_model').yule_walker(AR(), order=3), M('regression.linear_model').yule_walker(AR(), order=2, method='mle'), M('regression.linear_model').yule_walker(AR(), order=2, demean=False, df=140)]
+table_results | (lambda d: (lambda r: [list(r.params.index), r.params.to_numpy(), r.bse.to_numpy(), list(r.conf_int().columns), r.conf_int().to_numpy(), r.pvalues.to_numpy(), r.resid.to_numpy()[:5], r.model.exog_names, r.model.endog_names])(sm.OLS(d['y'], sm.add_constant(d[['x1', 'x2', 'x3']])).fit()))(DF())
+
+# tol=1e-10 helpers
+add_constant_array | [sm.add_constant(N(5, 1, 2)), sm.add_constant(N(5, 1, 2), prepend=False), sm.add_constant(N(5, 1)), sm.add_constant(X(5, 2)), sm.add_constant(X(5, 2), has_constant='add')]
+add_constant_table | (lambda f: [list(f.columns), f.to_numpy()])(sm.add_constant(DF(5)[['x1', 'x2']]))
+add_constant_table_last | (lambda f: [list(f.columns), f.to_numpy()])(sm.add_constant(DF(5)[['x1', 'x2']], prepend=False))
+eval_measures | (lambda e, a, b: [e.mse(a, b), e.rmse(a, b), e.maxabs(a, b), e.meanabs(a, b), e.medianabs(a, b), e.bias(a, b), e.medianbias(a, b), e.vare(a, b), e.stde(a, b, ddof=1), e.iqr(a, b), e.rmspe(a + 5, b + 5)])(M('tools.eval_measures'), N(40, 1), N(40, 2))
+eval_measures_columns | (lambda e, a, b: [e.mse(a, b), e.rmse(a, b, axis=1), e.meanabs(a, b), e.iqr(a, b)])(M('tools.eval_measures'), N(40, 1, 3), N(40, 2, 3))
+information_criteria | (lambda e: [e.aic(-120.5, 80, 4), e.aicc(-120.5, 80, 4), e.bic(-120.5, 80, 4), e.hqic(-120.5, 80, 4), e.aic_sigma(0.8, 80, 4), e.aicc_sigma(0.8, 80, 4), e.bic_sigma(0.8, 80, 4), e.hqic_sigma(0.8, 80, 4), e.aic_sigma(0.1, 80, 4, islog=True)])(M('tools.eval_measures'))
+pinv_extended | (lambda r: [r[0], r[1]])(M('tools.tools').pinv_extended(X(8, 2)))
+
+# tol=1e-10 multiple testing
+multipletests_bonferroni | M('stats.multitest').multipletests(U(15, 3) ** 3, method='bonferroni')
+multipletests_sidak | M('stats.multitest').multipletests(U(15, 3) ** 3, method='sidak')
+multipletests_holm_sidak | M('stats.multitest').multipletests(U(15, 3) ** 3)
+multipletests_holm | M('stats.multitest').multipletests(U(15, 3) ** 3, method='holm', alpha=0.1)
+multipletests_simes_hochberg | M('stats.multitest').multipletests(U(15, 3) ** 3, method='simes-hochberg')
+multipletests_hommel | M('stats.multitest').multipletests(U(15, 3) ** 3, method='hommel')
+multipletests_fdr_bh | M('stats.multitest').multipletests(U(15, 3) ** 3, method='fdr_bh')
+multipletests_fdr_by | M('stats.multitest').multipletests(U(15, 3) ** 3, method='fdr_by')
+multipletests_fdr_tsbh | M('stats.multitest').multipletests(U(15, 3) ** 3, method='fdr_tsbh')
+multipletests_fdr_tsbky | M('stats.multitest').multipletests(U(15, 3) ** 3, method='fdr_tsbky')
+multipletests_fdr_gbs | M('stats.multitest').multipletests(U(15, 3) ** 3, method='fdr_gbs')
+multipletests_sorted | M('stats.multitest').multipletests(U(15, 3) ** 3, method='holm', returnsorted=True)
+fdrcorrection | [M('stats.multitest').fdrcorrection(U(20, 5) ** 2), M('stats.multitest').fdrcorrection(U(20, 5) ** 2, alpha=0.2, method='negcorr')]
+fdrcorrection_twostage | [M('stats.multitest').fdrcorrection_twostage(U(20, 5) ** 3), M('stats.multitest').fdrcorrection_twostage(U(20, 5) ** 3, method='bh', maxiter=3)]
+
+# tol=1e-9 tests on residuals
+durbin_watson | [M('stats.stattools').durbin_watson(N(50, 2)), M('stats.stattools').durbin_watson(AR(80)), M('stats.stattools').durbin_watson(N(50, 2, 3))]
+jarque_bera | [M('stats.stattools').jarque_bera(N(50, 2) ** 3), M('stats.stattools').jarque_bera(N(50, 2, 2))]
+omni_normtest | [M('stats.stattools').omni_normtest(N(50, 2) ** 3), M('stats.stattools').omni_normtest(N(30, 4))]
+robust_skewness | [M('stats.stattools').robust_skewness(N(50, 2) ** 3), M('stats.stattools').robust_skewness(np.exp(N(41, 5)))]
+robust_kurtosis | [M('stats.stattools').robust_kurtosis(N(50, 2) ** 3), M('stats.stattools').robust_kurtosis(np.exp(N(41, 5)), excess=False), M('stats.stattools').expected_robust_kurtosis()]
+medcouple | [M('stats.stattools').medcouple(np.exp(N(41, 5))), M('stats.stattools').medcouple(np.exp(N(40, 6))), M('stats.stattools').medcouple(np.asarray([1.0, 2.0, 2.0, 2.0, 3.0, 7.0, 9.0])), M('stats.stattools').medcouple(np.exp(N(30, 6, 2)))]
+variance_inflation | [M('stats.outliers_influence').variance_inflation_factor(X(), i) for i in range(4)]
+reset_ramsey | (lambda t: [t.fvalue, t.pvalue, t.df_num])(M('stats.outliers_influence').reset_ramsey(sm.OLS(Y() ** 2, X()).fit(), degree=3))
+
+# tol=1e-8 generalized linear models
+glm_gaussian | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.scale, r.deviance, r.null_deviance, r.pearson_chi2, r.llf, r.llnull, r.aic, r.bic, r.bic_llf, r.bic_deviance, r.df_model, r.df_resid, r.conf_int(), r.pseudo_rsquared(), r.pseudo_rsquared('mcf')])(sm.GLM(Y(), X()).fit())
+glm_binomial | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.scale, r.deviance, r.null_deviance, r.pearson_chi2, r.llf, r.llnull, r.aic, r.bic, r.bic_deviance, r.conf_int(), r.pseudo_rsquared(), r.fit_history['iteration'], r.converged])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial()).fit())
+glm_binomial_residuals | (lambda r: [r.mu, r.fittedvalues, r.resid_response, r.resid_pearson, r.resid_deviance, r.resid_working, r.resid_anscombe])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial()).fit())
+glm_binomial_probit | (lambda r: [r.params, r.bse, r.deviance, r.llf, r.aic])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial(link=sm.families.links.Probit())).fit())
+glm_binomial_cloglog | (lambda r: [r.params, r.bse, r.deviance, r.llf])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial(link=sm.families.links.CLogLog())).fit())
+glm_binomial_loglog | (lambda r: [r.params, r.bse, r.deviance, r.llf])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial(link=sm.families.links.LogLog())).fit())
+glm_binomial_cauchy | (lambda r: [r.params, r.bse, r.deviance, r.llf])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial(link=sm.families.links.Cauchy())).fit())
+glm_binomial_counts | (lambda r: [r.params, r.bse, r.deviance, r.null_deviance, r.pearson_chi2, r.llf, r.llnull, r.aic, r.resid_pearson, r.resid_deviance, r.resid_response, r.mu])(sm.GLM(np.column_stack([np.floor(U(40, 2) * 8), 2 + np.floor(U(40, 3) * 6)]), X(40, 2, 6), family=sm.families.Binomial()).fit())
+glm_poisson | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.scale, r.deviance, r.null_deviance, r.pearson_chi2, r.llf, r.llnull, r.aic, r.bic, r.conf_int(), r.resid_pearson, r.resid_deviance, r.resid_anscombe, r.resid_working])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit())
+glm_poisson_identity | (lambda r: [r.params, r.bse, r.deviance])(sm.GLM(YC() + 4, X(80, 2, 4), family=sm.families.Poisson(link=sm.families.links.Identity())).fit())
+glm_poisson_sqrt | (lambda r: [r.params, r.bse, r.deviance])(sm.GLM(YC() + 1, X(80, 2, 4), family=sm.families.Poisson(link=sm.families.links.Sqrt())).fit())
+glm_poisson_offset | (lambda r: [r.params, r.bse, r.deviance, r.null_deviance, r.llf, r.llnull, r.mu[:5]])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson(), offset=U(80, 11)).fit())
+glm_poisson_exposure | (lambda r: [r.params, r.bse, r.deviance, r.null_deviance, r.llf, r.predict(X(5, 2, 9), exposure=U(5, 12, 1, 3)), r.predict(X(5, 2, 9))])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson(), exposure=U(80, 11, 0.5, 3.0)).fit())
+glm_poisson_freq_weights | (lambda r: [r.params, r.bse, r.deviance, r.null_deviance, r.pearson_chi2, r.llf, r.aic, r.bic, r.df_resid, r.df_model])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson(), freq_weights=1 + np.floor(U(80, 13) * 3)).fit())
+glm_poisson_var_weights | (lambda r: [r.params, r.bse, r.deviance, r.pearson_chi2, r.llf, r.resid_pearson, r.resid_deviance])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson(), var_weights=W(80)).fit())
+glm_poisson_scale_x2 | (lambda r: [r.params, r.bse, r.scale, r.pvalues, r.llf])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(scale='x2'))
+glm_poisson_scale_dev | (lambda r: [r.bse, r.scale])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(scale='dev'))
+glm_poisson_scale_number | (lambda r: [r.bse, r.scale])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(scale=1.7))
+glm_poisson_robust | (lambda r: [r.bse, r.pvalues, r.conf_int()])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(cov_type='HC0'))
+glm_poisson_robust_hc1 | (lambda r: [r.bse])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(cov_type='HC1'))
+glm_poisson_cluster | (lambda r: [r.bse, r.pvalues])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(cov_type='cluster', cov_kwds={'groups': G(80, 8)}))
+glm_poisson_hac | (lambda r: [r.bse])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(cov_type='HAC', cov_kwds={'maxlags': 2}))
+glm_gamma | (lambda r: [r.params, r.bse, r.scale, r.deviance, r.null_deviance, r.pearson_chi2, r.llf, r.llnull, r.aic, r.bic, r.resid_pearson, r.resid_deviance, r.resid_anscombe])(sm.GLM(YP(), X(80, 2, 5), family=sm.families.Gamma(link=sm.families.links.Log())).fit())
+glm_gamma_inverse | (lambda r: [r.params, r.bse, r.scale, r.deviance, r.llf])(sm.GLM(YP() + 2, X(80, 2, 5), family=sm.families.Gamma()).fit())
+glm_gamma_robust | (lambda r: [r.bse])(sm.GLM(YP(), X(80, 2, 5), family=sm.families.Gamma(link=sm.families.links.Log())).fit(cov_type='HC0'))
+glm_inverse_gaussian | (lambda r: [r.params, r.bse, r.scale, r.deviance, r.null_deviance, r.llf, r.aic, r.resid_anscombe])(sm.GLM(YP(), X(80, 2, 5), family=sm.families.InverseGaussian(link=sm.families.links.Log())).fit())
+glm_negative_binomial | (lambda r: [r.params, r.bse, r.scale, r.deviance, r.null_deviance, r.pearson_chi2, r.llf, r.llnull, r.aic, r.resid_deviance])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.NegativeBinomial(alpha=0.5)).fit())
+glm_tweedie | (lambda r: [r.params, r.bse, r.scale, r.deviance, r.null_deviance, r.pearson_chi2, r.resid_anscombe])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Tweedie(var_power=1.5)).fit())
+glm_tweedie_eql | (lambda r: [r.params, r.llf, r.aic])(sm.GLM(YC() + 1, X(80, 2, 4), family=sm.families.Tweedie(var_power=1.5, eql=True)).fit())
+glm_gaussian_log | (lambda r: [r.params, r.bse, r.scale, r.deviance, r.llf, r.aic])(sm.GLM(YP(), X(80, 2, 5), family=sm.families.Gaussian(link=sm.families.links.Log())).fit())
+glm_start_params | (lambda r: [r.params, r.fit_history['iteration']])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit(start_params=[0.1, 0.2, -0.1]))
+glm_predict | (lambda r: [r.predict(X(6, 2, 9)), r.predict(X(6, 2, 9), which='linear'), r.predict(), r.model.predict(r.params, X(3, 2, 9), which='var_unscaled')])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit())
+glm_prediction | (lambda p: [p.predicted_mean, p.se_mean, p.conf_int(), p.conf_int(alpha=0.1, method='delta')])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit().get_prediction(X(6, 2, 9)))
+glm_prediction_frame | (lambda f: [list(f.columns), f.to_numpy()])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial()).fit().get_prediction(X(4, 2, 9)).summary_frame())
+glm_tests | (lambda r: [(lambda t: [t.effect, t.sd, t.pvalue])(r.t_test([0, 1, -1])), (lambda t: [t.statistic, t.pvalue])(r.wald_test(np.eye(3)[1:], scalar=True)), (lambda t: [t.fvalue, t.pvalue])(r.f_test(np.eye(3)[1:]))])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit())
+glm_model_functions | (lambda m, r: [m.loglike(r.params), m.loglike(r.params + 0.05, scale=1.3), m.score(r.params + 0.05), m.hessian(r.params), m.hessian(r.params, observed=False), m.score_obs(r.params)[:3], m.information(r.params)])(sm.GLM(YP(), X(80, 2, 5), family=sm.families.Gamma(link=sm.families.links.Log())), sm.GLM(YP(), X(80, 2, 5), family=sm.families.Gamma(link=sm.families.links.Log())).fit())
+glm_hat_matrix | sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit().get_hat_matrix_diag()
+glm_info_criteria | (lambda r: [r.info_criteria('aic'), r.info_criteria('bic'), r.info_criteria('qaic', scale=1.4), r.info_criteria('aic', dk_params=1)])(sm.GLM(YC(), X(80, 2, 4), family=sm.families.Poisson()).fit())
+links | [(lambda k, p: [k(p), k.inverse(k(p)), k.deriv(p), k.deriv2(p), k.inverse_deriv(k(p)), k.inverse_deriv2(k(p))])(k, U(7, 3, 0.05, 0.95)) for k in (sm.families.links.Logit(), sm.families.links.Probit(), sm.families.links.CLogLog(), sm.families.links.LogLog(), sm.families.links.Cauchy(), sm.families.links.Log(), sm.families.links.LogC(), sm.families.links.Identity(), sm.families.links.InversePower(), sm.families.links.InverseSquared(), sm.families.links.Sqrt(), sm.families.links.Power(power=1.5), sm.families.links.NegativeBinomial(alpha=0.7))]
+variance_functions | [(lambda f, mu: [f.variance(mu), f.variance.deriv(mu), f.weights(mu), f.starting_mu(mu)])(f, U(6, 4, 0.1, 0.9)) for f in (sm.families.Gaussian(), sm.families.Binomial(), sm.families.Poisson(), sm.families.Gamma(), sm.families.InverseGaussian(), sm.families.NegativeBinomial(alpha=0.5), sm.families.Tweedie(var_power=1.3))]
+family_functions | [(lambda f, y, mu: [f.deviance(y, mu), f.loglike(y, mu, scale=1.2), f.resid_dev(y, mu), f.resid_anscombe(y, mu), f.deviance(y, mu, var_weights=W(6), freq_weights=W(6, 3)), f.loglike(y, mu, var_weights=W(6), freq_weights=W(6, 3), scale=0.8)])(f, U(6, 5, 0.2, 3.0), U(6, 4, 0.3, 2.5)) for f in (sm.families.Gaussian(), sm.families.Poisson(), sm.families.Gamma(), sm.families.InverseGaussian(), sm.families.NegativeBinomial(alpha=0.5))]
+
+# tol=1e-5 generalized linear models fitted by an optimizer
+glm_newton | (lambda r: [r.params, r.bse, r.llf])(sm.GLM(YP(), X(80, 2, 5), family=sm.families.Gamma(link=sm.families.links.Log())).fit(method='newton'))
+glm_bfgs_probit | (lambda r: [r.params, r.bse])(sm.GLM(YB(), X(80, 2, 3), family=sm.families.Binomial(link=sm.families.links.Probit())).fit(method='bfgs'))
+
+# tol=1e-8 models of zeros and ones, and of counts
+logit_everything | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.llf, r.aic, r.bic, r.df_model, r.df_resid, r.nobs, r.conf_int(), r.cov_params(), r.mle_retvals['iterations'], r.mle_retvals['converged'], r.fittedvalues[:5]])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0))
+logit_residuals | (lambda r: [r.resid_dev, r.resid_pearson, r.resid_response, r.resid_generalized, r.pred_table(), r.pred_table(0.3), r.predict()[:6]])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0))
+logit_predict | (lambda r: [r.predict(X(5, 2, 9)), r.predict(X(5, 2, 9), which='linear'), r.model.predict(r.params, X(3, 2, 9), which='var'), r.model.cdf(np.asarray([-1.0, 0.0, 2.0])), r.model.pdf(np.asarray([-1.0, 0.0, 2.0]))])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0))
+logit_model_functions | (lambda m: [m.loglike([0.1, 0.5, -0.3]), m.score([0.1, 0.5, -0.3]), m.hessian([0.1, 0.5, -0.3]), m.score_obs([0.1, 0.5, -0.3])[:3], m.loglikeobs([0.1, 0.5, -0.3])[:3]])(sm.Logit(YB(), X(80, 2, 3)))
+logit_robust | (lambda r: [r.bse, r.pvalues])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0, cov_type='HC0'))
+logit_cluster | (lambda r: [r.bse, r.pvalues])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0, cov_type='cluster', cov_kwds={'groups': G(80, 8)}))
+logit_tests | (lambda r: [(lambda t: [t.effect, t.sd, t.pvalue])(r.t_test([0, 1, 1])), (lambda t: [t.statistic, t.pvalue])(r.wald_test('x1 = 0, x2 = 0', scalar=True))])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0))
+logit_offset | (lambda r: [r.params, r.bse, r.llf])(sm.Logit(YB(), X(80, 2, 3), offset=U(80, 21)).fit(disp=0))
+logit_table | (lambda d: (lambda r: [list(r.params.index), r.params.to_numpy(), r.bse.to_numpy()])(sm.Logit((d['y'].to_numpy() > 0.8).astype('float64'), sm.add_constant(d[['x1', 'x2']])).fit(disp=0)))(DF(80, 2, 3))
+probit_everything | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.llf, r.aic, r.bic, r.conf_int(), r.resid_dev, r.resid_pearson, r.resid_generalized, r.pred_table()])(sm.Probit(YB(), X(80, 2, 3)).fit(disp=0))
+probit_model_functions | (lambda m: [m.loglike([0.1, 0.5, -0.3]), m.score([0.1, 0.5, -0.3]), m.hessian([0.1, 0.5, -0.3]), m.score_obs([0.1, 0.5, -0.3])[:3]])(sm.Probit(YB(), X(80, 2, 3)))
+poisson_everything | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.llf, r.aic, r.bic, r.df_model, r.df_resid, r.conf_int(), r.resid[:6], r.resid_pearson[:6], r.predict()[:6], r.fittedvalues[:6]])(sm.Poisson(YC(), X(80, 2, 4)).fit(disp=0))
+poisson_offset_exposure | (lambda r: [r.params, r.bse, r.llf, r.predict()[:4], r.predict(X(4, 2, 9)), r.predict(X(4, 2, 9), exposure=U(4, 12, 1, 3), offset=U(4, 13)), r.predict(X(4, 2, 9), which='linear')])(sm.Poisson(YC(), X(80, 2, 4), offset=U(80, 11), exposure=U(80, 12, 0.5, 3.0)).fit(disp=0))
+poisson_robust | (lambda r: [r.bse, r.pvalues])(sm.Poisson(YC(), X(80, 2, 4)).fit(disp=0, cov_type='HC1'))
+poisson_model_functions | (lambda m: [m.loglike([0.3, 0.4, -0.2]), m.score([0.3, 0.4, -0.2]), m.hessian([0.3, 0.4, -0.2]), m.score_obs([0.3, 0.4, -0.2])[:3], m.loglikeobs([0.3, 0.4, -0.2])[:3]])(sm.Poisson(YC(), X(80, 2, 4)))
+mnlogit_everything | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.llf, r.llnull, r.prsquared, r.llr, r.llr_pvalue, r.aic, r.bic, r.df_model, r.df_resid, r.conf_int(), r.pred_table(), r.predict()[:5], r.predict(X(3, 2, 9))])(sm.MNLogit(np.floor(U(120, 31) * 2.2 + YB(120, 2, 6)), X(120, 2, 6)).fit(disp=0))
+mnlogit_model_functions | (lambda m: [m.loglike(np.asarray([[0.1, -0.2, 0.3], [0.3, 0.1, -0.1], [-0.2, 0.4, 0.2]])), m.score(np.asarray([[0.1, -0.2, 0.3], [0.3, 0.1, -0.1], [-0.2, 0.4, 0.2]])), m.hessian(np.asarray([[0.1, -0.2, 0.3], [0.3, 0.1, -0.1], [-0.2, 0.4, 0.2]]))])(sm.MNLogit(np.floor(U(120, 31) * 2.2 + YB(120, 2, 6)), X(120, 2, 6)))
+
+# tol=1e-6 null models, marginal effects and the negative binomial (statsmodels finds these with numerical optimizers)
+logit_null | (lambda r: [r.llnull, r.prsquared, r.llr, r.llr_pvalue])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0))
+probit_null | (lambda r: [r.llnull, r.prsquared, r.llr, r.llr_pvalue])(sm.Probit(YB(), X(80, 2, 3)).fit(disp=0))
+poisson_null | (lambda r: [r.llnull, r.prsquared, r.llr, r.llr_pvalue])(sm.Poisson(YC(), X(80, 2, 4)).fit(disp=0))
+poisson_null_exposure | (lambda r: [r.llnull, r.prsquared])(sm.Poisson(YC(), X(80, 2, 4), exposure=U(80, 12, 0.5, 3.0)).fit(disp=0))
+logit_margins | (lambda m: [m.margeff, m.margeff_se, m.tvalues, m.pvalues, m.conf_int()])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff())
+logit_margins_at_mean | (lambda m: [m.margeff, m.margeff_se])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff(at='mean'))
+logit_margins_at_median | (lambda m: [m.margeff, m.margeff_se])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff(at='median'))
+logit_margins_at_zero | (lambda m: [m.margeff, m.margeff_se])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff(at='zero'))
+logit_margins_eyex | (lambda m: [m.margeff, m.margeff_se])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff(method='eyex'))
+logit_margins_dyex | (lambda m: [m.margeff, m.margeff_se])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff(method='dyex'))
+logit_margins_eydx | (lambda m: [m.margeff, m.margeff_se])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff(method='eydx'))
+logit_margins_frame | (lambda f: [list(f.columns), f.to_numpy()])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff().summary_frame())
+probit_margins | (lambda m: [m.margeff, m.margeff_se, m.pvalues])(sm.Probit(YB(), X(80, 2, 3)).fit(disp=0).get_margeff())
+poisson_margins | (lambda m: [m.margeff, m.margeff_se, m.pvalues, m.conf_int(0.1)])(sm.Poisson(YC(), X(80, 2, 4)).fit(disp=0).get_margeff())
+mnlogit_margins | (lambda m: [m.margeff, m.margeff_se])(sm.MNLogit(np.floor(U(120, 31) * 2.2 + YB(120, 2, 6)), X(120, 2, 6)).fit(disp=0).get_margeff())
+logit_prediction | (lambda p: [p.predicted, p.se, p.conf_int()])(sm.Logit(YB(), X(80, 2, 3)).fit(disp=0).get_prediction(X(5, 2, 9)))
+poisson_prediction | (lambda p: [p.predicted, p.se, p.conf_int()])(sm.Poisson(YC(), X(80, 2, 4)).fit(disp=0).get_prediction(X(5, 2, 9)))
+
+# tol=2e-4 the negative binomial (statsmodels stops its BFGS search early)
+negative_binomial | (lambda r: [r.params, r.bse, r.llf, r.aic, r.bic, r.df_model, r.df_resid, r.lnalpha, r.lnalpha_std_err, r.predict()[:5]])(sm.NegativeBinomial(np.floor(YC(150, 2, 4) * (0.4 + 1.6 * U(150, 41))), X(150, 2, 4)).fit(disp=0, maxiter=500))
+negative_binomial_null | (lambda r: [r.llnull, r.prsquared, r.llr])(sm.NegativeBinomial(np.floor(YC(150, 2, 4) * (0.4 + 1.6 * U(150, 41))), X(150, 2, 4)).fit(disp=0, maxiter=500))
+negative_binomial_nb1 | (lambda r: [r.params, r.llf])(sm.NegativeBinomial(np.floor(YC(150, 2, 4) * (0.4 + 1.6 * U(150, 41))), X(150, 2, 4), loglike_method='nb1').fit(disp=0, maxiter=500))
+negative_binomial_geometric | (lambda r: [r.params, r.bse, r.llf, r.aic])(sm.NegativeBinomial(np.floor(YC(150, 2, 4) * (0.4 + 1.6 * U(150, 41))), X(150, 2, 4), loglike_method='geometric').fit(disp=0, maxiter=500))
+
+# tol=1e-8 time series: lags, autocorrelation, unit roots
+lagmat | (lambda t, x: [t.lagmat(x, 3), t.lagmat(x, 2, trim='both'), t.lagmat(x, 2, trim='backward', original='in'), t.lagmat(x, 2, trim='none'), list(t.lagmat(x, 2, original='sep')), t.lagmat(N(8, 2, 2), 2, trim='both', original='in')])(M('tsa.tsatools'), N(8, 1))
+lagmat2ds | [M('tsa.tsatools').lagmat2ds(N(9, 3, 2), 2), M('tsa.tsatools').lagmat2ds(N(9, 3, 2), 2, trim='both', dropex=1), M('tsa.tsatools').lagmat2ds(N(9, 3, 2), 1, 3, trim='both')]
+add_trend | (lambda t, x: [t.add_trend(x, 'c'), t.add_trend(x, 't'), t.add_trend(x, 'ct', prepend=True), t.add_trend(x, 'ctt'), t.add_trend(X(6, 2), 'ct'), t.add_trend(X(6, 2), 'c', has_constant='add')])(M('tsa.tsatools'), N(6, 1, 2))
+add_trend_table | (lambda f: [list(f.columns), f.to_numpy()])(M('tsa.tsatools').add_trend(DF(5)[['x1', 'x2']], 'ct'))
+detrend | (lambda t: [t.detrend(AR(30)), t.detrend(AR(30), order=0), t.detrend(AR(30), order=2), t.detrend(N(12, 3, 2), order=1), t.detrend(N(12, 3, 2), order=1, axis=1)])(M('tsa.tsatools'))
+unintegrate | (lambda t, x: [t.unintegrate(np.diff(x, 2), t.unintegrate_levels(x, 2)), t.unintegrate_levels(x, 2), t.unintegrate(np.diff(x), [float(x[0])])])(M('tsa.tsatools'), AR(12, 4, unit=True))
+acovf | (lambda s: [s.acovf(AR()), s.acovf(AR(), adjusted=True)[:20], s.acovf(AR(), demean=False, nlag=6), s.acovf(AR(), fft=False, nlag=5), s.acovf(AR(), adjusted=True, fft=False, nlag=5)])(M('tsa.stattools'))
+acovf_missing | (lambda s, x: [s.acovf(x, missing='drop', nlag=4), s.acovf(x, missing='conservative', nlag=4), s.acovf(x, missing='conservative', adjusted=True, nlag=4), s.acovf(x, missing='conservative', fft=False, nlag=4, adjusted=True)])(M('tsa.stattools'), np.where(np.arange(150) % 17 == 5, np.nan, AR()))
+acf | (lambda s: [s.acf(AR()), s.acf(AR(), nlags=8, adjusted=True), s.acf(AR(), nlags=5, fft=False)])(M('tsa.stattools'))
+acf_intervals | (lambda s: [list(s.acf(AR(), nlags=6, alpha=0.05, result_object=False)), list(s.acf(AR(), nlags=6, alpha=0.1, bartlett_confint=False, result_object=False)), list(s.acf(AR(), nlags=6, qstat=True, result_object=False)), list(s.acf(AR(), nlags=6, qstat=True, alpha=0.05))])(M('tsa.stattools'))
+acf_result_object | (lambda r: [r.acf, r.confint, r.qstat, r.pvalues])(M('tsa.stattools').acf(AR(), nlags=5, alpha=0.05, result_object=True))
+q_stat | list(M('tsa.stattools').q_stat(M('tsa.stattools').acf(AR(), nlags=8)[1:], 150))
+pacf_methods | (lambda s: [s.pacf(AR(), nlags=8, method=m) for m in ('ywadjusted', 'yw', 'ywm', 'ywmle', 'ols', 'ols-inefficient', 'ols-adjusted', 'ld', 'ldadjusted', 'ldb', 'ldbiased', 'burg')])(M('tsa.stattools'))
+pacf_default | [M('tsa.stattools').pacf(AR()), list(M('tsa.stattools').pacf(AR(), nlags=5, alpha=0.05))]
+pacf_pieces | (lambda s: [s.pacf_yw(AR(), 5), s.pacf_yw(AR(), 5, method='mle'), s.pacf_ols(AR(), 5), s.pacf_ols(AR(), 5, efficient=False, adjusted=True), list(s.pacf_burg(AR(), 5)), list(s.pacf_burg(AR(), 5, demean=False))])(M('tsa.stattools'))
+levinson_durbin | (lambda s: [list(s.levinson_durbin(AR(), nlags=4)), list(s.levinson_durbin(s.acovf(AR(), adjusted=True, fft=False), nlags=5, isacov=True)), list(s.levinson_durbin_pacf(s.pacf(AR(), nlags=6))), list(s.levinson_durbin_pacf(s.pacf(AR(), nlags=6), nlags=4))])(M('tsa.stattools'))
+ccf | (lambda s: [s.ccovf(AR(80, 1), AR(80, 2)), s.ccovf(AR(80, 1), AR(80, 2), adjusted=False, demean=False), s.ccf(AR(80, 1), AR(80, 2))[:10], s.ccf(AR(80, 1), AR(80, 2), adjusted=False, nlags=6), list(s.ccf(AR(80, 1), AR(80, 2), nlags=5, alpha=0.05))])(M('tsa.stattools'))
+adfuller_stationary | list(M('tsa.stattools').adfuller(AR(), result_object=False))
+adfuller_unit_root | list(M('tsa.stattools').adfuller(AR(150, 7, unit=True), result_object=False))
+adfuller_trend | [list(M('tsa.stattools').adfuller(AR(150, 7, unit=True, drift=0.2), regression=r, result_object=False)) for r in ('c', 'ct', 'ctt', 'n')]
+adfuller_lag_rules | [list(M('tsa.stattools').adfuller(AR(), autolag=a, result_object=False)) for a in ('AIC', 'BIC', 't-stat')]
+adfuller_fixed_lags | [list(M('tsa.stattools').adfuller(AR(), maxlag=3, autolag=None, result_object=False)), list(M('tsa.stattools').adfuller(AR(), maxlag=0, autolag=None, regression='ct', result_object=False))]
+adfuller_result_object | (lambda r: [r.statistic, r.pvalue, r.lags, r.nobs, r.critical_values, r.icbest, list(r)])(M('tsa.stattools').adfuller(AR(), result_object=True))
+mackinnon | (lambda a: [[a.mackinnonp(t, regression=r, N=n) for t in (-5.5, -3.4, -2.1, -0.4, 1.3) for r in ('c', 'ct', 'ctt', 'n') for n in (1, 2, 4)], [a.mackinnoncrit(N=n, regression=r, nobs=k) for n in (1, 3) for r in ('c', 'ct', 'ctt') for k in (50, 500)], a.mackinnoncrit(N=2, regression='ct'), a.mackinnoncrit(N=1, regression='n', nobs=80), a.mackinnoncrit(N=1, regression='n')])(M('tsa.adfvalues'))
+kpss | [list(M('tsa.stattools').kpss(AR(), regression=r, nlags=n, result_object=False)) for r in ('c', 'ct') for n in ('auto', 'legacy', 4)]
+kpss_not_stationary | [list(M('tsa.stattools').kpss(AR(150, 7, unit=True) * 0.05 + 0.02 * np.arange(150) ** 0.5, result_object=False)), (lambda r: [r.statistic, r.pvalue, r.lags, r.critical_values])(M('tsa.stattools').kpss(AR(), result_object=True))]
+coint | [list(M('tsa.stattools').coint(AR(120, 3, unit=True) + 0.5 * N(120, 9), AR(120, 3, unit=True), trend=t)) for t in ('c', 'ct', 'ctt', 'n')]
+coint_two_series | list(M('tsa.stattools').coint(AR(120, 3, unit=True) + AR(120, 5, unit=True) + 0.5 * N(120, 9), np.column_stack([AR(120, 3, unit=True), AR(120, 5, unit=True)]), maxlag=2, autolag=None))
+granger | (lambda r: [[list(r[k][0][t]) for t in ('ssr_ftest', 'ssr_chi2test', 'lrtest', 'params_ftest')] for k in (1, 2, 3)])(M('tsa.stattools').grangercausalitytests(np.column_stack([AR(100, 1) + 0.6 * np.concatenate([np.zeros(1), AR(100, 2)[:-1]]), AR(100, 2)]), 3))
+granger_listed_lags | (lambda r: [sorted(r), list(r[4][0]['ssr_ftest'])])(M('tsa.stattools').grangercausalitytests(np.column_stack([AR(100, 1), AR(100, 2)]), [2, 4]))
+innovations | (lambda s, a: [list(s.innovations_algo(a)), list(s.innovations_algo(a, nobs=8)), s.innovations_filter(AR(6, 2), s.innovations_algo(a, nobs=6)[0])])(M('tsa.stattools'), np.asarray([2.0, 0.9, 0.3, 0.05]))
+breakvar | (lambda s: [list(s.breakvar_heteroskedasticity_test(N(60, 3) * np.linspace(1, 2, 60))), list(s.breakvar_heteroskedasticity_test(N(60, 3) * np.linspace(1, 2, 60), alternative='increasing', subset_length=20)), list(s.breakvar_heteroskedasticity_test(N(60, 3), alternative='decreasing', use_f=False))])(M('tsa.stattools'))
+
+# tol=1e-8 ARMA processes in theory
+arma_acovf | (lambda p: [p.arma_acovf([1, -0.6], [1, 0.4], 8), p.arma_acovf([1, -0.5, 0.2], [1], 6, sigma2=2.0), p.arma_acovf([1], [1, 0.5, 0.3], 5), p.arma_acovf([1, -0.3, -0.2, 0.1], [1, 0.4, -0.2], 12)])(M('tsa.arima_process'))
+arma_acf_pacf | (lambda p: [p.arma_acf([1, -0.6], [1, 0.4], 8), p.arma_pacf([1, -0.6], [1, 0.4], 8), p.arma_pacf([1, -0.5, 0.2], [1], 6), p.arma_acf([1], [1, 0.7], 5)])(M('tsa.arima_process'))
+arma_impulse | (lambda p: [p.arma_impulse_response([1, -0.6], [1, 0.4], 8), p.arma2ma([1, -0.5, 0.2], [1, 0.3], 7), p.arma2ar([1, -0.5, 0.2], [1, 0.3], 7)])(M('tsa.arima_process'))
+arma_sample | (lambda p: [p.arma_generate_sample([1, -0.6], [1, 0.4], 12, distrvs=lambda size: N(size[0], 3)), p.arma_generate_sample([1, -0.6], [1, 0.4], 8, scale=2.0, distrvs=lambda size: N(size[0], 3), burnin=5)])(M('tsa.arima_process'))
+lag_polynomials | (lambda p: [list(p.lpol2index([1, 0, 0, -0.4])), p.index2lpol([1, -0.4], [0, 3]), p.lpol_fima(0.3, 8), p.lpol_fiar(0.3, 8), p.lpol_sdiff(4), list(p.deconvolve([1, 0.5, 0.2], [1, -0.4], 6)), list(p.deconvolve([1, 2, 3, 4], [1, 1]))])(M('tsa.arima_process'))
+arma_periodogram | (lambda r: [r[0], r[1]])(M('tsa.arima_process').arma_periodogram([1, -0.6], [1, 0.4], worN=16))
+arma_process | (lambda a: [a.ar, a.ma, a.arcoefs, a.macoefs, np.sort(np.abs(a.arroots)), np.abs(a.maroots), a.isstationary, a.isinvertible, a.acovf(6), a.acf(6), a.pacf(6), a.impulse_response(6), a.arma2ma(5), a.arma2ar(5)])(M('tsa.arima_process').ArmaProcess([1, -0.5, 0.2], [1, 0.4]))
+arma_process_made | (lambda P: [P.from_coeffs([0.6, -0.1], [0.3]).ar, P.from_coeffs([0.6, -0.1], [0.3]).ma, P.from_roots([2.0], [1.5, -3.0]).ar, P.from_roots([2.0], [1.5, -3.0]).ma, (P([1, -0.5], [1, 0.2]) * P([1, -0.3], [1])).ar, P([1], [1, 2.5]).isinvertible, list(P([1], [1, 2.5]).invertroots())[0], P([1], [1, 2.5]).invertroots(retnew=True).ma, P([1, -1.2], [1]).isstationary])(M('tsa.arima_process').ArmaProcess)
+
+# tol=1e-8 deterministic terms and autoregression
+deterministic | (lambda d: [(lambda p: [list(p.in_sample().columns), p.in_sample().to_numpy(), p.out_of_sample(3).to_numpy()])(d.DeterministicProcess(range(9), constant=True, order=2, seasonal=True, period=4)), (lambda p: [list(p.in_sample().columns), p.in_sample().to_numpy(), p.out_of_sample(3).to_numpy(), p.range(7, 11).to_numpy()])(d.DeterministicProcess(range(9), order=1, seasonal=True, period=3)), (lambda p: [list(p.in_sample().columns), p.in_sample().to_numpy(), p.out_of_sample(2).to_numpy()])(d.DeterministicProcess(range(8), constant=True, fourier=2, period=6.5))])(M('tsa.deterministic'))
+autoreg | (lambda r: [r.params, r.bse, r.tvalues, r.pvalues, r.conf_int(), r.llf, r.aic, r.bic, r.hqic, r.aicc, r.fpe, r.sigma2, r.nobs, r.df_model, r.resid[:5], r.fittedvalues[:5], np.sort(np.abs(r.roots)), r.cov_params()])(M('tsa.ar_model').AutoReg(AR(), 3).fit())
+autoreg_trends | [(lambda r: [r.params, r.bse, r.llf, r.aic, r.df_model, r.nobs])(M('tsa.ar_model').AutoReg(AR(150, 7, drift=0.1), 2, trend=t).fit()) for t in ('n', 'c', 't', 'ct', 'ctt')]
+autoreg_seasonal | (lambda m: [list(m.exog_names), m.fit().params, m.fit().bse, m.fit().llf, m.fit().forecast(6)])(M('tsa.ar_model').AutoReg(SEAS(), 2, seasonal=True, period=12, trend='ct'))
+autoreg_seasonal_no_constant | (lambda m: [list(m.exog_names), m.fit().params, m.fit().llf])(M('tsa.ar_model').AutoReg(SEAS(), 1, seasonal=True, period=4, trend='n'))
+autoreg_lag_list | (lambda r: [r.params, r.bse, r.llf, r.ar_lags, np.sort(np.abs(r.roots)), r.forecast(4)])(M('tsa.ar_model').AutoReg(AR(), [1, 3, 4], hold_back=6).fit())
+autoreg_exog | (lambda r: [r.params, r.bse, r.llf, r.forecast(3, exog=N(3, 21, 2)), r.predict(start=140, end=152, exog_oos=N(3, 21, 2))])(M('tsa.ar_model').AutoReg(AR() + N(150, 20, 2) @ np.asarray([0.5, -0.3]), 2, exog=N(150, 20, 2)).fit())
+autoreg_robust | [(lambda r: [r.bse, r.pvalues, r.conf_int()])(M('tsa.ar_model').AutoReg(AR(), 2).fit(cov_type=c, use_t=u)) for c, u in (('HC0', False), ('HC3', False), ('nonrobust', True), ('HC1', True))]
+autoreg_predict | (lambda r: [r.predict(), r.predict(start=0, end=10), r.predict(start=5, end=160), r.predict(start=100, end=120, dynamic=True), r.predict(start=100, end=155, dynamic=5), r.predict(start=1, end=12, dynamic=4), r.forecast(8), r.predict(start=150, end=153)])(M('tsa.ar_model').AutoReg(AR(), 3).fit())
+autoreg_prediction_intervals | (lambda p: [p.predicted_mean, p.var_pred_mean, p.se_mean, p.conf_int(), p.conf_int(alpha=0.2)])(M('tsa.ar_model').AutoReg(AR(), 2).fit().get_prediction(start=140, end=158))
+autoreg_no_lags | (lambda r: [r.params, r.llf, r.forecast(3), r.predict(start=0, end=4)])(M('tsa.ar_model').AutoReg(AR(150, 7, drift=0.1), 0, trend='ct').fit())
+ar_select_order | (lambda a: [(lambda s: [s.ar_lags, sorted(s.aic.values())[:3], sorted(s.bic.values())[:3], sorted(s.hqic.values())[:3]])(a.ar_select_order(AR(), 6, ic=c)) for c in ('aic', 'bic', 'hqic')])(M('tsa.ar_model'))
+ar_select_order_glob | (lambda s: [s.ar_lags, sorted(s.bic.values())[:4], len(s.bic)])(M('tsa.ar_model').ar_select_order(AR(150, 7) + 0.5 * np.concatenate([np.zeros(3), AR(150, 7)[:-3]]), 4, glob=True, trend='n'))
+
+# tol=1e-7 ARIMA and SARIMAX at given parameters: the Kalman filter
+arima_filter_arma | (lambda r: [r.llf, r.llf_obs[:6], r.resid[:6], r.fittedvalues[:6], r.aic, r.bic, r.hqic, r.aicc, r.nobs_effective, r.df_model, r.forecast(5), r.get_forecast(5).conf_int(), r.get_forecast(5).se_mean, r.predict(start=140, end=155), r.sse, r.mse, r.mae, np.sort(np.abs(r.arroots)), np.abs(r.maroots)])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 1)).smooth([0.1, 0.5, -0.2, 0.3, 1.2]))
+arima_filter_integrated | (lambda r: [r.llf, r.llf_obs[:6], r.resid[:6], r.fittedvalues[:6], r.aic, r.bic, r.hqic, r.nobs_effective, r.loglikelihood_burn, r.forecast(5), r.get_forecast(5).conf_int(), r.predict(start=1, end=8)])(M('tsa.arima.model').ARIMA(np.cumsum(AR()), order=(1, 1, 1)).smooth([0.5, 0.3, 1.1]))
+arima_filter_twice_integrated | (lambda r: [r.llf, r.resid[:6], r.aic, r.bic, r.nobs_effective, r.forecast(4), r.get_forecast(4).se_mean])(M('tsa.arima.model').ARIMA(np.cumsum(np.cumsum(AR(80))), order=(0, 2, 1)).smooth([-0.4, 0.9]))
+arima_filter_trend | [(lambda r: [r.llf, r.resid[:5], r.forecast(4), r.bic])(M('tsa.arima.model').ARIMA(np.cumsum(AR(100, 7, drift=0.2)), order=(1, 1, 0), trend='t').smooth([0.4, 0.5, 1.1])), (lambda r: [r.llf, r.resid[:5], r.forecast(4)])(M('tsa.arima.model').ARIMA(AR(100, 7, drift=0.2), order=(1, 0, 0), trend='ct').smooth([0.3, 0.01, 0.5, 1.1])), (lambda r: [r.llf, r.forecast(3)])(M('tsa.arima.model').ARIMA(AR(100), order=(0, 0, 2), trend='n').smooth([0.4, 0.2, 1.3]))]
+arima_filter_seasonal | [(lambda r: [r.llf, r.resid[:6], r.forecast(6), r.aic, r.bic, r.polynomial_reduced_ar, r.polynomial_reduced_ma])(M('tsa.arima.model').ARIMA(AR(120), order=(1, 0, 1), seasonal_order=(1, 0, 1, 4)).smooth([0.1, 0.5, 0.2, 0.3, -0.4, 1.2])), (lambda r: [r.llf, r.llf_obs[:8], r.resid[:8], r.forecast(6), r.get_forecast(6).se_mean, r.aic, r.bic, r.nobs_effective])(M('tsa.arima.model').ARIMA(SEAS(), order=(0, 1, 1), seasonal_order=(0, 1, 1, 4)).smooth([-0.5, -0.6, 2.0]))]
+arima_filter_seasonal_monthly | (lambda r: [r.llf, r.resid[:14], r.forecast(13), r.get_forecast(13).se_mean, r.bic])(M('tsa.arima.model').ARIMA(SEAS(), order=(1, 1, 1), seasonal_order=(1, 1, 0, 12)).smooth([0.3, -0.6, -0.4, 0.8]))
+arima_filter_exog | (lambda r: [r.llf, r.resid[:5], r.forecast(3, exog=N(3, 21, 2)), r.get_forecast(3, exog=N(3, 21, 2)).conf_int(), r.predict(start=145, end=151, exog=N(2, 21, 2)), r.bic])(M('tsa.arima.model').ARIMA(AR() + N(150, 20, 2) @ np.asarray([0.5, -0.3]), exog=N(150, 20, 2), order=(1, 0, 1), trend='ct').smooth([0.1, 0.002, 0.45, -0.25, 0.55, 0.1, 1.0]))
+arima_lag_lists | (lambda r: [r.llf, r.resid[:5], r.forecast(4), r.polynomial_ar, r.polynomial_ma, r.df_model])(M('tsa.arima.model').ARIMA(AR(), order=([1, 3], 0, [2])).smooth([0.1, 0.5, 0.1, 0.2, 1.2]))
+arima_dynamic | (lambda r: [r.predict(start=100, end=115, dynamic=True), r.predict(start=100, end=115, dynamic=5), r.get_prediction(start=120, end=155, dynamic=10).se_mean, r.predict(start=0, end=6)])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 1)).smooth([0.1, 0.5, -0.2, 0.3, 1.2]))
+arima_missing_values | (lambda r: [r.llf, r.llf_obs[3:9], r.fittedvalues[3:9], r.forecast(3), r.aic])(M('tsa.arima.model').ARIMA(np.where(np.arange(150) % 31 == 5, np.nan, AR()), order=(1, 0, 1)).smooth([0.1, 0.5, 0.3, 1.2]))
+arima_impulse_and_simulation | (lambda r: [r.impulse_responses(6), r.impulse_responses(6, orthogonalized=True), r.impulse_responses(5, cumulative=True), r.simulate(8, state_shocks=N(8, 5), initial_state=np.zeros(2)), r.simulate(6, state_shocks=N(6, 5), initial_state=np.asarray([0.5, -0.2]))])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 1), trend='n').smooth([0.5, -0.2, 0.3, 1.2]))
+arima_impulse_integrated | (lambda r: [r.impulse_responses(6), r.simulate(6, state_shocks=N(6, 5), initial_state=np.asarray([1.0, 0.2, 0.1]))])(M('tsa.arima.model').ARIMA(np.cumsum(AR()), order=(1, 1, 1)).smooth([0.5, 0.3, 1.1]))
+arima_yule_walker_burg | [(lambda r: [r.params, r.llf])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 0), trend='n').fit(method=m)) for m in ('yule_walker', 'burg')]
+sarimax_filter | [(lambda r: [r.llf, r.resid[:5], r.forecast(4), r.aic, r.bic])(M('tsa.statespace.sarimax').SARIMAX(AR(), order=(1, 0, 1), trend=t).smooth(p)) for t, p in (('n', [0.5, 0.3, 1.2]), ('c', [0.1, 0.5, 0.3, 1.2]), ('ct', [0.1, 0.002, 0.5, 0.3, 1.2]), ('t', [0.002, 0.5, 0.3, 1.2]))]
+sarimax_filter_drift | (lambda r: [r.llf, r.resid[:5], r.forecast(5), r.get_forecast(5).se_mean, r.bic, r.nobs_effective])(M('tsa.statespace.sarimax').SARIMAX(np.cumsum(AR(100, 7, drift=0.2)), order=(1, 1, 1), trend='c').smooth([0.2, 0.5, 0.3, 1.1]))
+sarimax_filter_exog | (lambda r: [r.llf, r.resid[:5], r.forecast(3, exog=N(3, 21, 2)), r.bic])(M('tsa.statespace.sarimax').SARIMAX(AR() + N(150, 20, 2) @ np.asarray([0.5, -0.3]), exog=N(150, 20, 2), order=(1, 0, 0), seasonal_order=(0, 0, 1, 4), trend='c').smooth([0.1, 0.45, -0.25, 0.55, 0.2, 1.0]))
+sarimax_simple_differencing | (lambda r: [r.llf, r.resid[:5], r.nobs, r.forecast(3), r.aic])(M('tsa.statespace.sarimax').SARIMAX(np.cumsum(AR()), order=(1, 1, 1), simple_differencing=True).smooth([0.5, 0.3, 1.1]))
+sarimax_not_stationary | (lambda r: [r.llf, r.loglikelihood_burn, r.nobs_effective, r.resid[:5], r.forecast(3), r.aic])(M('tsa.statespace.sarimax').SARIMAX(AR(), order=(2, 0, 1), enforce_stationarity=False).smooth([0.5, -0.2, 0.3, 1.2]))
+sarimax_names | (lambda S: [S(AR(), order=(2, 1, 1), seasonal_order=(1, 0, 1, 4), trend='ct', exog=N(150, 20, 2)).param_names, S(AR(), order=([1, 3], 0, 0), trend=[1, 0, 1]).param_names, M('tsa.arima.model').ARIMA(AR(), order=(1, 0, 1), trend='ct', exog=N(150, 20, 2)).param_names, M('tsa.arima.model').ARIMA(np.cumsum(AR()), order=(1, 1, 0), trend='t').param_names])(M('tsa.statespace.sarimax').SARIMAX)
+sarimax_transform | (lambda m: [m.transform_params(np.asarray([0.1, 0.8, -0.4, 0.6, 1.3])), m.untransform_params(np.asarray([0.1, 0.5, -0.2, 0.3, 1.2])), m.loglike(np.asarray([0.1, 0.5, -0.2, 0.3, 1.2])), m.loglike(np.asarray([0.1, 0.8, -0.4, 0.6, 1.3]), transformed=False), m.loglikeobs(np.asarray([0.1, 0.5, -0.2, 0.3, 1.2]))[:5]])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 1)))
+
+# tol=2e-5 ARIMA at given parameters: standard errors from derivatives
+arima_covariance | (lambda r: [r.bse, r.zvalues, r.pvalues, r.conf_int(), r.cov_params()])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 1)).smooth([0.1, 0.5, -0.2, 0.3, 1.2], cov_type='opg'))
+arima_covariance_integrated | (lambda r: [r.bse, r.pvalues])(M('tsa.arima.model').ARIMA(np.cumsum(AR()), order=(1, 1, 1)).smooth([0.5, 0.3, 1.1]))
+arima_score | (lambda m: [m.score(np.asarray([0.1, 0.5, -0.2, 0.3, 1.2])), m.hessian(np.asarray([0.1, 0.5, -0.2, 0.3, 1.2])) * 150])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 1)))
+
+# tol=5e-5 ARIMA at given parameters: standard errors from second derivatives (statsmodels' complex-step Hessian is itself off by up to 5e-6: differences of its own likelihood agree with vectorphile's)
+arima_covariance_approx | [(lambda r: [r.bse, r.zvalues, r.pvalues, r.conf_int(), r.cov_params()])(M('tsa.arima.model').ARIMA(AR(), order=(2, 0, 1)).smooth([0.1, 0.5, -0.2, 0.3, 1.2], cov_type=c)) for c in ('approx', 'robust_approx')]
+
+# tol=1e-3 ARIMA and SARIMAX fitted by maximum likelihood (the two searches stop at slightly different points)
+arima_fit_arma | (lambda r: [r.params, r.bse, r.llf, r.aic, r.bic, r.forecast(5), r.get_forecast(5).conf_int()])(M('tsa.arima.model').ARIMA(AR(), order=(1, 0, 1)).fit())
+arima_fit_ar2 | (lambda r: [r.params, r.bse, r.llf, r.aic, r.forecast(5)])(M('tsa.arima.model').ARIMA(AR(200, 12), order=(2, 0, 0)).fit())
+arima_fit_ma2 | (lambda r: [r.params, r.bse, r.llf, r.forecast(3)])(M('tsa.arima.model').ARIMA(N(200, 14) + 0.5 * np.concatenate([np.zeros(1), N(200, 14)[:-1]]), order=(0, 0, 2)).fit())
+arima_fit_integrated | (lambda r: [r.params, r.bse, r.llf, r.aic, r.bic, r.forecast(5)])(M('tsa.arima.model').ARIMA(np.cumsum(AR()), order=(1, 1, 0)).fit())
+arima_fit_drift | (lambda r: [r.params, r.bse, r.llf, r.forecast(5)])(M('tsa.arima.model').ARIMA(np.cumsum(AR(150, 7, drift=0.3)), order=(1, 1, 0), trend='t').fit())
+arima_fit_exog | (lambda r: [r.params, r.bse, r.llf, r.forecast(3, exog=N(3, 21, 2))])(M('tsa.arima.model').ARIMA(AR() + N(150, 20, 2) @ np.asarray([0.5, -0.3]), exog=N(150, 20, 2), order=(1, 0, 0)).fit())
+arima_fit_seasonal | (lambda r: [r.params, r.llf, r.aic, r.forecast(8)])(M('tsa.arima.model').ARIMA(M('tsa.arima_process').arma_generate_sample([1, -0.3, 0, 0, -0.5, 0.15], [1], 200, distrvs=lambda size: N(size[0], 11)), order=(1, 0, 0), seasonal_order=(1, 0, 0, 4)).fit())
+sarimax_fit | (lambda r: [r.params, r.bse, r.llf, r.aic, r.bic, r.hqic, r.forecast(5)])(M('tsa.statespace.sarimax').SARIMAX(AR(), order=(1, 0, 1), trend='c').fit(disp=0))
+sarimax_fit_approx_covariance | (lambda r: [r.params, r.bse, r.llf])(M('tsa.statespace.sarimax').SARIMAX(AR(200, 12), order=(2, 0, 0)).fit(disp=0, cov_type='approx'))
+
+# tol=1e-8 tests of a regression's assumptions
+ljungbox | (lambda d: [d.acorr_ljungbox(AR(), lags=6).to_numpy(), d.acorr_ljungbox(AR(), lags=[3, 7], boxpierce=True).to_numpy(), d.acorr_ljungbox(N(100, 3)).to_numpy(), d.acorr_ljungbox(AR(), lags=5, model_df=2).to_numpy()[2:], d.acorr_ljungbox(AR(), period=4).to_numpy(), list(d.acorr_ljungbox(AR(), lags=3, boxpierce=True).columns)])(M('stats.diagnostic'))
+acorr_lm | (lambda d: [list(d.acorr_lm(AR(), nlags=4)), list(d.acorr_lm(AR())), list(d.acorr_lm(AR(), nlags=3, ddof=2)), list(d.acorr_lm(AR(), period=4)), list(d.het_arch(AR(), nlags=3)), list(d.het_arch(N(120, 4) * np.linspace(1, 3, 120)))])(M('stats.diagnostic'))
+acorr_lm_robust | list(M('stats.diagnostic').acorr_lm(AR(), nlags=3, cov_type='HC0'))
+breusch_godfrey | (lambda d, r: [list(d.acorr_breusch_godfrey(r, nlags=3)), list(d.acorr_breusch_godfrey(r))])(M('stats.diagnostic'), sm.OLS(Y() + 0.5 * AR(60, 2), X()).fit())
+het_tests | (lambda d, r: [list(d.het_breuschpagan(r.resid, X())), list(d.het_breuschpagan(r.resid, X(), robust=False)), list(d.het_white(r.resid, X())), list(d.het_white(r.resid, X(60, 2))), list(d.spec_white(r.resid, X()))])(M('stats.diagnostic'), sm.OLS(Y() * (1 + 0.3 * N(60, 1, 3)[:, 0] ** 2), X()).fit())
+goldfeld_quandt | (lambda d: [list(d.het_goldfeldquandt(Y(), X()))[:2], list(d.het_goldfeldquandt(Y(), X(), alternative='decreasing'))[:2], list(d.het_goldfeldquandt(Y(), X(), alternative='two-sided', split=0.4, drop=0.1))[:2], list(d.het_goldfeldquandt(Y(), X(), idx=1, drop=6))[:2]])(M('stats.diagnostic'))
+linear_reset | (lambda d, r: [(lambda t: [t.statistic, t.pvalue, t.df_denom])(d.linear_reset(r)), (lambda t: [t.statistic, t.pvalue])(d.linear_reset(r, power=2, use_f=True)), (lambda t: [t.statistic, t.pvalue])(d.linear_reset(r, power=[2, 4], test_type='exog')), (lambda t: [t.statistic, t.pvalue])(d.linear_reset(r, cov_type='HC1'))])(M('stats.diagnostic'), sm.OLS(Y() + 0.2 * N(60, 1, 3)[:, 0] ** 2, X()).fit())
+linear_rainbow | (lambda d, r: [list(d.linear_rainbow(r)), list(d.linear_rainbow(r, frac=0.6)), list(d.linear_rainbow(r, order_by=np.argsort(N(60, 1, 3)[:, 0])))])(M('stats.diagnostic'), sm.OLS(Y() + 0.2 * N(60, 1, 3)[:, 0] ** 2, X()).fit())
+recursive_residuals | (lambda r: [r[0][4:], r[1][3:], r[2][3:], r[3][4:], r[4][4:], r[5], r[6]])(M('stats.diagnostic').recursive_olsresiduals(sm.OLS(Y(), X()).fit()))
+harvey_collier | list(M('stats.diagnostic').linear_harvey_collier(sm.OLS(Y() + 0.2 * N(60, 1, 3)[:, 0] ** 2, X()).fit()))
+normal_ad | (lambda d: [list(d.normal_ad(N(80, 3))), list(d.normal_ad(U(80, 3))), list(d.normal_ad(np.exp(N(50, 4)))), d.anderson_statistic(N(80, 3))])(M('stats.diagnostic'))
+cusum_residuals | (lambda d: [list(d.breaks_cusumolsresid(sm.OLS(Y(), X()).fit().resid))[:2], list(d.breaks_cusumolsresid(sm.OLS(Y(), X()).fit().resid, ddof=4))[:2]])(M('stats.diagnostic'))
+autoreg_diagnostics | (lambda r: [r.test_normality().to_numpy(), r.test_heteroskedasticity().to_numpy(), r.test_heteroskedasticity(lags=3).to_numpy()])(M('tsa.ar_model').AutoReg(AR(), 2).fit())
+arima_diagnostics | (lambda r: [r.test_serial_correlation('ljungbox'), r.test_serial_correlation('boxpierce', lags=4), r.test_normality('jarquebera'), r.test_heteroskedasticity('breakvar'), r.test_heteroskedasticity('breakvar', alternative='increasing', use_f=False)])(M('tsa.arima.model').ARIMA(np.cumsum(AR()), order=(1, 1, 1)).smooth([0.5, 0.3, 1.1]))
+
+# tol=1e-9 proportions
+proportion_confint | (lambda p: [[list(p.proportion_confint(c, n, alpha=a, method=m)) for m in ('normal', 'agresti_coull', 'beta', 'wilson', 'jeffreys') for c, n, a in ((12, 40, 0.05), (0, 25, 0.1), (25, 25, 0.05), (3, 500, 0.01))], [v for v in p.proportion_confint(np.asarray([3, 10, 20]), np.asarray([30, 30, 30]), method='wilson')]])(M('stats.proportion'))
+proportions_ztest | (lambda p: [list(p.proportions_ztest(12, 40, value=0.4)), list(p.proportions_ztest(12, 40, value=0.4, alternative='larger')), list(p.proportions_ztest(12, 40, value=0.4, prop_var=0.4)), list(p.proportions_ztest(np.asarray([12, 25]), np.asarray([40, 50]))), list(p.proportions_ztest(np.asarray([12, 25]), np.asarray([40, 50]), value=0.05, alternative='smaller')), list(p.proportions_ztost(12, 40, 0.15, 0.45))[0], list(p.proportions_ztost(12, 40, 0.15, 0.45, prop_var='null'))[0], list(p.proportions_ztost(12, 40, 0.15, 0.45, prop_var='limits'))[0]])(M('stats.proportion'))
+proportions_chisquare | (lambda p: [list(p.proportions_chisquare(np.asarray([12, 25, 18]), np.asarray([40, 50, 45])))[:2], p.proportions_chisquare(np.asarray([12, 25, 18]), np.asarray([40, 50, 45]))[2][1], list(p.proportions_chisquare(np.asarray([12, 25, 18]), np.asarray([40, 50, 45]), value=0.4))[:2], list(p.proportions_chisquare(12, 40, value=0.4))[:2]])(M('stats.proportion'))
+binomial_tests | (lambda p: [p.binom_test(7, 20, 0.5), p.binom_test(7, 20, 0.3, alternative='larger'), p.binom_test(7, 20, 0.6, alternative='smaller'), list(p.binom_tost(7, 20, 0.2, 0.6)), list(p.binom_test_reject_interval(0.4, 30)), list(p.binom_test_reject_interval(0.4, 30, alternative='larger')), list(p.binom_tost_reject_interval(0.2, 0.6, 40)), p.power_binom_tost(0.2, 0.6, 40), p.power_binom_tost(0.2, 0.6, 40, p_alt=0.35)])(M('stats.proportion'))
+proportion_helpers | (lambda p: [p.proportion_effectsize(0.5, 0.3), p.proportion_effectsize(np.asarray([0.5, 0.2]), 0.3), p.samplesize_confint_proportion(0.3, 0.05), p.samplesize_confint_proportion(0.5, 0.02, alpha=0.01), p.std_prop(np.asarray([0.3, 0.5]), 40), p.multinomial_proportions_confint(np.asarray([12, 30, 8, 50])), p.multinomial_proportions_confint(np.asarray([2, 3, 15]), alpha=0.1)])(M('stats.proportion'))
+proportions_two_samples | (lambda p: [list(p.confint_proportions_2indep(12, 40, 25, 50)), list(p.confint_proportions_2indep(12, 40, 25, 50, method='wald')), list(p.confint_proportions_2indep(12, 40, 25, 50, method='agresti-caffo', alpha=0.1)), list(p.test_proportions_2indep(12, 40, 25, 50, return_results=False)), list(p.test_proportions_2indep(12, 40, 25, 50, method='wald', value=-0.1, alternative='smaller', return_results=False))])(M('stats.proportion'))
+
+# tol=1e-9 weighted statistics, t-tests and z-tests
+descrstatsw | (lambda d: [d.mean, d.var, d.std, d.std_mean, d.sum_weights, d.sum, d.sumsquares, d.nobs, list(d.tconfint_mean()), list(d.tconfint_mean(alpha=0.1, alternative='larger'))[0], list(d.zconfint_mean()), list(d.ttest_mean(0.1)), list(d.ttest_mean(0.1, alternative='smaller')), list(d.ztest_mean(0.1)), d.var_ddof(1), d.std_ddof(1)])(M('stats.weightstats').DescrStatsW(N(40, 3), weights=W(40)))
+descrstatsw_ddof | (lambda d: [d.mean, d.var, d.std, d.std_mean, list(d.tconfint_mean()), list(d.ttest_mean(0.1)), d.cov, d.corrcoef, d.demeaned[:3]])(M('stats.weightstats').DescrStatsW(N(40, 3, 2), weights=np.floor(W(40) * 2), ddof=1))
+descrstatsw_tost | (lambda d: [d.ttost_mean(-0.5, 0.5)[0], list(d.ttost_mean(-0.5, 0.5)[1]), d.ztost_mean(-0.5, 0.5)[0], d.quantile([0.25, 0.5, 0.9], return_pandas=False), d.asrepeats().shape[0]])(M('stats.weightstats').DescrStatsW(N(40, 3), weights=np.floor(W(40) * 2)))
+ttest_ind | (lambda w: [list(w.ttest_ind(N(30, 1), N(40, 2) + 0.3)), list(w.ttest_ind(N(30, 1), N(40, 2) * 2 + 0.3, usevar='unequal')), list(w.ttest_ind(N(30, 1), N(40, 2) + 0.3, alternative='smaller', value=-0.1)), list(w.ttest_ind(N(30, 1), N(40, 2) + 0.3, weights=(W(30), W(40, 3))))])(M('stats.weightstats'))
+compare_means | (lambda c: [list(c.ttest_ind()), list(c.ttest_ind(usevar='unequal')), list(c.ztest_ind()), list(c.ztest_ind(usevar='unequal', value=0.1)), list(c.tconfint_diff()), list(c.tconfint_diff(usevar='unequal', alpha=0.1)), list(c.zconfint_diff()), c.std_meandiff_pooledvar, c.std_meandiff_separatevar, c.dof_satt(), c.ttost_ind(-1, 1)[0], c.ztost_ind(-1, 1, usevar='unequal')[0]])(M('stats.weightstats').CompareMeans(M('stats.weightstats').DescrStatsW(N(30, 1)), M('stats.weightstats').DescrStatsW(N(40, 2) * 1.5 + 0.3)))
+ttost | (lambda w: [w.ttost_ind(N(30, 1), N(40, 2) + 0.3, -1, 1)[0], list(w.ttost_ind(N(30, 1), N(40, 2) + 0.3, -1, 1, usevar='unequal')[1]), w.ttost_paired(N(30, 1), N(30, 2) + 0.2, -0.8, 0.8)[0], list(w.ttost_paired(N(30, 1), N(30, 2) + 0.2, -0.8, 0.8)[2])])(M('stats.weightstats'))
+ztest | (lambda w: [list(w.ztest(N(30, 1), value=0.1)), list(w.ztest(N(30, 1), N(40, 2) + 0.3)), list(w.ztest(N(30, 1), N(40, 2) + 0.3, usevar='unequal', alternative='smaller')), list(w.ztest(N(30, 1), value=0.1, ddof=0)), list(w.zconfint(N(30, 1))), list(w.zconfint(N(30, 1), N(40, 2) + 0.3, alpha=0.1)), w.ztost(N(30, 1), -0.5, 0.5)[0], w.ztost(N(30, 1), -1, 1, x2=N(40, 2) + 0.3)[0]])(M('stats.weightstats'))
+generic_tests | (lambda w: [list(w._tstat_generic(1.2, 0.8, 0.3, 25, 'two-sided')), list(w._tstat_generic(1.2, 0.8, 0.3, 25, 'larger', diff=0.1)), list(w._tconfint_generic(1.2, 0.3, 25, 0.05, 'two-sided')), list(w._zstat_generic(1.2, 0.8, 0.3, 'smaller')), list(w._zstat_generic2(1.2, 0.3, 'two-sided')), list(w._zconfint_generic(1.2, 0.3, 0.1, 'two-sided'))])(M('stats.weightstats'))
+
+# tol=1e-7 power and sample size
+power_functions | (lambda p: [p.ttest_power(0.5, 30, 0.05), p.ttest_power(0.5, 30, 0.05, alternative='larger'), p.ttest_power(-0.4, 25, 0.1, alternative='smaller'), p.ttest_power(0.5, 30, 0.05, df=20), p.normal_power(0.4, 50, 0.05), p.normal_power(0.4, 50, 0.05, alternative='larger'), p.normal_power_het(0.4, 50, 0.05, std_null=1.0, std_alternative=1.3), p.normal_sample_size_one_tail(0.4, 0.8, 0.05), p.ftest_anova_power(0.25, 120, 0.05, k_groups=4), p.ftest_power(0.3, 60, 3, 0.05), p.ftest_power_f2(0.09, 3, 60, 0.05)])(M('stats.power'))
+goodness_of_fit | (lambda g: [g.chisquare_power(0.3, 100, 4), g.chisquare_power(0.3, 100, 5, alpha=0.01, ddof=1), list(g.chisquare(np.asarray([18.0, 30, 22, 30]))), list(g.chisquare(np.asarray([18.0, 30, 22, 30]), np.asarray([25.0, 25, 20, 30]), ddof=1)), list(g.chisquare(np.asarray([18.0, 30, 22, 30]), value=0.1)), g.chisquare_effectsize(np.asarray([0.25, 0.25, 0.5]), np.asarray([0.3, 0.3, 0.4])), g.chisquare_effectsize(np.asarray([0.25, 0.25, 0.5]), np.asarray([0.3, 0.3, 0.4]), correction=(100, 2), cohen=False)])(M('stats.gof'))
+power_classes | (lambda p: [p.TTestPower().power(0.5, 30, 0.05), p.TTestIndPower().power(0.5, 30, 0.05), p.TTestIndPower().power(0.5, 30, 0.05, ratio=1.5, alternative='larger'), p.NormalIndPower().power(0.4, 50, 0.05), p.NormalIndPower().power(0.4, 50, 0.05, ratio=0), p.NormalIndPower(ddof=1).power(0.4, 50, 0.05, ratio=2), p.FTestAnovaPower().power(0.25, 120, 0.05, k_groups=4), p.GofChisquarePower().power(0.3, 100, 0.05, n_bins=4), p.FTestPower().power(0.3, 60, 3, 0.05)])(M('stats.power'))
+power_solved | (lambda p: [p.TTestPower().solve_power(effect_size=0.5, alpha=0.05, power=0.8), p.TTestPower().solve_power(nobs=30, alpha=0.05, power=0.8), p.TTestPower().solve_power(effect_size=0.5, nobs=30, power=0.8), p.TTestIndPower().solve_power(effect_size=0.5, alpha=0.05, power=0.8), p.TTestIndPower().solve_power(effect_size=0.5, alpha=0.05, power=0.9, ratio=2.0, alternative='larger'), p.TTestIndPower().solve_power(nobs1=40, alpha=0.05, power=0.8), p.NormalIndPower().solve_power(effect_size=0.3, alpha=0.05, power=0.8), p.NormalIndPower().solve_power(effect_size=0.3, nobs1=80, alpha=0.05, power=None), p.FTestAnovaPower().solve_power(effect_size=0.25, alpha=0.05, power=0.8, k_groups=4), p.GofChisquarePower().solve_power(effect_size=0.3, alpha=0.05, power=0.8, n_bins=4), p.tt_ind_solve_power(effect_size=0.5, alpha=0.05, power=0.8), p.zt_ind_solve_power(effect_size=0.3, alpha=0.05, power=0.8), p.tt_solve_power(effect_size=0.5, alpha=0.05, power=0.8)])(M('stats.power'))
+
+# tol=1e-9 analysis of variance, tables of counts, moments
+anova_oneway | (lambda o, d: [(lambda r: [r.statistic, r.pvalue, list(r.df)])(o.anova_oneway(d, use_var=u)) for u in ('unequal', 'equal', 'bf')] + [(lambda r: [r.statistic, r.pvalue])(o.anova_oneway(d, use_var='unequal', welch_correction=False)), (lambda r: [r.statistic, r.pvalue])(o.anova_oneway(np.concatenate(d), groups=np.asarray([0] * 20 + [1] * 25 + [2] * 30), use_var='equal')), list(o.anova_oneway(d))])(M('stats.oneway'), [N(20, 1), N(25, 2) * 1.5 + 0.4, N(30, 3) * 0.7 - 0.2])
+anova_generic | (lambda o: [(lambda r: [r.statistic, r.pvalue, r.df_num, r.df_denom])(o.anova_generic(np.asarray([1.0, 1.4, 0.8]), np.asarray([1.0, 2.0, 0.5]), np.asarray([20, 25, 30]), use_var=u)) for u in ('unequal', 'equal', 'bf')] + [o.effectsize_oneway(np.asarray([1.0, 1.4, 0.8]), np.asarray([1.0, 2.0, 0.5]), np.asarray([20, 25, 30]), use_var=u) for u in ('unequal', 'equal', 'bf')] + [o.effectsize_oneway(np.asarray([1.0, 1.4, 0.8]), 1.2, np.asarray([20, 25, 30]))])(M('stats.oneway'))
+scale_and_equivalence | (lambda o, d: [(lambda r: [r.statistic, r.pvalue])(o.test_scale_oneway(d)), (lambda r: [r.statistic, r.pvalue])(o.test_scale_oneway(d, method='equal', center='mean', transform='square')), (lambda r: [r.statistic, r.pvalue, r.crit_f, r.effectsize])(o.equivalence_oneway(d, 0.3)), (lambda r: [r.statistic, r.pvalue, r.crit_f])(o.equivalence_oneway(d, 0.8, use_var='equal', margin_type='wellek')), o.wellek_to_f2(0.5, 3), o.f2_to_wellek(0.1, 3), o.fstat_to_wellek(2.5, 3, 25.0), (lambda r: [r.f2, r.eta2])(o.convert_effectsize_fsqu(f2=0.2)), (lambda r: [r.f2, r.eta2])(o.convert_effectsize_fsqu(eta2=0.2))])(M('stats.oneway'), [N(20, 1), N(25, 2) * 1.5 + 0.4, N(30, 3) * 0.7 - 0.2])
+mcnemar_cochran | (lambda c: [(lambda r: [r.statistic, r.pvalue])(c.mcnemar(np.asarray([[20, 8], [3, 15]]))), (lambda r: [r.statistic, r.pvalue])(c.mcnemar(np.asarray([[20, 8], [3, 15]]), exact=False)), (lambda r: [r.statistic, r.pvalue])(c.mcnemar(np.asarray([[20, 8], [3, 15]]), exact=False, correction=False)), (lambda r: [r.statistic, r.pvalue, r.df])(c.cochrans_q((U(40, 3).reshape(10, 4) > 0.45).astype('int64'))), list(c.cochrans_q((U(40, 3).reshape(10, 4) > 0.45).astype('int64'), return_object=False))])(M('stats.contingency_tables'))
+table2x2 | (lambda t: [t.oddsratio, t.log_oddsratio, t.log_oddsratio_se, list(t.oddsratio_confint()), list(t.oddsratio_confint(0.1)), t.oddsratio_pvalue(), t.oddsratio_pvalue(null=2), t.riskratio, t.log_riskratio, t.log_riskratio_se, list(t.riskratio_confint()), t.riskratio_pvalue(), t.log_oddsratio_pvalue(), list(t.log_riskratio_confint())])(M('stats.contingency_tables').Table2x2(np.asarray([[20, 8], [3, 15]])))
+table | (lambda t: [(lambda r: [r.statistic, r.pvalue, r.df])(t.test_nominal_association()), t.fittedvalues, t.resid_pearson, t.standardized_resids, t.chi2_contribs, list(t.marginal_probabilities), t.independence_probabilities, t.local_oddsratios[:-1, :-1], t.cumulative_oddsratios[:-1, :-1], (lambda r: [r.statistic, r.null_mean, r.null_sd, r.zscore, r.pvalue])(t.test_ordinal_association()), (lambda r: [r.zscore, r.pvalue])(t.test_ordinal_association(row_scores=np.asarray([0.0, 1.0, 3.0]), col_scores=np.asarray([1.0, 2.0, 4.0, 5.0])))])(M('stats.contingency_tables').Table(np.asarray([[12, 8, 5, 3], [6, 10, 9, 4], [2, 5, 11, 14]])))
+table_shift_zeros | (lambda c: [c.Table(np.asarray([[12, 0], [6, 10]])).table, c.Table(np.asarray([[12, 0], [6, 10]]), shift_zeros=False).table, c.Table2x2(np.asarray([[12, 0], [6, 10]])).oddsratio, c.Table.from_data(np.asarray([[0, 1], [1, 1], [0, 0], [1, 0], [1, 1], [0, 1], [1, 1]])).table])(M('stats.contingency_tables'))
+square_table | (lambda t: [(lambda r: [r.statistic, r.pvalue, r.df])(t.symmetry()), (lambda r: [r.statistic, r.pvalue, r.df])(t.homogeneity())])(M('stats.contingency_tables').SquareTable(np.asarray([[20, 5, 3], [8, 15, 6], [2, 9, 25]])))
+sign_test | [list(M('stats.descriptivestats').sign_test(N(30, 3) + 0.3)), list(M('stats.descriptivestats').sign_test(N(30, 3), mu0=0.5))]
+moment_helpers | (lambda m: [m.mc2mnc([1.0, 2.0, 0.5, 9.0]), m.mnc2mc([1.0, 3.0, 7.5, 30.0]), m.mnc2mc([1.0, 3.0, 7.5, 30.0], wmean=False), m.cum2mc([1.0, 2.0, 0.5, 1.5]), m.mnc2cum([1.0, 3.0, 7.5, 30.0]), m.mc2cum([1.0, 2.0, 0.5, 9.0]), list(m.mvsk2mc((1.0, 2.0, 0.3, 0.5))), list(m.mc2mvsk((1.0, 2.0, 0.5, 9.0))), list(m.mnc2mvsk((1.0, 3.0, 7.5, 30.0))), list(m.mvsk2mnc((1.0, 2.0, 0.3, 0.5))), m.cov2corr(np.asarray([[4.0, 1.2], [1.2, 9.0]])), list(m.cov2corr(np.asarray([[4.0, 1.2], [1.2, 9.0]]), return_std=True))[1], m.corr2cov(np.asarray([[1.0, 0.2], [0.2, 1.0]]), np.asarray([2.0, 3.0])), m.se_cov(np.asarray([[4.0, 1.2], [1.2, 9.0]]))])(M('stats.moment_helpers'))
+correlation_repair | (lambda c, x: [c.corr_clipped(x), c.corr_nearest(x, n_fact=200), c.cov_nearest(x * 4.0), c.cov_nearest(x * 4.0, method='nearest'), c.corr_clipped(np.eye(3) * 0.5 + 0.5), list(c.clip_evals(x))[0]])(M('stats.correlation_tools'), np.asarray([[1.0, 0.9, -0.9], [0.9, 1.0, 0.9], [-0.9, 0.9, 1.0]]))
+fleiss_kappa | (lambda i, t: [i.fleiss_kappa(t), i.fleiss_kappa(t, method='randolph'), list(i.aggregate_raters(np.asarray([[0, 1, 1], [2, 2, 0], [1, 1, 1], [0, 2, 1]])))[0], list(i.to_table(np.asarray([[0, 1], [1, 1], [2, 0], [2, 2], [0, 0]])))[0]])(M('stats.inter_rater'), np.asarray([[4, 1, 0], [2, 2, 1], [0, 5, 0], [1, 1, 3], [0, 0, 5], [3, 2, 0]]))
+stats_api | (lambda s: [list(s.ttest_ind(N(30, 1), N(40, 2) + 0.3)), s.proportion_effectsize(0.5, 0.3), list(s.proportions_ztest(12, 40, value=0.4)), s.durbin_watson(AR()), list(s.het_breuschpagan(sm.OLS(Y(), X()).fit().resid, X()))[:2], s.TTestIndPower().power(0.5, 30, 0.05), s.multipletests([0.01, 0.04, 0.03, 0.2])[1]])(M('stats.api'))
+
+# tol=1e-8 models from formulas
+formula_ols | (lambda r: [list(r.params.index), r.params, r.bse, r.rsquared, r.fvalue, r.predict({'x1': [0.1, -0.4], 'x2': [1.0, 0.3], 'g': ['b', 'c']})])(M('formula.api').ols('y ~ x1 + x2 + C(g)', data=DF()).fit())
+formula_names | [(lambda m: [list(m.exog_names), m.exog[:3]])(M('formula.api').ols(f, data=DF())) for f in ('y ~ x1 + x2', 'y ~ x1 * g', 'y ~ g - 1', 'y ~ 0 + x1 + g', 'y ~ np.log(x1 ** 2 + 1) + I(x2**2) + g:x3', 'y ~ C(g, Treatment(reference="b")) + x1', 'y ~ C(g, Sum) + x1', 'y ~ (x1 + x2 + x3)**2', 'y ~ g:x1', 'y ~ g / x1', 'y ~ x1 + g + x1:g + x2:x3', 'y ~ center(x1) + standardize(x2)', 'y ~ 1', 'np.exp(y / 5) ~ x1 - 1', 'y ~ C(x1 > 0) + x2', 'y ~ g * C(x1 > 0)')]
+formula_missing_rows | (lambda d: (lambda r: [r.nobs, r.params, r.rsquared])(M('formula.api').ols('y ~ x1 + x2', data=d).fit()))(pd.DataFrame({'y': Y(30).tolist(), 'x1': [float('nan') if i % 7 == 3 else v for i, v in enumerate(N(30, 1, 3)[:, 0].tolist())], 'x2': N(30, 1, 3)[:, 1].tolist()}))
+formula_other_models | (lambda f, d: [(lambda r: [list(r.params.index), r.params, r.llf])(f.logit('b ~ x1 + g', data=d).fit(disp=0)), (lambda r: [r.params, r.llf])(f.poisson('c ~ x1 + x2', data=d).fit(disp=0)), (lambda r: [r.params, r.deviance])(f.glm('c ~ x1 + g', data=d, family=sm.families.Poisson()).fit()), (lambda r: [r.params, r.bse])(f.wls('y ~ x1 + x2', data=d, weights=W(60)).fit()), (lambda r: [r.params, r.llf])(f.probit('b ~ x1', data=d).fit(disp=0))])(M('formula.api'), pd.DataFrame(dict({k: DF()[k].tolist() for k in ('y', 'x1', 'x2', 'g')}, b=YB(60).tolist(), c=YC(60).tolist())))
+formula_subset_and_tests | (lambda r: [r.nobs, r.params, (lambda t: [t.fvalue, t.pvalue])(r.f_test('x1 = x2')), (lambda t: [t.tvalue, t.pvalue])(r.t_test('x1 + x2 = 0')), (lambda t: [t.statistic, t.pvalue])(r.wald_test('C(g)[T.b] = 0, C(g)[T.c] = 0', scalar=True))])(M('formula.api').ols('y ~ x1 + x2 + C(g)', data=DF(), subset=(np.arange(60) % 4 != 0)).fit())
+anova_lm_one_model | (lambda a, r: [a.anova_lm(r).to_numpy(), list(a.anova_lm(r).index), list(a.anova_lm(r).columns), a.anova_lm(r, typ=2).to_numpy(), list(a.anova_lm(r, typ=2).index), a.anova_lm(r, typ=3).to_numpy(), list(a.anova_lm(r, typ=3).index)])(M('stats.anova'), M('formula.api').ols('y ~ x1 * g + x2', data=DF()).fit())
+anova_lm_nested | (lambda a, f: [a.anova_lm(f.ols('y ~ x1', data=DF()).fit(), f.ols('y ~ x1 + x2', data=DF()).fit(), f.ols('y ~ x1 + x2 + g', data=DF()).fit()).to_numpy(), a.anova_lm(sm.OLS(Y(), X()[:, :2]).fit(), sm.OLS(Y(), X()).fit()).to_numpy(), list(a.anova_lm(sm.OLS(Y(), X()[:, :2]).fit(), sm.OLS(Y(), X()).fit()).columns)])(M('stats.anova'), M('formula.api'))
+
+# tol=1e-8 robust norms and scales, empirical distributions
+robust_norms | (lambda n, z: [[m.rho(z), m.psi(z), m.weights(z), m.psi_deriv(z)] for m in (n.HuberT(), n.RamsayE(), n.AndrewWave(), n.TrimmedMean(), n.Hampel(), n.TukeyBiweight(), n.LeastSquares(), n.HuberT(2.0), n.Hampel(1.0, 2.5, 4.0), n.TukeyBiweight(3.0), n.TukeyQuartic(), n.StudentT(), n.MQuantileNorm(0.3, n.HuberT()))])(M('robust.norms'), np.asarray([-9.0, -5.0, -3.0, -1.5, -0.4, 0.0, 0.2, 1.0, 1.8, 3.5, 4.5, 6.0, 12.0]))
+robust_scale | (lambda s, a: [s.mad(a), s.mad(a, center=0), s.mad(a, c=1), s.iqr(a), s.qn_scale(a), list(s.huber(a)), list(s.Huber(c=1.2)(a)), list(s.Huber(c=2.0)(a, mu=np.asarray(0.8))), list(s.huber(a, mu=np.asarray(1.2))), list(s.huber(a, initscale=np.asarray(2.5))), list(s.Huber(norm=M('robust.norms').HuberT())(a)), s.mad(a.reshape(10, 4)), s.iqr(a.reshape(10, 4)), s.mad(a.reshape(10, 4), axis=1), list(s.scale_tau(a)), list(s.huber(a.reshape(8, 5))), list(s.Huber(maxiter=100)(a.reshape(10, 4))), s.qn_scale(a.reshape(10, 4)), M('robust').mad(a)])(M('robust.scale'), N(40, 5) * 2 + 1)
+robust_location | (lambda n, a: [n.estimate_location(a, 1.5), n.estimate_location(a, 1.5, norm=n.TukeyBiweight()), n.estimate_location(a, 2.0, initial=0.3)])(M('robust.norms'), N(40, 5) * 2 + 1 + 9.0 * (np.arange(40) % 13 == 2))
+ecdf | (lambda d, a: [d.ECDF(a)(np.asarray([-1.0, 0.0, 0.3, 2.5])), d.ECDF(a).x[1:], d.ECDF(a).y, d.ECDF(a, side='left')(a[:5]), d.ECDF(a)(a[:5]), d.StepFunction(np.arange(5), np.asarray([2.0, 4, 1, 3, 5]))(np.asarray([-0.5, 0.0, 1.5, 4.0, 7.0])), d.StepFunction(np.arange(5), np.asarray([2.0, 4, 1, 3, 5]), side='right', ival=-1.0)(np.asarray([-0.5, 0.0, 1.5, 4.0, 7.0])), d.monotone_fn_inverter(lambda v: v ** 3, np.linspace(0, 2, 9))(np.asarray([0.5, 1.0, 5.0])), d.ECDFDiscrete(np.asarray([3.0, 1, 2, 3, 1, 3]))(np.asarray([0.0, 1.0, 2.5, 3.0])), d.ECDFDiscrete(np.asarray([1.0, 2, 4]), freq_weights=np.asarray([2.0, 5, 3]))(np.asarray([1.0, 3.0, 4.0]))])(M('distributions.empirical_distribution'), N(25, 6))
+
+# tol=1e-7 robust regression
+rlm_huber | (lambda r: [r.params, r.bse, r.scale, r.weights, r.tvalues, r.pvalues, r.bcov_scaled, r.fit_history['iteration'], r.sresid, r.chisq, r.df_resid, r.df_model, r.nobs, r.fittedvalues, r.resid, r.bcov_unscaled])(sm.RLM(Y() + 8.0 * (np.arange(60) % 11 == 3), X()).fit())
+rlm_norms | [(lambda r: [r.params, r.bse, r.scale])(sm.RLM(Y() + 8.0 * (np.arange(60) % 11 == 3), X(), M=m).fit()) for m in (sm.robust.norms.TukeyBiweight(), sm.robust.norms.Hampel(), sm.robust.norms.AndrewWave(), sm.robust.norms.RamsayE(), sm.robust.norms.TrimmedMean(), sm.robust.norms.LeastSquares())]
+rlm_covariances | [(lambda r: [r.bse, r.bcov_scaled])(sm.RLM(Y() + 8.0 * (np.arange(60) % 11 == 3), X()).fit(cov=c)) for c in ('H1', 'H2', 'H3')]
+rlm_options | [(lambda r: [r.params, r.scale, r.fit_history['iteration']])(sm.RLM(Y() + 8.0 * (np.arange(60) % 11 == 3), X()).fit(**kw)) for kw in (dict(conv='coefs'), dict(conv='weights'), dict(conv='sresid'), dict(scale_est=sm.robust.scale.HuberScale()), dict(update_scale=False), dict(maxiter=3), dict(start_params=[0.5, 1.0, -1.0, 0.5]), dict(tol=1e-4))]
+rlm_table | (lambda r: [list(r.params.index), r.params, r.bse, r.pvalues, r.predict(DF()[['x1', 'x2']].iloc[:4].assign(const=1.0)[['const', 'x1', 'x2']])])(sm.RLM(DF()['y'], sm.add_constant(DF()[['x1', 'x2']])).fit())
+
+# tol=1e-6 quantile regression (iterated to a tolerance of 1e-6)
+quantreg | [(lambda r: [r.params, r.bse, r.prsquared, r.bandwidth, r.sparsity, r.tvalues, r.pvalues, r.conf_int(), r.iterations, r.df_resid, r.df_model])(sm.QuantReg(Y(), X()).fit(q=q)) for q in (0.5, 0.25, 0.9)]
+quantreg_options | [(lambda r: [r.params, r.bse])(sm.QuantReg(Y(), X()).fit(q=0.4, vcov=v, kernel=k, bandwidth=b)) for v, k, b in (('iid', 'epa', 'hsheather'), ('robust', 'gau', 'bofinger'), ('robust', 'cos', 'chamberlain'), ('iid', 'par', 'hsheather'), ('robust', 'biw', 'hsheather'))]
+
+# tol=1e-9 lowess and kernel density
+lowess | (lambda lo, x, y: [lo(y, x), lo(y, x, frac=0.3), lo(y, x, frac=0.5, it=0), lo(y, x, it=1, return_sorted=False), lo(y, x, frac=0.4, delta=0.3), lo(y, x, frac=0.25, delta=0.8, it=2), lo(y, x, xvals=np.asarray([-1.5, 0.0, 0.7, 2.2])), lo(y, x, frac=0.4, it=0, xvals=np.asarray([1.0, -2.0, 0.25])), lo(y + 6.0 * (np.arange(80) % 17 == 5), x, frac=0.35), lo(y, np.round(x * 3) / 3, frac=0.3), lo(np.where(np.arange(80) % 19 == 4, np.nan, y), x, frac=0.5, return_sorted=False), lo(np.sort(y), np.sort(x), is_sorted=True, frac=0.2)])(sm.nonparametric.lowess, N(80, 11) * 1.3, np.sin(N(80, 11) * 1.3) + 0.3 * N(80, 12))
+bandwidths | (lambda b, k, a: [b.bw_scott(a), b.bw_silverman(a), b.bw_normal_reference(a), b.select_bandwidth(a, 'scott', None), b.select_bandwidth(a, 'Silverman', None)] + [b.bw_normal_reference(a, kern()) for kern in (k.Epanechnikov, k.Uniform, k.Triangular, k.Biweight, k.Triweight, k.Cosine, k.Cosine2, k.Tricube)])(M('nonparametric.bandwidths'), M('sandbox.nonparametric.kernels'), N(70, 13) * 2 + 1)
+kde_fft | (lambda d: [d.bw, d.density[::16], d.support[::16], len(d.density), d.evaluate(np.asarray([-1.0, 0.5, 2.0, 4.0])), d.evaluate(0.3), d.icdf[::32]])(sm.nonparametric.KDEUnivariate(N(70, 13) * 2 + 1).fit())
+kde_fft_options | [(lambda d: [d.bw, d.density[::32], d.support[::32]])(sm.nonparametric.KDEUnivariate(N(70, 13) * 2 + 1).fit(**kw)) for kw in (dict(bw='scott'), dict(bw='silverman', adjust=0.5), dict(bw=0.4, gridsize=100), dict(cut=1.5), dict(clip=(-2.0, 4.0)))]
+kde_direct | [(lambda d: [d.bw, d.density, d.support[::10], d.evaluate(np.asarray([-1.0, 0.5, 2.0]))])(sm.nonparametric.KDEUnivariate(N(70, 13) * 2 + 1).fit(kernel=k, fft=False, gridsize=40)) for k in ('gau', 'epa', 'uni', 'tri', 'biw', 'triw', 'cos', 'cos2', 'tric')] + [(lambda d: [d.bw, d.density])(sm.nonparametric.KDEUnivariate(N(70, 13) * 2 + 1).fit(fft=False, gridsize=30, weights=W(70), bw='silverman'))]
+
+# tol=1e-6 the distribution function of a kernel density (statsmodels integrates it numerically)
+kde_cdf | (lambda d: [d.cdf[::32], d.sf[::64]])(sm.nonparametric.KDEUnivariate(N(70, 13) * 2 + 1).fit())
+
+# tol=1e-3 choosing an ARMA order
+arma_order_select | (lambda r: [r.bic.to_numpy(), list(r.bic_min_order), r.aic.to_numpy(), list(r.aic_min_order)])(sm.tsa.arma_order_select_ic(AR(120, 7, 0.6), max_ar=2, max_ma=1, ic=['aic', 'bic'], trend='n'))
+tsa_api | (lambda t: [t.acf(AR(), nlags=5), t.pacf(AR(), nlags=5), list(t.adfuller(AR()))[:2], t.ARIMA(AR(), order=(1, 0, 0)).filter([0.1, 0.6, 1.0]).llf, t.SARIMAX(AR(), order=(1, 0, 0)).filter([0.6, 1.0]).llf, t.AutoReg(AR(), 2).fit().params, t.ArmaProcess([1, -0.5], [1, 0.3]).acf(4), t.detrend(AR()[:10])])(sm.tsa)

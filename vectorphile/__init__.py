@@ -152,6 +152,7 @@ _LAZY_MODULES = {
     'amp': 'vectorphile.amp',
     # data / ml
     'data': 'vectorphile.data',
+    'statsmodels': 'vectorphile.statsmodels',
     'ml': 'vectorphile.ml',
     # v0.2.0
     'integrate': 'vectorphile.integrate',
